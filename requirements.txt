@@ -1,0 +1,12 @@
+# 耳语提词 EarWhisper 后端依赖（Python 3.10）
+# 安装：python -m pip install -r requirements.txt
+fastapi==0.138.0
+uvicorn==0.34.0
+websockets==16.1.1
+httpx==0.28.1
+pydantic==2.12.4
+numpy==1.26.4
+scipy==1.15.3
+onnxruntime==1.23.2
+sherpa-onnx==2.0.1
+pytest==8.3.5

@@ -1,0 +1,380 @@
+"""稿本数据模型与解析：把任意文稿拆成适合耳返播报的短句（cues）。"""
+from __future__ import annotations
+
+import re
+import time
+import unicodedata
+import uuid
+from dataclasses import dataclass, field, asdict
+from typing import Iterable
+
+
+SENTENCE_END = "。！？!?…"
+SOFT_BREAK = "，,；;：:"
+MAX_CUE_NORM = 36
+SAMPLE_SCRIPTS = [
+    {
+        "id": "sample-defense",
+        "title": "毕业答辩 · 开场陈述",
+        "scene": "答辩",
+        "accent": "orange",
+        "text": (
+            "各位老师好，我是今天的答辩人。今天我答辩的题目是《基于深度学习的智能耳返提词系统》。\n\n"
+            "首先，我想请大家想象一个场景：汇报讲到一半，突然大脑一片空白，台下安静得能听见自己的心跳。\n\n"
+            "现有的屏幕提词器需要一直盯着屏幕，眼神会飘；而通用语音助手，又不知道你已经讲到了第几行。\n\n"
+            "所以我做了这套只用耳朵听的提词系统。它会实时判断你讲到了哪里，平时保持安静，只有你停顿超过两秒，才会在耳机里轻轻提醒下一句。\n\n"
+            "下面我将从研究背景、系统设计和实验结果三个方面进行汇报。"
+        ),
+    },
+    {
+        "id": "sample-wedding",
+        "title": "婚礼致辞 · 致最好的朋友",
+        "scene": "致辞",
+        "accent": "rose",
+        "text": (
+            "各位来宾，大家好。今天站在这里，我比新郎还要紧张。\n\n"
+            "我和新郎认识十二年，从同桌到室友，再到彼此婚礼上的伴郎。我见过他熬夜赶方案的样子，也见过他提起新娘时，眼睛里的光。\n\n"
+            "婚姻不是一场盛大的仪式，而是很多个普通日子的相加。是下班后的一碗热汤，是争吵之后，仍然愿意先伸出的那双手。\n\n"
+            "今天，我想把最朴素的一句祝福送给他们：愿你们永远有话可说，有事可做，有人可爱。谢谢大家。"
+        ),
+    },
+    {
+        "id": "sample-interview",
+        "title": "面试 · 一分钟自我介绍",
+        "scene": "面试",
+        "accent": "sage",
+        "text": (
+            "面试官您好，我是今天的第三位候选人。我本科就读于计算机科学与技术专业，主要方向是语音识别与前端交互。\n\n"
+            "在校期间，我主导过两个完整项目。一个是课堂听讲助手，另一个就是今天想和您重点聊的耳语提词系统。我负责从语音采集、实时识别到界面呈现的完整链路。\n\n"
+            "我是一个习惯把问题拆开、再一步步落地的人。遇到延时高、误触发多的问题，我会先做数据记录，再定位真正的原因。\n\n"
+            "我希望能加入贵公司的产品团队，把技术做成用户真的愿意每天打开的产品。谢谢。"
+        ),
+    },
+    {
+        "id": "sample-report",
+        "title": "项目汇报 · 结项陈述",
+        "scene": "汇报",
+        "accent": "ink",
+        "text": (
+            "各位领导、各位同事，下午好。下面由我汇报「耳语提词」项目的结项情况。\n\n"
+            "这个项目要解决的痛点很具体：用户在演讲或汇报时突然忘词，而现有的提词工具都必须占用视觉注意力。\n\n"
+            "我们的方案可以概括成三个关键词：实时听、模糊对齐、卡顿才提。系统通过麦克风持续收音，把识别出的文字与稿件做模糊匹配；只有当用户停顿超过阈值，才会触发一句简短提示。\n\n"
+            "目前，系统已经完成端到端演示，语音识别、对齐、提示音合成都可以在本地离线运行。下一步，我们会继续优化不同口音下的识别准确率，以及多人环境里的抗噪能力。\n\n"
+            "我的汇报到这里，谢谢大家。"
+        ),
+    },
+]
+
+_STAGE_DIRECTION_RE = re.compile(r"[（(\[【]\s*(停顿|掌声|笑声|音乐|动作|提示|举手|翻页|切屏)[^）)\]】]*[）)\]】]")
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
+_MD_BULLET_RE = re.compile(r"^\s*(?:[-*+•·]|\d{1,2}[.、)])\s+")
+
+
+def normalize_text(text: str) -> str:
+    """用于对齐的规范化：NFKC、转小写，仅保留文字与数字。"""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text).lower()
+    out = []
+    for ch in text:
+        if ch.isalnum():
+            out.append(ch)
+    return "".join(out)
+
+
+def clean_raw_text(raw: str) -> str:
+    """去掉 Markdown 装饰、列表序号与舞台提示，保留正文。"""
+    if not raw:
+        return ""
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
+    lines: list[str] = []
+    for line in raw.split("\n"):
+        s = line.strip()
+        if not s:
+            lines.append("")
+            continue
+        if _MD_HEADING_RE.match(s):
+            # 标题行不是讲稿正文
+            continue
+        s = _MD_BULLET_RE.sub("", s)
+        s = s.replace("**", "").replace("__", "").replace("`", "")
+        s = s.lstrip("> ").strip()
+        s = _STAGE_DIRECTION_RE.sub("", s)
+        if s:
+            lines.append(s)
+    # 压缩连续空行
+    cleaned: list[str] = []
+    for line in lines:
+        if line == "" and (not cleaned or cleaned[-1] == ""):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
+def _split_sentences(paragraph: str) -> list[str]:
+    """按句末标点切句，标点跟随前句。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(paragraph)
+    while i < n:
+        ch = paragraph[i]
+        buf.append(ch)
+        if ch in SENTENCE_END:
+            # 连续标点（如 ？！、……）并入当前句
+            while i + 1 < n and paragraph[i + 1] in SENTENCE_END + "”’」』）)":
+                i += 1
+                buf.append(paragraph[i])
+            parts.append("".join(buf).strip())
+            buf = []
+        i += 1
+    if buf:
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+    return [p for p in parts if normalize_text(p)]
+
+
+def _split_long_sentence(sentence: str, max_norm: int = MAX_CUE_NORM) -> list[str]:
+    """把过长的句子在逗号等软停顿处拆成 1–2 个适合耳语的短句。"""
+    if len(normalize_text(sentence)) <= max_norm:
+        return [sentence]
+    # 先切成小分句（分隔符跟随前一个分句）
+    clauses: list[str] = []
+    buf: list[str] = []
+    for ch in sentence:
+        buf.append(ch)
+        if ch in SOFT_BREAK:
+            clauses.append("".join(buf).strip())
+            buf = []
+    if buf:
+        tail = "".join(buf).strip()
+        if tail:
+            clauses.append(tail)
+
+    # 合并相邻分句，使每段尽量接近但不超过 max_norm，且优先保持 2 段
+    merged: list[str] = []
+    cur = ""
+    for c in clauses:
+        if not cur:
+            cur = c
+        elif len(normalize_text(cur)) + len(normalize_text(c)) <= max_norm:
+            cur += c
+        else:
+            merged.append(cur)
+            cur = c
+    if cur:
+        merged.append(cur)
+
+    # 单个分句仍然过长：硬切
+    final: list[str] = []
+    for piece in merged:
+        norm_len = len(normalize_text(piece))
+        if norm_len <= max_norm + 6:
+            final.append(piece)
+            continue
+        step_chars = int(len(piece) * (max_norm / max(norm_len, 1)))
+        step_chars = max(8, step_chars)
+        start = 0
+        while start < len(piece):
+            chunk = piece[start:start + step_chars].strip()
+            if chunk and normalize_text(chunk):
+                final.append(chunk)
+            start += step_chars
+    return final
+
+
+def parse_paragraphs(raw: str) -> list[list[str]]:
+    cleaned = clean_raw_text(raw)
+    if not cleaned:
+        return []
+    paragraphs: list[list[str]] = []
+    for block in re.split(r"\n\s*\n", cleaned):
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        cues: list[str] = []
+        for line in lines:
+            for sent in _split_sentences(line):
+                cues.extend(_split_long_sentence(sent))
+        if cues:
+            paragraphs.append(cues)
+    return paragraphs
+
+
+@dataclass
+class Cue:
+    index: int
+    paragraph: int
+    text: str
+    norm: str
+    char_start: int
+    char_end: int
+
+    @property
+    def char_count(self) -> int:
+        return self.char_end - self.char_start
+
+
+@dataclass
+class ScriptModel:
+    id: str
+    title: str
+    raw_text: str
+    cues: list[Cue]
+    norm: str
+    created_at: float
+    updated_at: float
+    scene: str = "自定义"
+    source: str = "custom"
+    paragraph_count: int = 0
+
+    @property
+    def total_chars(self) -> int:
+        return len(self.norm)
+
+    @property
+    def estimated_seconds(self) -> int:
+        return max(10, round(self.total_chars / 3.8))
+
+    def cue_index_at(self, pos: int) -> int:
+        """返回光标 pos（已消费的规范化字符数）所在的 cue。"""
+        if not self.cues:
+            return 0
+        pos = max(0, int(pos))
+        for c in self.cues:
+            if pos < c.char_end:
+                return c.index
+        return self.cues[-1].index
+
+    def cue_progress_at(self, pos: int) -> float:
+        if not self.cues:
+            return 0.0
+        c = self.cues[self.cue_index_at(pos)]
+        if pos >= self.total_chars and c.index == len(self.cues) - 1:
+            return 1.0
+        return min(1.0, max(0.0, (pos - c.char_start) / max(1, c.char_count)))
+
+    def overall_progress_at(self, pos: int) -> float:
+        if self.total_chars <= 0:
+            return 0.0
+        return min(1.0, max(0.0, pos / self.total_chars))
+
+    def spoken_prefix(self, cue_index: int, pos: int) -> str:
+        """返回某 cue 中已讲到的原文前缀（按规范化字符数估算）。"""
+        c = self.cues[cue_index]
+        consumed = max(0, min(c.char_count, pos - c.char_start))
+        if consumed <= 0:
+            return ""
+        if consumed >= c.char_count:
+            return c.text
+        count = 0
+        out: list[str] = []
+        for ch in c.text:
+            if ch.isalnum():
+                if count >= consumed:
+                    break
+                count += 1
+            out.append(ch)
+        return "".join(out)
+
+    def remaining_text(self, cue_index: int, pos: int) -> str:
+        c = self.cues[cue_index]
+        prefix = self.spoken_prefix(cue_index, pos)
+        if prefix and c.text.startswith(prefix):
+            return c.text[len(prefix):].strip()
+        # 近似回退
+        consumed = max(0, min(c.char_count, pos - c.char_start))
+        return c.text if consumed < c.char_count * 0.25 else ""
+
+    def cue_start(self, cue_index: int) -> int:
+        cue_index = max(0, min(len(self.cues) - 1, cue_index))
+        return self.cues[cue_index].char_start
+
+    def cue_end(self, cue_index: int) -> int:
+        cue_index = max(0, min(len(self.cues) - 1, cue_index))
+        return self.cues[cue_index].char_end
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "scene": self.scene,
+            "source": self.source,
+            "raw_text": self.raw_text,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "total_chars": self.total_chars,
+            "estimated_seconds": self.estimated_seconds,
+            "paragraph_count": self.paragraph_count,
+            "cues": [asdict(c) for c in self.cues],
+        }
+
+    def meta_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "scene": self.scene,
+            "source": self.source,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "total_chars": self.total_chars,
+            "estimated_seconds": self.estimated_seconds,
+            "cue_count": len(self.cues),
+            "paragraph_count": self.paragraph_count,
+        }
+
+
+def build_script(raw_text: str, title: str | None = None, scene: str = "自定义",
+                 source: str = "custom", script_id: str | None = None) -> ScriptModel:
+    paragraphs = parse_paragraphs(raw_text)
+    cues: list[Cue] = []
+    cursor = 0
+    for p_idx, para in enumerate(paragraphs):
+        for text in para:
+            norm = normalize_text(text)
+            if not norm:
+                continue
+            cue = Cue(
+                index=len(cues),
+                paragraph=p_idx,
+                text=text,
+                norm=norm,
+                char_start=cursor,
+                char_end=cursor + len(norm),
+            )
+            cues.append(cue)
+            cursor += len(norm)
+    norm_all = "".join(c.norm for c in cues)
+    now = time.time()
+    if not title:
+        first = cues[0].text if cues else "未命名稿件"
+        title = first[:16] + ("…" if len(first) > 16 else "")
+    return ScriptModel(
+        id=script_id or uuid.uuid4().hex[:12],
+        title=title.strip() or "未命名稿件",
+        raw_text=raw_text.strip(),
+        cues=cues,
+        norm=norm_all,
+        created_at=now,
+        updated_at=now,
+        scene=scene or "自定义",
+        source=source,
+        paragraph_count=len(paragraphs),
+    )
+
+
+def script_from_dict(data: dict) -> ScriptModel:
+    cues = [Cue(**c) for c in data.get("cues", [])]
+    return ScriptModel(
+        id=data["id"],
+        title=data.get("title", "未命名稿件"),
+        raw_text=data.get("raw_text", ""),
+        cues=cues,
+        norm=data.get("norm", "".join(c.norm for c in cues)),
+        created_at=data.get("created_at", time.time()),
+        updated_at=data.get("updated_at", time.time()),
+        scene=data.get("scene", "自定义"),
+        source=data.get("source", "custom"),
+        paragraph_count=data.get("paragraph_count", 0),
+    )

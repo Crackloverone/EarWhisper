@@ -1,0 +1,472 @@
+"""耳语提词 FastAPI 后端：稿本 API、音频缓存、WebSocket 实时提词会话、静态前端。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .asr import get_engine
+from .config import VOICE_PROFILES, settings
+from .hotwords import build_hotword_bias
+from .llm import get_llm
+from .script_model import SAMPLE_SCRIPTS, build_script
+from .semantic import get_semantic
+from .speaker import get_speaker
+from .session import CoachSession
+from .storage import ScriptStore, sample_list
+from .tts import get_tts
+
+AUDIO_KEY_RE = re.compile(r"^[a-f0-9]{8,40}$")
+
+
+class ScriptCreateBody(BaseModel):
+    title: str = Field(default="", max_length=120)
+    text: str = Field(min_length=1, max_length=20000)
+    scene: str = Field(default="自定义", max_length=20)
+
+
+class ScriptUpdateBody(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=120)
+    text: Optional[str] = Field(default=None, max_length=20000)
+    scene: Optional[str] = Field(default=None, max_length=20)
+
+
+class PrewarmBody(BaseModel):
+    script_id: str
+    voice: Optional[str] = None
+    speed: int = 0
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.store = ScriptStore()
+    app.state.engine = get_engine()
+    app.state.tts = get_tts()
+    app.state.llm = get_llm()
+    app.state.semantic = get_semantic() if settings.semantic_enabled else None
+    app.state.speaker = get_speaker() if settings.speaker_enabled else None
+    app.state.started_at = time.time()
+    try:
+        await app.state.llm.startup()
+    except Exception:
+        pass
+    if app.state.semantic is not None:
+        try:
+            threading.Thread(target=app.state.semantic.ensure_loaded, daemon=True, name="semantic-load").start()
+        except Exception:
+            pass
+
+    # 预热 TTS 工作进程（主声道 + 并行保底声道各自独立预热一条，不阻塞启动）
+    def _warm_tts():
+        voice = settings.default_voice
+        try:
+            app.state.tts.ensure("耳语提词，准备就绪。", voice, 0, timeout=30.0, lane="main")
+        except Exception:
+            pass
+        try:
+            if getattr(app.state.tts, "supports_speculative", lambda v: False)(voice):
+                app.state.tts.ensure("备用声道已就绪。", voice, 0, timeout=30.0, lane="spec")
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_tts, daemon=True, name="tts-warmup").start()
+
+    # 后台预热 jieba + 已有稿本热词表，避免首次连接会话时阻塞 3–5 秒
+    def _warm_hotwords():
+        try:
+            import jieba
+            jieba.setLogLevel(30)
+            list(jieba.cut("预热热词"))
+            if settings.hotwords_enabled:
+                for meta in app.state.store.list_meta():
+                    sc = app.state.store.get(meta.get("id", ""))
+                    if sc is not None:
+                        build_hotword_bias(sc)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_hotwords, daemon=True, name="hotword-warmup").start()
+    yield
+    try:
+        await app.state.llm.close()
+    except Exception:
+        pass
+    try:
+        app.state.tts.close()
+    except Exception:
+        pass
+
+
+app = FastAPI(title="耳语提词 EarWhisper", version=settings.version, lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ------------------------------------------------------------------ 工具
+def resolve_script(script_id: str):
+    store: ScriptStore = app.state.store
+    script = store.get(script_id)
+    if script is not None:
+        return script
+    for s in SAMPLE_SCRIPTS:
+        if s["id"] == script_id:
+            return build_script(s["text"], title=s["title"], scene=s["scene"], source="sample", script_id=s["id"])
+    return None
+
+
+def prewarm_script_audio(script, voice: str, speed: int = 0, limit: Optional[int] = None) -> None:
+    tts = app.state.tts
+    if not tts.available:
+        return
+    texts = [c.text for c in script.cues]
+    if limit:
+        texts = texts[:limit]
+
+    def run():
+        for text in texts:
+            try:
+                tts.ensure(text, voice, speed, timeout=15.0, priority=1)
+            except Exception:
+                pass
+
+    threading.Thread(target=run, daemon=True, name=f"prewarm-{script.id}").start()
+
+
+# ------------------------------------------------------------------ 基础 API
+@app.get("/api/health")
+async def health():
+    engine = app.state.engine
+    tts = app.state.tts
+    llm = app.state.llm
+    return {
+        "ok": True,
+        "version": settings.version,
+        "uptime_seconds": round(time.time() - app.state.started_at, 1),
+        "models": {
+            "asr": engine.info.to_dict(),
+            "vad": {"ready": engine.info.vad_ready},
+            "tts": {
+                "available": tts.available,
+                "voices": [
+                    {"id": v["id"], "name": v["name"], "style": v["style"]}
+                    for v in VOICE_PROFILES.values()
+                ],
+                "engine": tts.engine_label if tts.available else "browser-fallback",
+                "model": "vits-piper-zh_CN-xiao_ya-medium + vits-melo-tts-zh_en",
+                "error": tts.error,
+                "speculative_lane": bool(getattr(tts, "supports_speculative", lambda v: False)(settings.default_voice)),
+            },
+            "llm": llm.status(),
+            "semantic": (app.state.semantic.status() if getattr(app.state, "semantic", None) is not None else {"enabled": False}),
+            "speaker": (app.state.speaker.status() if getattr(app.state, "speaker", None) is not None else {"enabled": False, "available": False}),
+            "features": {
+                "second_pass_asr": bool(settings.asr_second_pass),
+                "hotwords": bool(settings.hotwords_enabled),
+                "semantic_fallback": bool(settings.semantic_enabled),
+                "speaker_gate": bool(settings.speaker_enabled),
+                "parallel_llm_tts": bool(settings.llm_parallel and settings.tts_speculative_lane),
+                "partial_stability_frames": settings.asr_stable_frames,
+            },
+        },
+        "defaults": {
+            "threshold": settings.default_threshold,
+            "voice": settings.default_voice,
+            "llm_mode": settings.default_llm_mode,
+            "llm_timeout_ms": settings.ollama_timeout_ms,
+            "latency_budget_ms": 1500,
+        },
+        "commands": [
+            {"id": "skip", "label": "跳过", "phrases": ["跳过", "下一段", "下一句"]},
+            {"id": "restart", "label": "重来", "phrases": ["重来", "重讲", "重新开始"]},
+            {"id": "stop", "label": "停", "phrases": ["停", "停下", "暂停"]},
+        ],
+    }
+
+
+@app.get("/api/samples")
+async def samples():
+    return {"samples": sample_list()}
+
+
+@app.post("/api/llm/refresh")
+async def llm_refresh():
+    await app.state.llm.refresh_status()
+    if app.state.llm.ollama_ok and settings.llm_prewarm:
+        asyncio.create_task(app.state.llm._prewarm())
+    return {"llm": app.state.llm.status()}
+
+
+# ------------------------------------------------------------------ 稿本 API
+@app.get("/api/scripts")
+async def list_scripts():
+    return {"scripts": app.state.store.list_meta()}
+
+
+@app.post("/api/scripts")
+async def create_script(body: ScriptCreateBody):
+    raw = (body.text or "").strip()
+    title = (body.title or "").strip()
+    scene = (body.scene or "自定义").strip() or "自定义"
+    if not raw:
+        raise HTTPException(status_code=400, detail="稿子内容不能为空")
+    script = build_script(raw, title=title, scene=scene, source="custom")
+    if not script.cues:
+        raise HTTPException(status_code=400, detail="没有识别到可朗读的正文，请检查稿子内容")
+    app.state.store.save(script)
+    return {"script": script.to_dict()}
+
+
+@app.get("/api/scripts/{script_id}")
+async def get_script(script_id: str):
+    script = resolve_script(script_id)
+    if script is None:
+        raise HTTPException(status_code=404, detail="稿子不存在")
+    return {"script": script.to_dict()}
+
+
+@app.put("/api/scripts/{script_id}")
+async def update_script(script_id: str, body: ScriptUpdateBody):
+    existing = app.state.store.get(script_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="稿子不存在或为内置示例，请另存为新稿")
+    raw = body.text.strip() if body.text is not None else existing.raw_text
+    title = body.title.strip() if body.title is not None else existing.title
+    scene = body.scene.strip() if body.scene is not None else existing.scene
+    if not raw:
+        raise HTTPException(status_code=400, detail="稿子内容不能为空")
+    script = build_script(raw, title=title or "未命名稿件", scene=scene or "自定义",
+                          source=existing.source, script_id=script_id)
+    if not script.cues:
+        raise HTTPException(status_code=400, detail="没有识别到可朗读的正文")
+    script.created_at = existing.created_at
+    app.state.store.save(script)
+    return {"script": script.to_dict()}
+
+
+@app.delete("/api/scripts/{script_id}")
+async def delete_script(script_id: str):
+    ok = app.state.store.delete(script_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="稿子不存在或为内置示例")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ 语音与音频
+@app.post("/api/tts/prewarm")
+async def tts_prewarm(body: PrewarmBody):
+    script = resolve_script(body.script_id)
+    if script is None:
+        raise HTTPException(status_code=404, detail="稿子不存在")
+    voice = body.voice if body.voice in VOICE_PROFILES else settings.default_voice
+    prewarm_script_audio(script, voice, int(body.speed), limit=None)
+    return {"ok": True, "queued": len(script.cues), "voice": voice}
+
+
+@app.get("/api/tts/cue/{script_id}/{cue_index}")
+async def tts_cue(script_id: str, cue_index: int, voice: Optional[str] = None, speed: int = 0):
+    script = resolve_script(script_id)
+    if script is None:
+        raise HTTPException(status_code=404, detail="稿子不存在")
+    if cue_index < 0 or cue_index >= len(script.cues):
+        raise HTTPException(status_code=404, detail="句子不存在")
+    v = voice if voice in VOICE_PROFILES else settings.default_voice
+    text = script.cues[cue_index].text
+    path = await app.state.tts.ensure_async(text, v, max(-1, min(1, int(speed))))
+    if path is None or not Path(path).exists():
+        raise HTTPException(status_code=503, detail="本地语音合成不可用，请使用浏览器语音兜底")
+    return FileResponse(str(path), media_type="audio/wav", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/tts/preview")
+async def tts_preview(voice: Optional[str] = None, speed: int = 0):
+    v = voice if voice in VOICE_PROFILES else settings.default_voice
+    text = "别紧张，下一句是：下面我将从研究背景开始汇报。"
+    path = await app.state.tts.ensure_async(text, v, max(-1, min(1, int(speed))))
+    if path is None:
+        return {"ok": False, "audio_url": None, "error": "本地语音合成不可用"}
+    return {"ok": True, "audio_url": app.state.tts.url_for(text, v, max(-1, min(1, int(speed)))), "text": text}
+
+
+@app.get("/api/audio/{key}.wav")
+async def get_audio(key: str):
+    if not AUDIO_KEY_RE.match(key):
+        raise HTTPException(status_code=400, detail="非法音频标识")
+    path = settings.data_dir / "audio" / f"{key}.wav"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="音频尚未生成")
+    return FileResponse(str(path), media_type="audio/wav", headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ------------------------------------------------------------------ WebSocket 实时会话
+@app.websocket("/ws/session")
+async def ws_session(websocket: WebSocket, script_id: str = ""):
+    script = resolve_script(script_id)
+    if script is None:
+        await websocket.close(code=4404, reason="script_not_found")
+        return
+    await websocket.accept()
+    send_lock = asyncio.Lock()
+    closed = {"v": False}
+
+    async def send_json(payload: dict) -> None:
+        if closed["v"]:
+            raise RuntimeError("websocket closed")
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        async with send_lock:
+            await websocket.send_text(text)
+
+    session = CoachSession(
+        script=script,
+        send=send_json,
+        engine=app.state.engine,
+        tts=app.state.tts,
+        llm=app.state.llm,
+        semantic=getattr(app.state, "semantic", None),
+        speaker=getattr(app.state, "speaker", None),
+    )
+    session.start_ticker()
+    try:
+        await send_json(session.initial_state())
+        while True:
+            message = await websocket.receive()
+            mtype = message.get("type")
+            if mtype == "websocket.disconnect":
+                break
+            if mtype != "websocket.receive":
+                continue
+            if message.get("bytes") is not None:
+                data = message["bytes"]
+                if len(data) > 256 * 1024:
+                    continue
+                await session.feed_audio(data)
+                continue
+            raw_text = message.get("text")
+            if not raw_text:
+                continue
+            if len(raw_text) > 16384:
+                continue
+            try:
+                data = json.loads(raw_text)
+            except Exception:
+                await send_json({"type": "error", "message": "消息格式错误"})
+                continue
+            if not isinstance(data, dict):
+                continue
+            await _dispatch_ws_message(session, data, send_json)
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        try:
+            await send_json({"type": "error", "message": f"会话异常：{exc}"})
+        except Exception:
+            pass
+    finally:
+        closed["v"] = True
+        session.close()
+
+
+async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> None:
+    mtype = data.get("type")
+    if mtype == "ping":
+        await send_json({"type": "pong", "t": int(time.time() * 1000)})
+        return
+    if mtype == "start":
+        if data.get("config"):
+            session._merge_config(data["config"])
+        await session.start()
+        return
+    if mtype == "pause":
+        await session.pause()
+        return
+    if mtype == "resume":
+        await session.resume()
+        return
+    if mtype == "stop":
+        await session.stop()
+        return
+    if mtype == "config":
+        await session.set_config(data.get("config") if isinstance(data.get("config"), dict) else data)
+        return
+    if mtype == "hold":
+        await session.set_hold(bool(data.get("on")))
+        return
+    if mtype == "sim":
+        await session.sim_text(str(data.get("text", "")), bool(data.get("final", True)))
+        if data.get("settle"):
+            session.sim_settle()
+        return
+    if mtype == "settle":
+        session.sim_settle()
+        return
+    if mtype in ("skip", "restart", "prev", "next", "seek", "control"):
+        action = data.get("action") if mtype == "control" else mtype
+        if action == "skip":
+            await session.skip_cue()
+        elif action == "restart":
+            await session.restart_cue()
+        elif action == "prev":
+            await session.step_cue(-1)
+        elif action == "next":
+            await session.step_cue(1)
+        elif action == "seek":
+            await session.seek_cue(int(data.get("cue", 0)), int(data.get("offset", 0)))
+        elif action == "pause":
+            await session.pause()
+        elif action == "resume":
+            await session.resume()
+        elif action == "stop":
+            await session.stop()
+        elif action == "start":
+            await session.start()
+        else:
+            await send_json({"type": "error", "message": f"未知控制指令：{action}"})
+        return
+    await send_json({"type": "error", "message": f"未知消息类型：{mtype}"})
+
+
+# ------------------------------------------------------------------ 静态资源
+_DIST = settings.frontend_dist
+if (_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(_DIST / "assets")), name="assets")
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str, request: Request):
+    if full_path.startswith("api/") or full_path.startswith("ws/"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    dist = settings.frontend_dist
+    if full_path:
+        candidate = (dist / full_path).resolve()
+        try:
+            candidate.relative_to(dist.resolve())
+        except ValueError:
+            candidate = None
+        if candidate and candidate.is_file():
+            return FileResponse(str(candidate))
+    index = dist / "index.html"
+    if index.exists():
+        return FileResponse(str(index), media_type="text/html", headers={"Cache-Control": "no-cache"})
+    return JSONResponse(
+        {
+            "ok": True,
+            "message": "前端尚未构建：请在 frontend/ 执行 npm install && npm run build，或访问 Vite 开发端口。",
+        },
+        status_code=200,
+    )

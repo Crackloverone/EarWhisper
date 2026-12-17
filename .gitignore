@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 本地配置与运行数据
+.env
+data/audio/
+data/cache/
+data/scripts.json
+
+# 前端依赖与构建缓存
+frontend/node_modules/
+frontend/.vite/
+
+# 开发验收临时区
+_scratch/
+
+# 本地模型体积较大，按 README 第 3 节自行准备
+models/

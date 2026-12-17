@@ -1,0 +1,474 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowLeft, ArrowRight, Check, Clock, FileText, FileUp, Headphones, Layers,
+  Loader2, Mic, Sparkles, Trash2, Upload, Wand2, X,
+} from 'lucide-react'
+import { Brand } from './Brand'
+import Console from './Console'
+import { api } from '../lib/api'
+import { estimateFromText, fmtDate, fmtDuration } from '../lib/format'
+
+const SCENES = ['答辩', '致辞', '面试', '汇报', '自定义']
+const SCENE_HINTS = {
+  答辩: '汇报开场、研究背景、系统设计、实验结果',
+  致辞: '婚礼、毕业、聚会、感谢词',
+  面试: '自我介绍、项目经历、求职陈述',
+  汇报: '结项陈述、周报月报、路演',
+  自定义: '任何你要开口讲的稿子',
+}
+
+const ACCENT_MAP = {
+  答辩: 'orange',
+  致辞: 'rose',
+  面试: 'sage',
+  汇报: 'ink',
+}
+
+function readFileAsText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('文件读取失败'))
+    reader.readAsText(file, 'utf-8')
+  })
+}
+
+export default function Studio({ sampleId, onHome }) {
+  const [scripts, setScripts] = useState([])
+  const [samples, setSamples] = useState([])
+  const [booting, setBooting] = useState(true)
+  const [activeScript, setActiveScript] = useState(null)
+  const [revision, setRevision] = useState(0)
+  const [toast, setToast] = useState(null)
+  const toastTimer = useRef(null)
+  const manualLibraryRef = useRef(false)
+
+  const notify = useCallback((text, tone = 'info') => {
+    setToast({ text, tone, id: Date.now() })
+    window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200)
+  }, [])
+
+  useEffect(() => () => window.clearTimeout(toastTimer.current), [])
+
+  const refreshLibrary = useCallback(async () => {
+    try {
+      const res = await api.listScripts()
+      const list = res.scripts || []
+      setScripts(list)
+      return list
+    } catch (e) {
+      notify(e.message || '稿本库读取失败', 'error')
+      return []
+    }
+  }, [notify])
+
+  const openScript = useCallback((script) => {
+    if (!script) return
+    setActiveScript(script)
+    try {
+      localStorage.setItem('ear_last_script', script.id)
+    } catch (e) { /* 忽略隐私模式存储失败 */ }
+  }, [])
+
+  // 首次进入：按 sampleId → 最近稿 → 空库显示导入页
+  useEffect(() => {
+    let cancelled = false
+    async function boot() {
+      if (manualLibraryRef.current && !sampleId) {
+        manualLibraryRef.current = false
+        setBooting(false)
+        return
+      }
+      setBooting(true)
+      try {
+        api.samples().then((r) => { if (!cancelled) setSamples(r.samples || []) }).catch(() => {})
+        const list = await refreshLibrary()
+        if (cancelled) return
+        if (sampleId) {
+          try {
+            const res = await api.getScript(sampleId)
+            if (!cancelled && res.script) openScript(res.script)
+          } catch (e) {
+            if (!cancelled) notify(e.message || '示例稿件读取失败', 'error')
+          }
+        } else if (activeScript === null) {
+          let recentId = ''
+          try { recentId = localStorage.getItem('ear_last_script') || '' } catch (e) { /* ignore */ }
+          const candidateId = recentId || (list[0] && list[0].id) || ''
+          if (candidateId) {
+            try {
+              const res = await api.getScript(candidateId)
+              if (!cancelled && res.script) openScript(res.script)
+            } catch (e) {
+              // 最近稿已被删除，留在导入页
+            }
+          }
+        }
+      } finally {
+        if (!cancelled) setBooting(false)
+      }
+    }
+    boot()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sampleId])
+
+  const backToLibrary = useCallback(async () => {
+    setActiveScript(null)
+    try { localStorage.removeItem('ear_last_script') } catch (e) { /* ignore */ }
+    if (sampleId) {
+      manualLibraryRef.current = true
+      window.location.hash = '#/studio'
+    }
+    await refreshLibrary()
+  }, [refreshLibrary, sampleId])
+
+  const switchScript = useCallback(async (id) => {
+    try {
+      const res = await api.getScript(id)
+      if (res.script) openScript(res.script)
+    } catch (e) {
+      notify(e.message || '稿件打开失败', 'error')
+    }
+  }, [notify, openScript])
+
+  const handleSavedNew = useCallback(async (script) => {
+    await refreshLibrary()
+    if (script) {
+      setRevision((r) => r + 1)
+      openScript(script)
+    }
+  }, [openScript, refreshLibrary])
+
+  if (activeScript) {
+    return (
+      <Console
+        key={`${activeScript.id}:${revision}`}
+        script={activeScript}
+        onHome={onHome}
+        onBackToLibrary={backToLibrary}
+        onSwitchScript={switchScript}
+        onScriptSaved={handleSavedNew}
+        notify={notify}
+      />
+    )
+  }
+
+  return (
+    <div className="picker">
+      <header className="picker-nav">
+        <Brand onClick={onHome} />
+        <div className="picker-nav-right">
+          <span className="picker-nav-note">本地离线运行 · 不用注册</span>
+          <button type="button" className="btn btn-quiet btn-sm" onClick={onHome}>
+            <ArrowLeft size={15} /> 返回介绍
+          </button>
+        </div>
+      </header>
+
+      {booting ? (
+        <div className="picker-loading">
+          <Loader2 size={26} className="spin" />
+          <span>正在打开你的稿本…</span>
+        </div>
+      ) : (
+        <Importer
+          scripts={scripts}
+          samples={samples}
+          refreshLibrary={refreshLibrary}
+          openScript={openScript}
+          notify={notify}
+        />
+      )}
+
+      {toast && (
+        <div className={`toast toast-${toast.tone}`} key={toast.id}>
+          {toast.tone === 'error' ? <X size={15} /> : <Check size={15} />}
+          <span>{toast.text}</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
+  const [title, setTitle] = useState('')
+  const [scene, setScene] = useState('答辩')
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [reading, setReading] = useState(false)
+  const [confirmId, setConfirmId] = useState(null)
+  const [openingId, setOpeningId] = useState(null)
+  const fileRef = useRef(null)
+  const taRef = useRef(null)
+
+  const estimate = useMemo(() => estimateFromText(text), [text])
+  const canSubmit = estimate.chars >= 8 && !busy
+
+  async function handleFile(e) {
+    const file = e.target.files && e.target.files[0]
+    e.target.value = ''
+    if (!file) return
+    setReading(true)
+    try {
+      let content = ''
+      const lower = (file.name || '').toLowerCase()
+      if (lower.endsWith('.docx')) {
+        const mammoth = await import('mammoth')
+        const buf = await file.arrayBuffer()
+        const out = await mammoth.extractRawText({ arrayBuffer: buf })
+        content = out.value || ''
+      } else if (lower.endsWith('.doc')) {
+        throw new Error('旧版 .doc 请先另存为 .docx 或 .txt 再读取')
+      } else {
+        content = await readFileAsText(file)
+      }
+      content = content.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+      if (!content) throw new Error('这个文件里没有读到文字')
+      setText(content)
+      if (!title.trim()) setTitle(file.name.replace(/\.[^.]+$/, '').slice(0, 40))
+      notify(`已读入「${file.name}」`, 'ok')
+      taRef.current && taRef.current.focus()
+    } catch (err) {
+      notify(err.message || '文件读取失败', 'error')
+    } finally {
+      setReading(false)
+    }
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault()
+    if (!canSubmit) {
+      if (!busy) notify('先把稿子正文放进来（至少一两句话）', 'error')
+      return
+    }
+    setBusy(true)
+    try {
+      const payload = {
+        title: title.trim() || '未命名稿件',
+        text: text.trim(),
+        scene: SCENES.includes(scene) ? scene : '自定义',
+      }
+      const res = await api.createScript(payload)
+      await refreshLibrary()
+      if (res && res.script) {
+        notify(`已切分成 ${res.script.cues.length} 句提词稿`, 'ok')
+        openScript(res.script)
+      }
+    } catch (err) {
+      notify(err.message || '生成提词稿失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleOpen(id) {
+    setOpeningId(id)
+    try {
+      const res = await api.getScript(id)
+      if (res && res.script) openScript(res.script)
+    } catch (err) {
+      notify(err.message || '稿件打开失败', 'error')
+    } finally {
+      setOpeningId(null)
+    }
+  }
+
+  async function handleDelete(id) {
+    try {
+      await api.deleteScript(id)
+      setConfirmId(null)
+      await refreshLibrary()
+      notify('已从稿本库删除', 'ok')
+    } catch (err) {
+      notify(err.message || '删除失败', 'error')
+    }
+  }
+
+  return (
+    <main className="picker-main">
+      <section className="picker-head">
+        <div>
+          <span className="section-kicker">STEP 01 · 把稿子交给它</span>
+          <h1>先放进一篇稿子，<br /><em>剩下的交给耳朵。</em></h1>
+        </div>
+        <div className="picker-head-side">
+          <p>粘贴正文、读入 Word 或 Markdown 文件都可以。系统会自动把它切成一句一句的「提词单元」，并提前把语音提示准备好。</p>
+          <ul className="picker-points">
+            <li><Check size={14} /> 自动断句，长句拆成一次能听完的小句</li>
+            <li><Check size={14} /> 标点、Markdown 记号与舞台提示会被自动清理</li>
+            <li><Check size={14} /> 稿子只保存在本机 <code>data/</code> 目录</li>
+          </ul>
+        </div>
+      </section>
+
+      <section className="picker-grid">
+        <aside className="library-panel">
+          <div className="panel-title-row">
+            <div>
+              <span className="panel-kicker">我的稿本</span>
+              <h2>写过的稿子</h2>
+            </div>
+            <span className="pill pill-line">{scripts.length} 篇</span>
+          </div>
+
+          {scripts.length === 0 ? (
+            <div className="library-empty">
+              <div className="library-empty-icon"><FileText size={22} /></div>
+              <b>稿本库还是空的</b>
+              <p>在右边粘贴一段稿子，或者挑下面的示例稿，30 秒就能开始第一次耳语提词。</p>
+            </div>
+          ) : (
+            <ul className="library-list">
+              {scripts.map((s) => (
+                <li key={s.id} className="library-item">
+                  <button type="button" className="library-open" onClick={() => handleOpen(s.id)} disabled={!!openingId}>
+                    <span className="library-title">{s.title}</span>
+                    <span className="library-meta">
+                      <span>{s.scene}</span>
+                      <i />
+                      <span>{s.cue_count} 句</span>
+                      <i />
+                      <span>{fmtDuration(s.estimated_seconds)}</span>
+                      {s.updated_at ? (<><i /><span>{fmtDate(s.updated_at)}</span></>) : null}
+                    </span>
+                    <span className="library-go">
+                      {openingId === s.id ? <Loader2 size={15} className="spin" /> : <ArrowRight size={15} />}
+                    </span>
+                  </button>
+                  {confirmId === s.id ? (
+                    <span className="library-confirm">
+                      <button type="button" className="btn btn-sm lib-danger" onClick={() => handleDelete(s.id)}>确认删除</button>
+                      <button type="button" className="btn btn-sm btn-quiet" onClick={() => setConfirmId(null)}>取消</button>
+                    </span>
+                  ) : (
+                    <button type="button" className="icon-btn library-del" title="删除这份稿子" onClick={() => setConfirmId(s.id)}>
+                      <Trash2 size={15} />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="library-tip">
+            <Headphones size={15} />
+            <p>戴上任意一副带麦克风的耳机，点开始后正常讲就行。平时它是闭麦的，只有你停住才小声补下一句。</p>
+          </div>
+        </aside>
+
+        <form className="importer-panel" onSubmit={handleSubmit}>
+          <div className="importer-top">
+            <div className="importer-title-field">
+              <label htmlFor="imp-title">稿子标题</label>
+              <input
+                id="imp-title"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="例如：毕业答辩 · 开场陈述"
+                maxLength={60}
+                autoComplete="off"
+              />
+            </div>
+            <div className="importer-scene">
+              <span className="importer-label">使用场景</span>
+              <div className="scene-chips">
+                {SCENES.map((s) => (
+                  <button
+                    type="button"
+                    key={s}
+                    className={`scene-chip${scene === s ? ' is-on' : ''}`}
+                    onClick={() => setScene(s)}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+              <span className="scene-hint">{SCENE_HINTS[scene] || SCENE_HINTS['自定义']}</span>
+            </div>
+          </div>
+
+          <div className="importer-body">
+            <div className="importer-body-head">
+              <label htmlFor="imp-text">正文</label>
+              <div className="importer-tools">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".txt,.md,.markdown,.docx"
+                  onChange={handleFile}
+                  hidden
+                />
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => fileRef.current && fileRef.current.click()} disabled={reading}>
+                  {reading ? <Loader2 size={14} className="spin" /> : <Upload size={14} />}
+                  读取文件
+                </button>
+                {text ? (
+                  <button type="button" className="btn btn-sm btn-quiet" onClick={() => { setText(''); setTitle(''); taRef.current && taRef.current.focus() }}>
+                    <X size={14} /> 清空
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <textarea
+              id="imp-text"
+              ref={taRef}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={'在这里粘贴你的稿子，或者点右上角「读取文件」导入 .txt / .md / .docx。\n\n支持多段落；每个句号、问号、感叹号都会被切成一句独立的提词单元。'}
+              spellCheck={false}
+            />
+            <div className="importer-foot">
+              <div className="importer-estimate">
+                <span><b>{estimate.cues}</b> 句提词</span>
+                <i />
+                <span><b>{estimate.chars}</b> 字</span>
+                <i />
+                <span><Clock size={12} /> 约 <b>{fmtDuration(estimate.seconds)}</b></span>
+              </div>
+              <button type="submit" className="btn btn-primary btn-lg importer-submit" disabled={!canSubmit}>
+                {busy ? <Loader2 size={17} className="spin" /> : <Wand2 size={17} />}
+                {busy ? '正在切分与预热…' : '生成提词稿 →'}
+              </button>
+            </div>
+          </div>
+          <p className="importer-readme">
+            <FileUp size={13} /> 支持纯文本、Markdown、Word（.docx）。不会上传到任何云端，模型与稿子都在本机。
+          </p>
+        </form>
+      </section>
+
+      <section className="picker-samples">
+        <div className="picker-samples-head">
+          <div>
+            <span className="panel-kicker">没带稿子？</span>
+            <h2>用一篇示例稿直接体验</h2>
+          </div>
+          <p>示例稿不会写进你的稿本库，点开就能进提词台。</p>
+        </div>
+        <div className="sample-grid">
+          {samples.map((s) => {
+            const accent = ACCENT_MAP[s.scene] || s.accent || 'ink'
+            const line = (s.text || '').split(/\n+/).filter(Boolean)[0] || ''
+            return (
+              <article key={s.id} className={`sample-card accent-${accent}`}>
+                <div className="sample-top">
+                  <span className="sample-tag">{s.scene}</span>
+                  <span className="sample-meta">{s.cue_count} 句 · 约 {fmtDuration(s.estimated_seconds)}</span>
+                </div>
+                <h3>{s.title}</h3>
+                <p>{line}</p>
+                <button type="button" className="sample-go" onClick={() => handleOpen(s.id)} disabled={!!openingId}>
+                  {openingId === s.id ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                  用这篇试试
+                  <ArrowRight size={14} />
+                </button>
+              </article>
+            )
+          })}
+        </div>
+      </section>
+    </main>
+  )
+}

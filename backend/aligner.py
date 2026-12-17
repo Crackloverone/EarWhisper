@@ -1,0 +1,675 @@
+"""关键词窗口 + 编辑距离的流式模糊对齐。
+
+设计目标：
+- 不要求逐字一致：ASR 错字、口语改口、虚词增删都能继续前进；
+- 允许跳稿：当前方出现强匹配时，自动跳到新的位置；
+- 允许重来：检测到讲者回到当前句开头时，回退到句首；
+- 防抖：小噪声不会推动进度，远距离跳转需要中等以上证据（或两次确认）。
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, asdict
+from typing import Optional
+
+from .script_model import ScriptModel, normalize_text
+
+# 分值统一乘 10，使用整数 DP
+MATCH = 20
+PY_MATCH = 14       # 同音/近音字（拼音归一后相同），不再当成错字重罚
+MISMATCH = -9
+EXTRA_SPOKEN = -10   # 说了稿子里没有的字（语气词、改口插入）
+SKIP_SCRIPT = -7     # 稿子里有但没说的字（跳词、概括）
+NEG = -10 ** 9
+
+_PINYIN_CACHE: dict[str, str] = {}
+_PY_INIT_MAP = (("zh", "z"), ("ch", "c"), ("sh", "s"))
+_PY_FINAL_MAP = (("iang", "ian"), ("uang", "uan"), ("ang", "an"), ("eng", "en"), ("ing", "in"))
+
+
+def _norm_pinyin(py: str) -> str:
+    p = (py or "").lower().replace("ü", "v").replace("u:", "v")
+    if not p:
+        return ""
+    for a, b in _PY_INIT_MAP:
+        if p.startswith(a):
+            p = b + p[len(a):]
+            break
+    for a, b in _PY_FINAL_MAP:
+        if p.endswith(a):
+            p = p[:-len(a)] + b
+            break
+    return p
+
+
+def pinyin_of(ch: str) -> str:
+    """单字拼音（去声调、做前后鼻音/平翘舌归并）；非汉字返回空串。"""
+    if not ch or not ("\u4e00" <= ch <= "\u9fff"):
+        return ""
+    cached = _PINYIN_CACHE.get(ch)
+    if cached is not None:
+        return cached
+    py = ""
+    try:
+        from pypinyin import Style, lazy_pinyin
+        arr = lazy_pinyin(ch, style=Style.NORMAL, errors="ignore")
+        if arr:
+            py = _norm_pinyin(arr[0])
+    except Exception:
+        py = ""
+    _PINYIN_CACHE[ch] = py
+    return py
+
+# 触发条件（阈值均以整数分计）
+NORMAL_MIN_SCORE = 30
+NORMAL_MIN_FUZZY = 0.45
+JUMP_MIN_SCORE = 55
+JUMP_MIN_FUZZY = 0.50
+JUMP_MIN_MATCHES = 4
+JUMP_MIN_DENSITY = 0.45
+JUMP_INSTANT_SCORE = 85
+JUMP_INSTANT_MATCHES = 5
+JUMP_INSTANT_FUZZY = 0.54
+JUMP_INSTANT_DENSITY = 0.50
+RESTART_MIN_SCORE = 75
+RESTART_MIN_FUZZY = 0.70
+RESTART_MIN_MATCHES = 4
+
+# 局部搜索窗口（字符数）；更远处依靠关键词（二元组）锚点定位
+LOCAL_LOOKBACK = 28
+LOCAL_LOOKAHEAD = 260
+ANCHOR_REGIONS = 3
+ANCHOR_CLUSTER_GAP = 16
+ANCHOR_WINDOW_PAD = 40
+
+
+@dataclass
+class AlignResult:
+    pos: int
+    cue_index: int
+    cue_offset: int
+    cue_progress: float
+    overall_progress: float
+    delta: int
+    changed: bool
+    jump: Optional[str] = None          # forward / skip / restart / None
+    matched_text: str = ""
+    aligned_script: str = ""
+    aligned_start: int = 0
+    aligned_end: int = 0
+    confidence: float = 0.0
+    score: int = 0
+    pending_jump: bool = False
+    finished: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _align_suffix(t: str, s: str, offset: int,
+                  t_py: Optional[list[str]] = None,
+                  s_py: Optional[list[str]] = None,
+                  use_pinyin: bool = True) -> Optional[dict]:
+    """把 t 整体半全局对齐到 s 的某个子串（字符 + 拼音混合编辑距离）。
+
+    - t 的开头可以落在 s 的任意位置（行 0 全为 0）；
+    - 结尾允许少量多说的尾字，但绝不白送稿子末尾没说的字；
+    - 同音/近音字（平翘舌、前后鼻音归并）给 PY_MATCH 分而不是错字罚分。
+    """
+    L, M = len(t), len(s)
+    if L == 0 or M == 0:
+        return None
+    if use_pinyin:
+        if t_py is None:
+            t_py = [pinyin_of(c) for c in t]
+        if s_py is None:
+            s_py = [pinyin_of(c) for c in s]
+    else:
+        t_py = [""] * L
+        s_py = [""] * M
+    D = [[NEG] * (M + 1) for _ in range(L + 1)]
+    P = [[0] * (M + 1) for _ in range(L + 1)]
+    for j in range(M + 1):
+        D[0][j] = 0
+        P[0][j] = 4  # 自由起点
+
+    for i in range(1, L + 1):
+        row, prow = D[i], D[i - 1]
+        rowp, prowp = P[i], P[i - 1]
+        ti = t[i - 1]
+        ti_py = t_py[i - 1]
+        row[0] = prow[0] + EXTRA_SPOKEN
+        rowp[0] = 2
+        for j in range(1, M + 1):
+            sj = s[j - 1]
+            if ti == sj:
+                sub = MATCH
+            elif ti_py and ti_py == s_py[j - 1]:
+                sub = PY_MATCH
+            else:
+                sub = MISMATCH
+            diag = prow[j - 1] + sub
+            up = prow[j] + EXTRA_SPOKEN
+            left = row[j - 1] + SKIP_SCRIPT
+            if diag >= up and diag >= left:
+                row[j] = diag
+                rowp[j] = 1
+            elif up >= left:
+                row[j] = up
+                rowp[j] = 2
+            else:
+                row[j] = left
+                rowp[j] = 3
+
+    # 结尾允许少量“多说的字”（语气词、改口拖尾），但绝不白送稿子末尾没说的字：
+    # 只考虑最后一个操作是 diag（对上稿子）或 up（多说的尾字）的终点，
+    # 这样“……失准了”不会硬把“了”错配到下一句开头的“整”。
+    best_val = NEG
+    best_j = 0
+    for j in range(1, M + 1):
+        if P[L][j] == 3:
+            continue
+        val = D[L][j]
+        if val > best_val:
+            best_val = val
+            best_j = j
+    if best_j == 0 or best_val <= NEG // 2:
+        return None
+
+    # 回溯
+    i, j = L, best_j
+    matches = 0
+    exact_matches = 0
+    py_matches = 0
+    mismatches = 0
+    extra_spoken = 0
+    skipped_script = 0
+    matched_positions: list[int] = []
+    matched_cols: list[int] = []
+    while i > 0:
+        op = P[i][j]
+        if op == 1:
+            i -= 1
+            j -= 1
+            if t[i] == s[j]:
+                matches += 1
+                exact_matches += 1
+                matched_positions.append(offset + j)
+                matched_cols.append(j)
+            elif t_py[i] and t_py[i] == s_py[j]:
+                matches += 1
+                py_matches += 1
+                matched_positions.append(offset + j)
+                matched_cols.append(j)
+            else:
+                mismatches += 1
+        elif op == 2:
+            i -= 1
+            extra_spoken += 1
+        elif op == 3:
+            j -= 1
+            skipped_script += 1
+        else:
+            break
+    if not matched_positions:
+        return None
+    matched_positions.reverse()
+    matched_cols.reverse()
+    last_matched_col = max(matched_cols)
+    start_global = offset + j
+    end_global = offset + last_matched_col
+    spoken_cols = matches + mismatches + extra_spoken
+    # 同音字给 0.65 的置信权重，避免靠一堆近音字制造虚假的高匹配率
+    fuzzy = (exact_matches + 0.65 * py_matches) / spoken_cols if spoken_cols else 0.0
+    return {
+        "score": best_val,
+        "matches": matches,
+        "exact_matches": exact_matches,
+        "py_matches": py_matches,
+        "mismatches": mismatches,
+        "extra": extra_spoken,
+        "skipped": skipped_script,
+        "fuzzy": fuzzy,
+        "start": start_global,
+        "end": end_global,
+        "new_pos": end_global + 1,
+        "aligned_script": s[min(matched_cols):last_matched_col + 1],
+        "matched_positions": matched_positions,
+        "suffix": t,
+    }
+
+
+class ScriptAligner:
+    def __init__(self, script: ScriptModel):
+        self.script = script
+        self.pos: int = 0
+        self.pending_target: Optional[int] = None
+        self.pending_streak: int = 0
+        self._last_matched_key: tuple[int, int] = (0, -1)
+        self.last_result: Optional[AlignResult] = None
+        # 稿子全文的二元组倒排表：用于在整篇稿子里快速找到局部窗口之外的讲稿位置
+        norm = script.norm
+        index: dict[str, list[int]] = {}
+        for i in range(max(0, len(norm) - 1)):
+            index.setdefault(norm[i:i + 2], []).append(i)
+        self._bigram_index = index
+        self._script_py = [pinyin_of(c) for c in norm]
+
+    # ---------- 手动控制 ----------
+    def reset(self, pos: int = 0) -> AlignResult:
+        self.pos = self._clamp(pos)
+        self.pending_target = None
+        self.pending_streak = 0
+        self._last_matched_key = (self.pos, -1)
+        self.last_result = self._snapshot(0, None, "", "", self.pos, self.pos, 0.0, 0)
+        return self.last_result
+
+    def seek(self, pos: int) -> AlignResult:
+        return self.reset(pos)
+
+    def seek_cue(self, cue_index: int, offset: int = 0) -> AlignResult:
+        cues = self.script.cues
+        if not cues:
+            return self.reset(0)
+        ci = max(0, min(len(cues) - 1, int(cue_index)))
+        c = cues[ci]
+        return self.reset(c.char_start + max(0, min(c.char_count, int(offset))))
+
+    def skip_cue(self) -> AlignResult:
+        """跳到下一句。当前句尚未讲完时，从下一句句首开始。"""
+        cues = self.script.cues
+        if not cues:
+            return self.reset(0)
+        ci = self.script.cue_index_at(self.pos)
+        cur = cues[ci]
+        if self.pos >= self.script.total_chars:
+            return self.reset(self.script.total_chars)
+        # 如果光标正好在句首，跳过整句；否则也跳到下一句句首
+        nxt = min(len(cues) - 1, ci + 1)
+        if ci >= len(cues) - 1:
+            return self.reset(self.script.total_chars)
+        return self.reset(cues[nxt].char_start)
+
+    def restart_cue(self) -> AlignResult:
+        cues = self.script.cues
+        if not cues:
+            return self.reset(0)
+        ci = self.script.cue_index_at(self.pos)
+        return self.reset(cues[ci].char_start)
+
+    def advance_cue(self, delta: int = 1) -> AlignResult:
+        cues = self.script.cues
+        if not cues:
+            return self.reset(0)
+        ci = max(0, min(len(cues) - 1, self.script.cue_index_at(self.pos) + delta))
+        return self.seek_cue(ci)
+
+    # ---------- 核心：喂入一段转写文本 ----------
+    def update(self, transcript: str) -> AlignResult:
+        script = self.script
+        total = script.total_chars
+        if total == 0 or not script.cues:
+            return self.reset(0)
+
+        T_full = normalize_text(transcript)
+        if len(T_full) < 2:
+            return self._no_change()
+
+        T = T_full[-72:]
+        pos = self.pos
+        cur_idx = script.cue_index_at(pos)
+        cur = script.cues[cur_idx]
+        finished = pos >= total
+
+        # 搜索窗口：当前位置附近 + 全文关键词锚点区域（支持跨大段跳稿）
+        win_start = min(max(0, pos - LOCAL_LOOKBACK), cur.char_start)
+        win_end = min(total, max(pos + LOCAL_LOOKAHEAD, cur.char_end + 120))
+        if finished:
+            win_start = max(0, win_end - 380)
+        windows: list[tuple[int, int]] = []
+        if win_end > win_start:
+            windows.append((win_start, win_end))
+        for lo, hi in self._anchor_windows(T, pos, win_start, win_end):
+            if hi > lo and not any(lo >= a and hi <= b for a, b in windows):
+                windows.append((lo, hi))
+
+        # 选取若干尾缀长度（短尾缀反应快，长尾缀更稳）
+        lens = {4, 7, 10, 14, 18, 23, 28, 36}
+        suffixes: list[str] = []
+        nT = len(T)
+        if nT <= 3:
+            suffixes.append(T)
+        else:
+            for L in sorted(lens):
+                if L <= nT:
+                    suffixes.append(T[-L:])
+            if nT not in lens and nT <= 40:
+                suffixes.append(T)
+        # 去重并保留较短后缀优先（短后缀失败时再试长后缀）
+        seen: set[str] = set()
+        uniq_suffixes: list[str] = []
+        for suf in suffixes:
+            if suf not in seen:
+                seen.add(suf)
+                uniq_suffixes.append(suf)
+
+        candidates: list[dict] = []
+        cur_end = cur.char_end
+        for w_start, w_end in windows:
+            s_win = script.norm[w_start:w_end]
+            if not s_win:
+                continue
+            s_win_py = self._script_py[w_start:w_end]
+            for suf in uniq_suffixes:
+                res = _align_suffix(suf, s_win, w_start,
+                                    [pinyin_of(c) for c in suf], s_win_py)
+                if not res:
+                    continue
+                res["suffix_len"] = len(suf)
+                new_pos = self._clamp(res["new_pos"])
+                res["new_pos"] = new_pos
+                ahead = new_pos - pos
+                matches = res["matches"]
+                fuzzy = res["fuzzy"]
+                score = res["score"]
+
+                if matches < 2 or fuzzy < NORMAL_MIN_FUZZY:
+                    continue
+                if res["suffix_len"] <= 3:
+                    # 极短尾缀只接受完全命中，避免“今天”“我们”等常见词乱跳
+                    if matches != res["suffix_len"] or res["mismatches"] or res["extra"]:
+                        continue
+                    if ahead > 12 or new_pos < pos:
+                        continue
+
+                is_back = new_pos < pos
+                # “跳”的判定：对齐从当前位置明显之后开始，并落到当前句之后。
+                # 如果只是改口漏说了几个字（start 紧贴 pos），仍按自然前进处理，
+                # 否则会被过严的跳稿阈值卡住，导致进度停在上一段。
+                is_jump = (
+                    (not is_back)
+                    and res["start"] > pos + 8
+                    and (ahead > 15 or new_pos > cur_end + 6)
+                )
+
+                if is_back:
+                    back = pos - new_pos
+                    # 重来：尾缀必须从“回到的那一句”的句首开始，且证据足够强
+                    target_idx = script.cue_index_at(new_pos)
+                    target_cue = script.cues[target_idx]
+                    at_cue_start = (
+                        abs(res["start"] - target_cue.char_start) <= 2
+                        and res["end"] >= target_cue.char_start
+                    )
+                    strong_back = (
+                        matches >= RESTART_MIN_MATCHES
+                        and fuzzy >= RESTART_MIN_FUZZY
+                        and score >= RESTART_MIN_SCORE
+                    )
+                    within_same_or_prev = (
+                        target_idx in (cur_idx, cur_idx - 1)
+                        and (back <= 6 or res["start"] >= target_cue.char_start - 2)
+                    )
+                    if back <= 6 and matches >= 2 and within_same_or_prev:
+                        # 允许少量重复/回看，但不能跨句回退
+                        res["kind"] = "restart"
+                        res["adj"] = score - 4
+                        candidates.append(res)
+                    elif strong_back and at_cue_start and within_same_or_prev and back > 3:
+                        res["kind"] = "restart"
+                        res["adj"] = score + 8
+                        candidates.append(res)
+                    continue
+
+                if ahead <= 0:
+                    continue
+
+                if is_jump:
+                    # 跳转时整段对齐都应来自尚未讲到的部分，按稿子侧密度再筛一次
+                    span = res["end"] - res["start"] + 1
+                    density = matches / max(1, span)
+                    if density < JUMP_MIN_DENSITY:
+                        continue
+                    medium = (
+                        matches >= JUMP_MIN_MATCHES
+                        and fuzzy >= JUMP_MIN_FUZZY
+                        and score >= JUMP_MIN_SCORE
+                        and density >= JUMP_MIN_DENSITY
+                    )
+                    instant = (
+                        matches >= JUMP_INSTANT_MATCHES
+                        and fuzzy >= JUMP_INSTANT_FUZZY
+                        and score >= JUMP_INSTANT_SCORE
+                        and density >= JUMP_INSTANT_DENSITY
+                    )
+                    if not medium:
+                        continue
+                    res["kind"] = "jump"
+                    res["instant"] = instant
+                    res["adj"] = score - 4  # 比同分自然前进略保守
+                    res["density"] = density
+                    candidates.append(res)
+                else:
+                    # 自然前进：只统计“尚未讲到的稿子部分”，已讲过的旧前缀不能给噪声凑分
+                    end_global = res["end"]
+                    if end_global < pos:
+                        continue
+                    new_span = end_global - pos + 1
+                    new_matches = sum(1 for p in res["matched_positions"] if p >= pos)
+                    density = new_matches / max(1, new_span)
+                    # 跨句边界时，如果整段匹配从很早开始但新部分很短，至少要有 2 个新匹配
+                    if new_matches < 2 or new_matches < min(2, ahead):
+                        continue
+                    if density < 0.35:
+                        continue
+                    if score < NORMAL_MIN_SCORE:
+                        continue
+                    res["kind"] = "forward"
+                    res["instant"] = True
+                    res["new_matches"] = new_matches
+                    res["density"] = density
+                    # 按真实匹配证据排序，仅给贴近当前进度的候选一点小幅偏好
+                    res["adj"] = score + 10 + int(density * 8)
+                    candidates.append(res)
+
+        if not candidates:
+            self.pending_target = None
+            self.pending_streak = 0
+            return self._no_change()
+
+        # 不再无条件让“局部自然前进”压过远处强匹配：按对齐证据（得分/匹配率）统一比较。
+        # 只有强跳候选明显优于局部候选时才跳，避免被当前段落的偶发碰字拖住。
+        natural = [c for c in candidates if c["kind"] in ("forward", "restart")]
+        jumps = [c for c in candidates if c["kind"] == "jump"]
+        natural.sort(key=lambda c: (c["adj"], c["matches"], c["score"]), reverse=True)
+        jumps.sort(key=lambda c: (c["adj"], c["matches"], c["score"]), reverse=True)
+
+        chosen: Optional[dict] = None
+        pending_jump = False
+        top_nat = natural[0] if natural else None
+        top_jump = jumps[0] if jumps else None
+        top_fwd = next((c for c in natural if c["kind"] == "forward"), None)
+        take_jump = False
+        if top_jump is not None:
+            far_jump = (
+                top_jump["new_pos"] - pos > 160
+                or script.cue_index_at(top_jump["new_pos"]) > cur_idx + 4
+            )
+            if far_jump:
+                # 稿子里存在前后相似/重复段落时，远处候选可能只因“说法像”而得分更高。
+                # 远跳必须同时满足：证据足够长（≥8 个匹配字）、匹配率与密度够高，
+                # 并且本地没有能对上的自然前进候选；短句相似绝不能把中间整段判成已读。
+                far_ok = (
+                    top_jump["matches"] >= 8
+                    and top_jump["fuzzy"] >= 0.66
+                    and top_jump.get("density", 0.0) >= 0.55
+                )
+                if not far_ok:
+                    take_jump = False
+                elif top_fwd is not None and top_fwd["fuzzy"] >= 0.56 and top_fwd["matches"] >= 4:
+                    take_jump = (
+                        top_jump["fuzzy"] >= 0.88
+                        and top_jump["score"] >= top_fwd["score"] + 60
+                        and top_fwd["fuzzy"] <= 0.68
+                    )
+                elif top_nat is None:
+                    take_jump = True
+                else:
+                    compare = top_fwd or top_nat
+                    take_jump = (
+                        top_jump["fuzzy"] >= compare["fuzzy"] + 0.08
+                        and top_jump["adj"] > compare["adj"] + 12
+                    )
+            elif top_nat is None:
+                take_jump = True
+            elif top_jump["adj"] > top_nat["adj"] + 8:
+                take_jump = True
+        if take_jump:
+            if top_jump.get("instant"):
+                chosen = top_jump
+            else:
+                # 中等证据的跳转需要连续两次指向同一目标才确认
+                target = top_jump["new_pos"]
+                if self.pending_target is not None and abs(target - self.pending_target) <= 20:
+                    self.pending_streak += 1
+                else:
+                    self.pending_target = target
+                    self.pending_streak = 1
+                if self.pending_streak >= 2:
+                    chosen = top_jump
+                else:
+                    pending_jump = True
+                    self.pending_target = target
+                    return self._no_change(pending_jump=True, target=target)
+        else:
+            chosen = top_nat
+
+        self.pending_target = None
+        self.pending_streak = 0
+        if chosen is None:
+            return self._no_change()
+
+        new_pos = self._clamp(chosen["new_pos"])
+        old_pos = self.pos
+        self.pos = new_pos
+        kind = chosen["kind"]
+        jump_label = "skip" if kind == "jump" else ("restart" if kind == "restart" else "forward")
+        if new_pos == old_pos:
+            jump_label = None
+        self._last_matched_key = (new_pos, chosen["start"])
+        result = self._snapshot(
+            delta=new_pos - old_pos,
+            jump=jump_label,
+            matched_text=chosen["suffix"],
+            aligned_script=chosen["aligned_script"],
+            aligned_start=chosen["start"],
+            aligned_end=chosen["end"],
+            confidence=round(float(chosen["fuzzy"]), 3),
+            score=int(chosen["score"]),
+        )
+        self.last_result = result
+        return result
+
+    # ---------- 辅助：对候选识别文本按稿本打分（两遍识别择优 / 语义兜底校验） ----------
+    def score_text(self, text: str, around: Optional[int] = None,
+                   use_pinyin: bool = True, ahead: int = 220) -> tuple[int, float, int]:
+        """返回 (匹配得分, 字符级匹配率, 结束位置)，用于比较两段候选转写谁更贴合稿本。"""
+        norm = normalize_text(text)[-60:]
+        if not norm:
+            return -10 ** 9, 0.0, self.pos
+        base = self.pos if around is None else self._clamp(around)
+        lo = max(0, base - 24)
+        hi = min(self.script.total_chars, base + ahead)
+        s_win = self.script.norm[lo:hi]
+        if not s_win:
+            return -10 ** 9, 0.0, base
+        res = _align_suffix(
+            norm, s_win, lo,
+            [pinyin_of(c) for c in norm] if use_pinyin else [""] * len(norm),
+            self._script_py[lo:hi] if use_pinyin else [""] * len(s_win),
+            use_pinyin=use_pinyin,
+        )
+        if not res:
+            return -10 ** 9, 0.0, base
+        return int(res["score"]), float(res["fuzzy"]), int(res["new_pos"])
+
+    # ---------- 内部工具 ----------
+    def _anchor_windows(self, T: str, pos: int, local_lo: int, local_hi: int) -> list[tuple[int, int]]:
+        """用最近语音的二元组在整篇稿子里定位候选区域，支持跨大段跳稿。"""
+        norm = self.script.norm
+        total = len(norm)
+        tail = T[-60:]
+        if len(tail) < 2:
+            return []
+        hits: list[int] = []
+        for i in range(len(tail) - 1):
+            plist = self._bigram_index.get(tail[i:i + 2])
+            if plist:
+                # 常见二元组可能命中很多位置，限制单次贡献
+                hits.extend(plist[:24])
+        if not hits:
+            return []
+        hits = sorted(set(hits))
+        clusters: list[list[int]] = []
+        cur = [hits[0]]
+        for p in hits[1:]:
+            if p - cur[-1] <= ANCHOR_CLUSTER_GAP:
+                cur.append(p)
+            else:
+                clusters.append(cur)
+                cur = [p]
+        clusters.append(cur)
+        # 命中越密、跨度越像一段话的簇优先
+        clusters.sort(key=lambda c: (len(c), c[-1] - c[0]), reverse=True)
+        out: list[tuple[int, int]] = []
+        for cl in clusters:
+            if len(cl) < 2:
+                continue
+            lo = max(0, cl[0] - ANCHOR_WINDOW_PAD)
+            hi = min(total, cl[-1] + len(tail) + ANCHOR_WINDOW_PAD)
+            # 完全被局部窗口覆盖就不重复跑
+            if lo >= local_lo and hi <= local_hi:
+                continue
+            out.append((lo, hi))
+            if len(out) >= ANCHOR_REGIONS:
+                break
+        return out
+
+    def _clamp(self, pos: int) -> int:
+        return max(0, min(self.script.total_chars, int(pos)))
+
+    def _snapshot(self, delta: int, jump: Optional[str], matched_text: str,
+                  aligned_script: str, aligned_start: int, aligned_end: int,
+                  confidence: float, score: int) -> AlignResult:
+        script = self.script
+        total = script.total_chars
+        pos = self._clamp(self.pos)
+        ci = script.cue_index_at(pos)
+        c = script.cues[ci] if script.cues else None
+        cue_offset = max(0, pos - c.char_start) if c else 0
+        cue_progress = script.cue_progress_at(pos)
+        overall = script.overall_progress_at(pos)
+        return AlignResult(
+            pos=pos,
+            cue_index=ci,
+            cue_offset=cue_offset,
+            cue_progress=round(cue_progress, 4),
+            overall_progress=round(overall, 4),
+            delta=delta,
+            changed=(delta != 0),
+            jump=jump,
+            matched_text=matched_text,
+            aligned_script=aligned_script,
+            aligned_start=aligned_start,
+            aligned_end=aligned_end,
+            confidence=confidence,
+            score=score,
+            pending_jump=False,
+            finished=pos >= total,
+        )
+
+    def _no_change(self, pending_jump: bool = False, target: Optional[int] = None) -> AlignResult:
+        res = self._snapshot(0, None, "", "", self.pos, self.pos, 0.0, 0)
+        res.pending_jump = pending_jump
+        self.last_result = res
+        return res

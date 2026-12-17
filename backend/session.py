@@ -1,0 +1,1528 @@
+"""单次提词会话：音频 -> VAD/流式 ASR -> 模糊对齐 -> 卡顿检测 -> 耳语提示 -> 恢复识别。
+
+所有状态变更都会通过事件推送给前端：
+session_state / tick / asr / align / jump / whisper / whisper_cancel / resume / command / event
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+import uuid
+from collections import deque
+from typing import Any, Awaitable, Callable, Optional
+
+import numpy as np
+
+from .aligner import AlignResult, ScriptAligner
+from .asr import SileroVAD, SpeechEngine
+from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
+from .hotwords import build_hotword_bias
+from .llm import Hint, LLMService
+from .script_model import ScriptModel, normalize_text
+from .semantic import SemanticMatcher
+from .speaker import SpeakerGate, SpeakerVerifier
+from .tts import TTSService
+
+SAMPLE_RATE = 16000
+VAD_FRAME = 512
+TICK_INTERVAL = 0.10
+QUIET_GRACE = 0.32          # 最后一个“有意义的词”之后至少安静这么久才提示
+VOICE_GRACE_CAP = 1.6       # 即使识别一直在吐字，超过阈值这么久无新进度也强制提示
+ACTIVE_VAD_HOLD = 0.36      # VAD 活跃保持时间
+MAX_ALIGN_CHARS = 260
+MAX_REPEATS_PER_CUE = 2
+# 同一轮停顿里两次耳语之间的最小间隔：至少让上一句耳语完整播完，再留一点反应时间。
+# 否则长句会被冷却时间提前打断、不断从开头重播，听起来像反复卡在第一个字。
+MIN_WHISPER_REPEAT_GAP = 4.2
+_SPEECH_CHARS_PER_SEC = 4.5
+_REPEAT_AUDIO_GUARD = 0.8
+
+
+def whisper_repeat_gap(threshold: float, whisper: Optional[dict] = None) -> float:
+    gap = max(MIN_WHISPER_REPEAT_GAP, float(threshold) * 2.1)
+    if whisper:
+        norm_len = len(normalize_text(whisper.get("text") or ""))
+        if norm_len > 0:
+            # 按中文播报语速估算音频长度，再留 0.8s 给讲者接上
+            gap = max(gap, min(12.0, norm_len / _SPEECH_CHARS_PER_SEC + _REPEAT_AUDIO_GUARD))
+    return gap
+
+_FILLER_RE = re.compile(r"(嗯+|啊+|呃+|额+|哦+|噢+|唔+|唉+|哎+|那个|这个|就是|然后|那什么|怎么说呢|嗯呐)+")
+
+_COMMANDS: list[tuple[str, list[str]]] = [
+    ("skip", ["跳过", "下一段", "下一句", "跳到下一段", "跳过去", "skip", "next"]),
+    ("restart", ["重来", "重讲", "重新开始", "从头开始", "从头来", "再来一遍", "restart"]),
+    ("stop", ["停", "停下", "暂停", "停止", "停一下", "先停一下", "别说了", "stop"]),
+]
+_COMMAND_FILLERS = {"嗯", "啊", "呃", "额", "那", "好", "请", "先", "我们", "那就", "好的"}
+
+
+def detect_voice_command(text: str) -> Optional[str]:
+    """只把完整、简短的指令句识别为命令，避免正常讲稿误触。"""
+    norm = normalize_text(text)
+    if not norm or len(norm) > 10:
+        return None
+    for cmd, phrases in _COMMANDS:
+        for phrase in phrases:
+            np_ = normalize_text(phrase)
+            if not np_:
+                continue
+            if norm == np_:
+                return cmd
+            if len(np_) >= 2 and norm.endswith(np_):
+                prefix = norm[: -len(np_)]
+                if prefix in _COMMAND_FILLERS:
+                    return cmd
+    return None
+
+
+def is_substantive(text: str) -> bool:
+    """去掉语气词后是否还有实际内容，用来区分“卡壳语气词”和“正在改口讲述”。"""
+    norm = normalize_text(text)
+    if len(norm) < 2:
+        return False
+    stripped = _FILLER_RE.sub("", norm)
+    return len(stripped) >= 2
+
+
+class CoachSession:
+    def __init__(
+        self,
+        script: ScriptModel,
+        send: Callable[[dict], Awaitable[None]],
+        engine: SpeechEngine,
+        tts: TTSService,
+        llm: LLMService,
+        config: Optional[dict] = None,
+        semantic: Optional[SemanticMatcher] = None,
+        speaker: Optional[SpeakerVerifier] = None,
+    ):
+        self.id = uuid.uuid4().hex[:12]
+        self.script = script
+        self._send = send
+        self.engine = engine
+        self.tts = tts
+        self.llm = llm
+        self.semantic = semantic
+        self.speaker = speaker
+        self.speaker_gate: Optional[SpeakerGate] = SpeakerGate(speaker) if speaker is not None else None
+        self._speaker_snapshot: Optional[dict] = None
+        self.closed = False
+        self.aligner = ScriptAligner(script)
+        try:
+            self.hotwords = build_hotword_bias(script) if settings.hotwords_enabled else None
+        except Exception:
+            self.hotwords = None
+        self._hw_cache: dict[str, tuple[str, bool]] = {}
+
+        self.config: dict[str, Any] = {
+            "threshold": float(settings.default_threshold),
+            "llm_mode": settings.default_llm_mode if settings.default_llm_mode in ("auto", "script", "ollama", "api") else "auto",
+            "voice": settings.default_voice if settings.default_voice in VOICE_PROFILES else DEFAULT_VOICE,
+            "speed": 0,
+            "whisper_enabled": True,
+            "repeat_limit": MAX_REPEATS_PER_CUE,
+        }
+        if config:
+            self._merge_config(config)
+
+        self.events: deque[dict] = deque(maxlen=40)
+        self.stats: dict[str, Any] = {
+            "whisper_count": 0,
+            "resume_count": 0,
+            "asr_chars": 0,
+            "jump_count": 0,
+            "restart_count": 0,
+            "response_ms": [],
+            "lead_ms": [],
+            "resume_ms": [],
+            "total_stalled_seconds": 0.0,
+            "asr_ms": [],
+            "hotword_fixes": 0,
+            "semantic_jumps": 0,
+            "speaker_rejected": 0,
+        }
+
+        # 运行时状态
+        self.started = False
+        self.paused = False
+        self.holding = False
+        self.finished = False
+        self.started_at: Optional[float] = None
+        self.ended_at: Optional[float] = None
+        self.hold_started_at: Optional[float] = None
+        self.last_progress_at: float = 0.0
+        self.last_substantive_voice_at: float = -1e9
+        self.last_vad_activity: float = -1e9
+        self.excursion_start: float = 0.0
+
+        self.partial = ""
+        self.align_committed = ""
+        self.heard: list[str] = []
+
+        self.asr_stream = None
+        self._vad_buf = np.zeros(0, dtype=np.float32)
+        self._vad_probs: deque[float] = deque(maxlen=8)
+        self._vad_state = None
+        # 当前语句的原始 16k 音频（用于端点两遍识别复核）
+        self._utt_audio: list[np.ndarray] = []
+        self._utt_audio_len = 0
+        self._utt_started_at: Optional[float] = None
+        # partial 稳定性确认：ASR 结果回退/改写时等待连续确认，单调增长立即生效
+        self._pending_partial = ""
+        self._pending_partial_count = 0
+        self._last_applied_partial_norm = ""
+        # 语义召回兜底（异步，不阻塞音频管线）
+        self._last_semantic_at = 0.0
+        self._semantic_busy = False
+        self._semantic_generation = 0
+
+        self.whisper_pending = False
+        self.whisper_generation = 0
+        self.last_whisper: Optional[dict] = None
+        self.last_whisper_time: Optional[float] = None
+        self.last_whisper_cue: Optional[int] = None
+        self.cue_whisper_count = 0
+        self.whispered_in_excursion = False
+        self.trigger_count = 0
+
+        self._tick_task: Optional[asyncio.Task] = None
+        if self.engine.vad and self.engine.vad.available:
+            self.vad: SileroVAD = SileroVAD(session=self.engine.vad._session)
+        else:
+            self.vad = SileroVAD(None, session=None)
+
+    # ------------------------------------------------------------------ 配置
+    def _merge_config(self, data: dict) -> None:
+        cfg = self.config
+        if "threshold" in data:
+            try:
+                cfg["threshold"] = max(1.0, min(4.0, round(float(data["threshold"]), 2)))
+            except (TypeError, ValueError):
+                pass
+        if "llm_mode" in data and data["llm_mode"] in ("auto", "script", "ollama", "api"):
+            cfg["llm_mode"] = data["llm_mode"]
+        if "voice" in data and data["voice"] in VOICE_PROFILES:
+            cfg["voice"] = data["voice"]
+        if "speed" in data:
+            try:
+                cfg["speed"] = max(-1, min(1, int(data["speed"])))
+            except (TypeError, ValueError):
+                pass
+        if "whisper_enabled" in data:
+            cfg["whisper_enabled"] = bool(data["whisper_enabled"])
+        if "repeat_limit" in data:
+            try:
+                cfg["repeat_limit"] = max(1, min(3, int(data["repeat_limit"])))
+            except (TypeError, ValueError):
+                pass
+
+    async def set_config(self, data: dict) -> None:
+        self._merge_config(data or {})
+        await self.send_state()
+
+    # ------------------------------------------------------------------ 发送
+    async def _emit(self, payload: dict) -> None:
+        if self.closed:
+            return
+        try:
+            await self._send(payload)
+        except Exception:
+            self.closed = True
+
+    def _add_event(self, kind: str, title: str, detail: str = "", **extra) -> dict:
+        ev = {
+            "id": uuid.uuid4().hex[:10],
+            "t": int(time.time() * 1000),
+            "kind": kind,
+            "title": title,
+            "detail": detail,
+        }
+        ev.update(extra)
+        self.events.appendleft(ev)
+        return ev
+
+    def _now(self) -> float:
+        return asyncio.get_running_loop().time()
+
+    # ------------------------------------------------------------------ 生命周期
+    async def start(self) -> None:
+        now = self._now()
+        self.whisper_generation += 1
+        self.paused = False
+        self.holding = False
+        self.hold_started_at = None
+        self.finished = False
+        self.started = True
+        self.started_at = now
+        self.ended_at = None
+        self.last_progress_at = now
+        self.last_substantive_voice_at = now - 100.0
+        self.last_vad_activity = now - 100.0
+        self.excursion_start = now
+        self.partial = ""
+        self.align_committed = ""
+        self.heard = []
+        self.whisper_pending = False
+        self.last_whisper = None
+        self.last_whisper_time = None
+        self.last_whisper_cue = None
+        self.cue_whisper_count = 0
+        self.whispered_in_excursion = False
+        self.trigger_count = 0
+        self.aligner.reset(0)
+        self.align_committed = ""
+        if self.speaker_gate is not None:
+            self.speaker_gate.reset()
+        self._speaker_snapshot = self._take_speaker_snapshot()
+        self._semantic_generation += 1
+        self._reset_audio_pipeline()
+        if self.semantic is not None and settings.semantic_enabled:
+            try:
+                import threading
+                threading.Thread(target=self.semantic.prepare, args=(self.script,), daemon=True,
+                                 name="semantic-prepare").start()
+            except Exception:
+                pass
+        self._add_event("start", "开始提词", "正在监听你的讲述，停顿超过阈值才会开口")
+        await self.send_state()
+
+    async def pause(self) -> None:
+        if not self.started or self.finished or self.paused:
+            return
+        self.paused = True
+        self.holding = False
+        self.hold_started_at = None
+        self._cancel_pending(emit=False)
+        self.partial = ""
+        self.align_committed = ""
+        self._reset_audio_pipeline(keep_pos=True)
+        self._add_event("pause", "暂停耳语", "已暂停监听与提示")
+        await self.send_state()
+
+    async def resume(self) -> None:
+        if not self.started or self.finished or not self.paused:
+            return
+        now = self._now()
+        self.paused = False
+        self.last_progress_at = now
+        self.last_substantive_voice_at = now - 100.0
+        self.last_vad_activity = now - 100.0
+        self.excursion_start = now
+        self.whisper_pending = False
+        self.last_whisper = None
+        self.last_whisper_time = None
+        self.last_whisper_cue = None
+        self.cue_whisper_count = 0
+        self.whispered_in_excursion = False
+        self.whisper_generation += 1
+        self._reset_audio_pipeline(keep_pos=True)
+        self._add_event("resume_session", "继续提词", "已恢复监听")
+        await self.send_state()
+
+    async def stop(self) -> None:
+        if not self.started or self.finished:
+            return
+        now = self._now()
+        self.finished = True
+        self.paused = False
+        self.holding = False
+        self.hold_started_at = None
+        self.ended_at = now
+        self._cancel_pending(emit=False)
+        self._reset_audio_pipeline(keep_pos=True)
+        self._add_event("finish", "本次提词结束", f"共触发 {self.stats['whisper_count']} 次耳语")
+        await self.send_state()
+
+    async def set_hold(self, on: bool) -> None:
+        if not self.started or self.finished:
+            return
+        if on:
+            if self.holding:
+                return
+            self.holding = True
+            self.hold_started_at = self._now()
+            self._cancel_pending(emit=False)
+            self._add_event("hold", "我自己停一下", "手动停顿期间不会触发耳语，再次开口自动恢复")
+        else:
+            if not self.holding:
+                return
+            now = self._now()
+            self.holding = False
+            self.hold_started_at = None
+            self.last_progress_at = now
+            self.last_substantive_voice_at = now - 100.0
+            self.excursion_start = now
+            self.last_whisper = None
+            self.last_whisper_time = None
+            self.last_whisper_cue = None
+            self.cue_whisper_count = 0
+            self.whispered_in_excursion = False
+            self.whisper_generation += 1
+            self._add_event("unhold", "恢复监听", "继续讲，耳语会在卡顿时出现")
+        await self.send_state()
+
+    # ------------------------------------------------------------------ 手动控制
+    async def seek_cue(self, cue_index: int, offset: int = 0, kind: str = "seek") -> None:
+        res = self.aligner.seek_cue(int(cue_index), int(offset))
+        await self._after_manual_jump(res, kind, f"已定位到第 {res.cue_index + 1} 句")
+
+    async def skip_cue(self, kind: str = "skip") -> None:
+        res = self.aligner.skip_cue()
+        await self._after_manual_jump(res, kind, "已跳过当前句" if not res.finished else "已跳到稿末")
+
+    async def restart_cue(self, kind: str = "restart") -> None:
+        res = self.aligner.restart_cue()
+        await self._after_manual_jump(res, kind, "已回到当前句开头")
+
+    async def step_cue(self, delta: int) -> None:
+        res = self.aligner.advance_cue(int(delta))
+        await self._after_manual_jump(res, "skip" if delta > 0 else "seek", "已切换句子")
+
+    async def _after_manual_jump(self, res: AlignResult, kind: str, detail: str) -> None:
+        now = self._now()
+        self.whisper_generation += 1
+        self.whisper_pending = False
+        self.last_whisper = None
+        self.last_whisper_time = None
+        self.last_whisper_cue = None
+        self.cue_whisper_count = 0
+        self.whispered_in_excursion = False
+        self.holding = False
+        self.hold_started_at = None
+        self.partial = ""
+        self.align_committed = ""
+        self._reset_audio_pipeline(keep_pos=True)
+        if self.started:
+            self.last_progress_at = now
+            self.last_substantive_voice_at = now - 100.0
+            self.last_vad_activity = now - 100.0
+            self.excursion_start = now
+            if kind == "skip":
+                self.stats["jump_count"] += 1
+            elif kind == "restart":
+                self.stats["restart_count"] += 1
+        if res.finished and self.started:
+            self.finished = True
+            self.paused = False
+            self.ended_at = now
+            detail = "已到稿末，本次提词完成"
+        elif self.started:
+            self.finished = False
+        title = {
+            "skip": "跳过这一段",
+            "restart": "回到句首",
+            "seek": "手动定位",
+            "prev": "上一句",
+        }.get(kind, "切换句子")
+        jump_event = self._add_event(kind, title, detail)
+        await self._emit({
+            "type": "jump",
+            "kind": kind,
+            "cue_index": res.cue_index,
+            "pos": res.pos,
+            "detail": detail,
+            "event": jump_event,
+            "stats": self._stats_snapshot(now),
+        })
+        await self.send_state()
+
+    # ------------------------------------------------------------------ 音频管线
+    def _reset_audio_pipeline(self, keep_pos: bool = True) -> None:
+        if self.asr_stream is None or True:
+            self.asr_stream = self.engine.new_stream()
+        if self.asr_stream is not None and not keep_pos:
+            self.engine.reset_stream(self.asr_stream)
+        self._vad_buf = np.zeros(0, dtype=np.float32)
+        self._vad_probs.clear()
+        self.last_vad_activity = self._now() - 100.0
+        self._utt_audio = []
+        self._utt_audio_len = 0
+        self._utt_started_at = None
+        self._pending_partial = ""
+        self._pending_partial_count = 0
+        self._last_applied_partial_norm = ""
+        if self.speaker_gate is not None:
+            # 保留已记住的声纹，只清掉当前校验窗口，避免跨停顿/跳转混合声音
+            self.speaker_gate.clear_probe()
+        try:
+            self._vad_state = self.vad.new_state()
+        except Exception:
+            self._vad_state = None
+
+    def _cancel_pending(self, emit: bool = False) -> None:
+        was_pending = self.whisper_pending
+        self.whisper_generation += 1
+        self.whisper_pending = False
+        if emit and was_pending:
+            asyncio.create_task(self._emit({"type": "whisper_cancel", "reason": "state_change"}))
+
+    def _vad_active(self, now: float) -> bool:
+        return (now - self.last_vad_activity) < ACTIVE_VAD_HOLD
+
+    def _process_audio_sync(self, samples: np.ndarray, now: float) -> dict:
+        """在工作线程里跑 VAD + 声纹门控 + 流式 ASR，避免 ONNX 推理阻塞事件循环。"""
+        # 1) VAD：按 512 样本分帧
+        if self._vad_buf.size:
+            buf = np.concatenate((self._vad_buf, samples))
+        else:
+            buf = samples
+        pos = 0
+        voiced = False
+        while len(buf) - pos >= VAD_FRAME:
+            frame = buf[pos:pos + VAD_FRAME]
+            pos += VAD_FRAME
+            try:
+                prob, self._vad_state = self.vad.prob(frame, self._vad_state)
+            except Exception:
+                prob = 1.0 if float(np.sqrt(np.mean(frame ** 2))) > 0.02 else 0.0
+            self._vad_probs.append(prob)
+            if prob >= settings.vad_threshold:
+                self.last_vad_activity = now
+                voiced = True
+        # VAD 帧是 512 样本（32ms）、音频块是 20ms；短块跨帧时用最近概率兜底判断有声
+        if not voiced and self._vad_probs and self._vad_probs[-1] >= settings.vad_threshold:
+            voiced = True
+        self._vad_buf = buf[pos:].copy() if pos < len(buf) else np.zeros(0, dtype=np.float32)
+
+        # 2) 声纹门控：开局记录讲者声纹，之后非讲者声音不送入 ASR
+        gate_event = None
+        similarity = None
+        chunks: list[np.ndarray] = []
+        if self.speaker_gate is not None:
+            g = self.speaker_gate.feed(samples, voiced)
+            action = g.get("action")
+            gate_event = g.get("event")
+            similarity = g.get("similarity")
+            if action == "reject":
+                if self.asr_stream is not None:
+                    self.engine.reset_stream(self.asr_stream)
+                return {
+                    "text": "", "endpoint": False, "accepted": [],
+                    "speaker_event": "rejected", "similarity": similarity,
+                    "voiced": bool(voiced), "action": action,
+                }
+            if action == "drop":
+                return {
+                    "text": "", "endpoint": False, "accepted": [],
+                    "speaker_event": None, "similarity": similarity,
+                    "voiced": bool(voiced), "action": action,
+                }
+            fed = g.get("samples")
+            if fed is not None and len(fed):
+                chunks = [np.asarray(fed, dtype=np.float32).reshape(-1)]
+        else:
+            chunks = [samples]
+
+        # 3) 流式 ASR（只喂通过声纹门控的音频）
+        text, endpoint = "", False
+        accepted: list[np.ndarray] = []
+        if self.asr_stream is not None and self.engine.info.asr_ready:
+            for chunk in chunks:
+                text, endpoint = self.engine.accept_and_decode(self.asr_stream, chunk)
+                accepted.append(chunk)
+        return {
+            "text": text, "endpoint": bool(endpoint), "accepted": accepted,
+            "speaker_event": gate_event, "similarity": similarity,
+            "voiced": bool(voiced), "action": "pass",
+        }
+
+    async def feed_audio(self, pcm: bytes) -> None:
+        if self.closed or not self.started or self.paused or self.finished:
+            return
+        if not pcm:
+            return
+        if len(pcm) % 2 == 1:
+            pcm = pcm[:-1]
+        try:
+            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        except Exception:
+            return
+        if samples.size == 0:
+            return
+        now = self._now()
+        if self._utt_started_at is None:
+            self._utt_started_at = now
+
+        t0 = time.perf_counter()
+        res = await asyncio.to_thread(self._process_audio_sync, samples, now)
+        dec_ms = int((time.perf_counter() - t0) * 1000)
+        self.stats["asr_ms"].append(dec_ms)
+        if len(self.stats["asr_ms"]) > 200:
+            self.stats["asr_ms"] = self.stats["asr_ms"][-200:]
+
+        speaker_event = res.get("speaker_event")
+        accepted = res.get("accepted") or []
+        if speaker_event == "rejected":
+            await self._handle_speaker_rejected(res.get("similarity"))
+            return
+
+        # 只有通过声纹门控的音频才进入两遍识别缓存（非讲者声音不落任何记录）
+        for chunk in accepted:
+            if chunk is None or not len(chunk):
+                continue
+            self._utt_audio.append(chunk)
+            self._utt_audio_len += int(chunk.size)
+            if self._utt_audio_len > 16000 * 25:
+                while self._utt_audio and self._utt_audio_len > 16000 * 20:
+                    old = self._utt_audio.pop(0)
+                    self._utt_audio_len -= int(old.size)
+
+        if not accepted and res.get("voiced"):
+            # 其他人的声音持续存在时，不要让卡顿计时误以为讲者安静下来而触发耳语
+            self.last_substantive_voice_at = now
+
+        if speaker_event == "enrolled":
+            ev = self._add_event("speaker", "声纹已记录", "已悄悄记住你的声音，之后会自动忽略其他人的说话")
+            await self._emit({
+                "type": "speaker", "enrolled": True, "accepted": True, "similarity": 1.0,
+                "event": ev, "stats": self._stats_snapshot(now),
+            })
+        elif speaker_event == "accepted":
+            sim = float(res.get("similarity") or 0.0)
+            ev = self._add_event("speaker", "声纹重新匹配", "讲者回来了，继续记录你的演讲")
+            await self._emit({
+                "type": "speaker", "enrolled": True, "accepted": True,
+                "similarity": round(sim, 3), "event": ev, "stats": self._stats_snapshot(now),
+            })
+
+        await self._on_asr_update(res.get("text", ""), bool(res.get("endpoint")), now)
+        if speaker_event in ("enrolled", "accepted", "window_ok"):
+            self._speaker_snapshot = self._take_speaker_snapshot()
+
+    def _apply_hotwords(self, text: str) -> tuple[str, bool]:
+        if not text or self.hotwords is None:
+            return text, False
+        cached = self._hw_cache.get(text)
+        if cached is not None:
+            return cached
+        out, changed = self.hotwords.correct_with_flag(text)
+        if changed:
+            self.stats["hotword_fixes"] = int(self.stats.get("hotword_fixes", 0)) + 1
+        self._hw_cache[text] = (out, changed)
+        if len(self._hw_cache) > 256:
+            for k in list(self._hw_cache.keys())[:64]:
+                self._hw_cache.pop(k, None)
+        return out, changed
+
+    def _partial_stable_ready(self, text: str, endpoint: bool) -> bool:
+        """ASR partial 稳定性确认：单调增长立即生效；回退/改写需要连续几帧一致。"""
+        if endpoint:
+            return True
+        norm = normalize_text(text)
+        prev = self._last_applied_partial_norm
+        if not prev or norm.startswith(prev):
+            self._pending_partial = ""
+            self._pending_partial_count = 0
+            return True
+        if norm == self._pending_partial:
+            self._pending_partial_count += 1
+        else:
+            self._pending_partial = norm
+            self._pending_partial_count = 1
+        need = max(1, int(settings.asr_stable_frames))
+        return self._pending_partial_count >= need
+
+    def _reset_utt_buffers(self, reset_stream: bool = True) -> None:
+        self._utt_audio = []
+        self._utt_audio_len = 0
+        self._utt_started_at = None
+        self._pending_partial = ""
+        self._pending_partial_count = 0
+        self._last_applied_partial_norm = ""
+        if reset_stream and not self.closed:
+            self.engine.reset_stream(self.asr_stream)
+
+    # ------------------------------------------------------------------ 声纹门控
+    def _take_speaker_snapshot(self) -> dict:
+        return {
+            "pos": int(self.aligner.pos),
+            "align_committed": self.align_committed,
+            "heard": list(self.heard),
+            "last_progress_at": self.last_progress_at,
+            "last_substantive_voice_at": self.last_substantive_voice_at,
+            "asr_chars": int(self.stats.get("asr_chars", 0)),
+            "finished": bool(self.finished),
+            "ended_at": self.ended_at,
+        }
+
+    def _restore_speaker_snapshot(self, snap: dict) -> None:
+        self.aligner.seek(int(snap.get("pos", 0)))
+        self.align_committed = snap.get("align_committed", "")
+        self.heard = list(snap.get("heard", []))
+        self.last_progress_at = float(snap.get("last_progress_at", self.last_progress_at))
+        self.last_substantive_voice_at = float(snap.get("last_substantive_voice_at", self.last_substantive_voice_at))
+        self.stats["asr_chars"] = int(snap.get("asr_chars", 0))
+        self.finished = bool(snap.get("finished", False))
+        self.ended_at = snap.get("ended_at")
+        self.partial = ""
+        self._pending_partial = ""
+        self._pending_partial_count = 0
+        self._last_applied_partial_norm = ""
+
+    async def _handle_speaker_rejected(self, similarity: Optional[float]) -> None:
+        """检测到非讲者：丢弃这一小段并回滚到上一个已确认的讲者进度。"""
+        self.stats["speaker_rejected"] = int(self.stats.get("speaker_rejected", 0)) + 1
+        snap = self._speaker_snapshot
+        if snap is not None:
+            self._restore_speaker_snapshot(snap)
+        else:
+            self.partial = ""
+        self._reset_utt_buffers(reset_stream=True)
+        sim = float(similarity or 0.0)
+        threshold = float(self.speaker_gate.threshold) if self.speaker_gate is not None else 0.0
+        ev = self._add_event(
+            "speaker", "已忽略其他人的声音",
+            f"声纹相似度 {sim:.2f}，低于阈值 {threshold:.2f}，这段不计入演讲进度",
+            similarity=round(sim, 3),
+        )
+        await self._emit({
+            "type": "speaker", "enrolled": True, "accepted": False,
+            "similarity": round(sim, 3), "theta": threshold,
+            "event": ev, "stats": self._stats_snapshot(self._now()),
+        })
+        await self.send_state()
+
+    async def _refine_utterance(self, streaming_text: str) -> str:
+        """端点两遍识别：离线 Paraformer 重解当前句，再按稿本匹配度择优融合。"""
+        text = (streaming_text or "").strip()
+        if not settings.asr_second_pass or not text:
+            return text
+        info = getattr(self.engine, "info", None)
+        if not (info is not None and getattr(info, "final_ready", False)):
+            return text
+        if not self._utt_audio or not hasattr(self.engine, "refine"):
+            return text
+        try:
+            audio = np.concatenate(self._utt_audio)
+            refined = await asyncio.to_thread(self.engine.refine, audio, text)
+            refined = (refined or "").strip()
+        except Exception:
+            return text
+        if not refined or refined == text:
+            return text
+        ns, nr = normalize_text(text), normalize_text(refined)
+        if len(nr) < max(4, int(len(ns) * 0.72)):
+            return text  # 离线模型把英文术语/半句丢掉了，不采用
+        try:
+            s_score, s_fuzzy, _ = self.aligner.score_text(text, use_pinyin=False)
+            r_score, r_fuzzy, _ = self.aligner.score_text(refined, use_pinyin=False)
+        except Exception:
+            return text
+        # 只有离线结果在“逐字贴合稿本”上明显更好（同音纠错/补全）才替换
+        if r_score >= s_score + 8 and r_fuzzy >= s_fuzzy + 0.02:
+            return refined
+        if r_fuzzy >= s_fuzzy + 0.08 and r_score >= s_score:
+            return refined
+        return text
+
+    async def _finalize_utterance(self, streaming_text: str) -> None:
+        final_text = await self._refine_utterance(streaming_text)
+        final_text, _ = self._apply_hotwords(final_text)
+        self.partial = ""
+        if final_text:
+            cmd = detect_voice_command(final_text)
+            if cmd:
+                await self._handle_voice_command(cmd, final_text)
+                self._reset_utt_buffers(reset_stream=True)
+                return
+            self.align_committed = (self.align_committed + final_text)[-MAX_ALIGN_CHARS:]
+            self.heard.append(final_text)
+            if len(self.heard) > 30:
+                self.heard = self.heard[-30:]
+            self.stats["asr_chars"] += len(normalize_text(final_text))
+            await self._emit({
+                "type": "asr",
+                "heard": self._heard_text(),
+                "partial": "",
+                "final": final_text,
+            })
+        self._reset_utt_buffers(reset_stream=True)
+
+    async def _on_asr_update(self, text: str, endpoint: bool, now: float) -> None:
+        raw_text = (text or "").strip()
+        text, _fixed = self._apply_hotwords(raw_text)
+        changed = text != self.partial
+
+        if changed and text:
+            cmd = detect_voice_command(text)
+            if cmd:
+                await self._handle_voice_command(cmd, text)
+                return
+
+        if changed:
+            if text:
+                if self._partial_stable_ready(text, endpoint):
+                    self.partial = text
+                    self._last_applied_partial_norm = normalize_text(text)
+                    self._pending_partial = ""
+                    self._pending_partial_count = 0
+                    if is_substantive(text):
+                        self.last_substantive_voice_at = now
+                    await self._apply_alignment(self.align_committed + self.partial, "asr")
+            else:
+                self.partial = ""
+            # 空结果：不推进，也不重置任何计时
+
+        if endpoint:
+            # 先把当前端点的完整识别结果复核、提交，再重置流
+            final_text = text or self.partial
+            await self._finalize_utterance(final_text)
+
+    async def sim_text(self, text: str, final: bool = True) -> None:
+        """演示/测试用：直接注入一段“识别结果”，不经过麦克风。"""
+        if self.closed or not self.started or self.paused or self.finished:
+            return
+        now = self._now()
+        text = (text or "").strip()
+        if not text:
+            return
+        cmd = detect_voice_command(text)
+        if cmd:
+            await self._handle_voice_command(cmd, text)
+            return
+        if final:
+            self.partial = ""
+            self.align_committed = (self.align_committed + text)[-MAX_ALIGN_CHARS:]
+            self.heard.append(text)
+            if len(self.heard) > 30:
+                self.heard = self.heard[-30:]
+            self.stats["asr_chars"] += len(normalize_text(text))
+            if is_substantive(text):
+                self.last_substantive_voice_at = now
+            await self._emit({"type": "asr", "heard": self._heard_text(), "partial": "", "final": text})
+            await self._apply_alignment(self.align_committed, "sim")
+        else:
+            self.partial = text
+            if is_substantive(text):
+                self.last_substantive_voice_at = now
+            await self._emit({"type": "asr", "heard": self._heard_text(), "partial": self.partial})
+            await self._apply_alignment(self.align_committed + self.partial, "sim")
+        self.last_substantive_voice_at = now
+
+    def sim_settle(self) -> None:
+        """演示用：模拟一句话说完后的自然安静（让“改口/卡顿”能立刻触发）。"""
+        now = self._now()
+        self.last_substantive_voice_at = min(self.last_substantive_voice_at, now - QUIET_GRACE - 0.05)
+        self.last_vad_activity = now - 100.0
+
+    async def _handle_voice_command(self, cmd: str, text: str) -> None:
+        if cmd == "stop":
+            ev = self._add_event("command", "语音指令：停", f"识别到「{text}」，已暂停监听")
+            self.paused = True
+            self.holding = False
+            self.hold_started_at = None
+            self.partial = ""
+            self.align_committed = ""
+            self._cancel_pending(emit=False)
+            self._reset_audio_pipeline(keep_pos=True)
+            await self._emit({"type": "command", "command": "stop", "text": text, "event": ev, "stats": self._stats_snapshot(self._now())})
+            await self.send_state()
+            return
+        ev = self._add_event("command", "语音指令：" + ("跳过" if cmd == "skip" else "重来"), f"识别到「{text}」")
+        await self._emit({"type": "command", "command": cmd, "text": text, "event": ev})
+        if cmd == "skip":
+            await self.skip_cue(kind="skip")
+        elif cmd == "restart":
+            await self.restart_cue(kind="restart")
+
+    # ------------------------------------------------------------------ 对齐与恢复
+    async def _apply_alignment(self, full_text: str, source: str) -> None:
+        if self.closed or not self.started or self.paused or self.finished:
+            return
+        old_pos = self.aligner.pos
+        old_cue = self.script.cue_index_at(old_pos)
+        res = self.aligner.update(full_text)
+        now = self._now()
+        if res.changed:
+            await self._handle_progress(res, old_pos, old_cue, now, source)
+            return
+        self._maybe_semantic_fallback(full_text, old_pos, old_cue, source, now)
+
+    async def _sim_jump_cue(self, cue_index: int, old_pos: int, old_cue: int, source: str) -> None:
+        res = self.aligner.seek_cue(cue_index, 0)
+        res.delta = res.pos - old_pos
+        res.changed = res.delta != 0
+        res.jump = "skip" if res.delta > 0 else None
+        self.stats["semantic_jumps"] = int(self.stats.get("semantic_jumps", 0)) + 1
+        await self._handle_progress(res, old_pos, old_cue, self._now(), source + "-semantic")
+
+    def _maybe_semantic_fallback(self, full_text: str, old_pos: int, old_cue: int, source: str, now: float) -> None:
+        """字面/拼音对齐找不到位置时，异步用本地 bge-small 语义向量召回下一段候选。"""
+        if self.semantic is None or not settings.semantic_enabled:
+            return
+        if self.closed or not self.started or self.paused or self.finished:
+            return
+        norm_text = normalize_text(full_text)
+        if len(norm_text) < 6:
+            return
+        if (now - self._last_semantic_at) < 0.7 or self._semantic_busy:
+            return
+        self._last_semantic_at = now
+        self._semantic_busy = True
+        query = norm_text[-48:]
+        gen = self._semantic_generation
+        asyncio.create_task(self._run_semantic_fallback(query, old_pos, old_cue, source, gen))
+
+    def _schedule_seek_task(self, coro):
+        return asyncio.create_task(coro)
+
+    async def _run_semantic_fallback(self, query: str, old_pos: int, old_cue: int, source: str, gen: int) -> None:
+        try:
+            matches = await asyncio.to_thread(self.semantic.match, query, self.script, 12)
+        except Exception:
+            matches = []
+        finally:
+            self._semantic_busy = False
+        if self.closed or not self.started or self.paused or self.finished or gen != self._semantic_generation:
+            return
+        if self.aligner.pos != old_pos:
+            return
+        import re as _re
+        meta_re = _re.compile(r"^\s*第\s*\d+\s*页|^\s*第\s*[一二三四五六七八九十]+\s*部分")
+        scores = {int(idx): float(sc) for idx, sc in matches}
+        threshold = float(settings.semantic_threshold)
+        # 当前/已讲区域里若有更高的相似句，说明讲者还在复述这一段，不要往前跳
+        cur_best = max([sc for idx, sc in scores.items() if idx <= old_cue] or [0.0])
+        best = None
+        # 语义兜底只负责“原地改口后往前跟 1 句左右”，不做远距离瞬移：
+        # 远跳必须靠字面/关键词锚点或手动跳过，避免把 20% 处与 70% 处相似的句子误判为跳稿。
+        for step in range(1, 7):
+            idx = old_cue + step
+            if idx >= len(self.script.cues):
+                break
+            cue = self.script.cues[idx]
+            if cue.char_start - old_pos > 240:
+                break
+            if meta_re.search(cue.text or ""):
+                continue
+            score = scores.get(idx, 0.0)
+            need = threshold + 0.025 * (step - 1)
+            if score < need:
+                continue
+            if step == 1:
+                if score < cur_best - 0.02:
+                    continue
+            elif score < cur_best:
+                # 往前跨多句时，目标句必须比当前句更像正在说的内容
+                continue
+            best = (idx, score)
+            break
+        if best is None:
+            return
+        idx, score = best
+        res = self.aligner.seek_cue(idx, 0)
+        res.delta = res.pos - old_pos
+        res.changed = res.delta != 0
+        if not res.changed:
+            return
+        res.jump = "skip" if res.delta > 0 else None
+        res.confidence = round(float(score), 3)
+        self.stats["semantic_jumps"] = int(self.stats.get("semantic_jumps", 0)) + 1
+        await self._handle_progress(res, old_pos, old_cue, self._now(), source + "-semantic")
+
+    async def _handle_progress(self, res: AlignResult, old_pos: int, old_cue: int, now: float, source: str) -> None:
+        prev_progress_at = self.last_progress_at
+        had_pending = self.whisper_pending
+        had_whisper = self.whispered_in_excursion
+
+        # 手动停顿期间再次开口 → 自动解除 hold
+        auto_unhold = self.holding
+        if auto_unhold:
+            self.holding = False
+            self.hold_started_at = None
+            self._add_event("unhold", "检测到你继续讲了", "已自动解除手动停顿")
+
+        if had_whisper and self.last_whisper_time is not None:
+            inferred_resume_ms = int((now - self.last_whisper_time) * 1000)
+            total_stall_ms = int((now - self.excursion_start) * 1000) if self.excursion_start else 0
+            self.stats["resume_count"] += 1
+            self.stats["total_stalled_seconds"] += max(0.0, (now - self.excursion_start)) if self.excursion_start else 0.0
+            self.stats["resume_ms"].append(inferred_resume_ms)
+            self.stats["resume_ms"] = self.stats["resume_ms"][-50:]
+            ev = self._add_event(
+                "resume", "恢复讲述 · 耳语收起",
+                f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，提词用了 {inferred_resume_ms / 1000:.1f} 秒",
+                cue_index=res.cue_index,
+            )
+            await self._emit({
+                "type": "resume",
+                "had_whisper": True,
+                "cue_index": res.cue_index,
+                "resumed_after_ms": inferred_resume_ms,
+                "total_stall_ms": total_stall_ms,
+                "whisper_id": (self.last_whisper or {}).get("id"),
+                "event": ev,
+                "stats": self._stats_snapshot(now),
+                "at": int(time.time() * 1000),
+            })
+            self.whispered_in_excursion = False
+            self.last_whisper_cue = None
+            self.cue_whisper_count = 0
+        elif had_pending:
+            self.whisper_generation += 1
+            self.whisper_pending = False
+            self._add_event("resume", "恢复讲述", "卡顿解除，未触发耳语")
+            await self._emit({"type": "whisper_cancel", "reason": "progress"})
+
+        # 任何新的进度都取消仍在生成中的提示，避免过期提示
+        if self.whisper_pending:
+            self.whisper_generation += 1
+            self.whisper_pending = False
+            await self._emit({"type": "whisper_cancel", "reason": "progress"})
+
+        if res.cue_index != old_cue and not had_whisper:
+            self.cue_whisper_count = 0
+            if self.last_whisper_cue != res.cue_index:
+                self.last_whisper_cue = None
+        # 注：神经语音单线程合成，实时耳语优先；不再后台整篇预合成，避免与卡顿时的提词抢占合成线程
+
+        auto_event = None
+        if res.jump == "skip":
+            self.stats["jump_count"] += 1
+            auto_event = self._add_event("skip", "自动跳稿 · 已重新对齐", f"跟到了第 {res.cue_index + 1} 句")
+        elif res.jump == "restart":
+            self.stats["restart_count"] += 1
+            auto_event = self._add_event("restart", "识别到重讲 · 已回到句首", f"第 {res.cue_index + 1} 句")
+
+        self.last_progress_at = now
+        self.excursion_start = now
+        self.last_substantive_voice_at = max(self.last_substantive_voice_at, now - 0.15)
+
+        if res.finished:
+            self.finished = True
+            self.paused = False
+            self.ended_at = now
+            self._cancel_pending(emit=False)
+            auto_event = self._add_event("finish", "演讲完成", "已跟到稿末，耳语自动关闭")
+        elif self.whisper_pending:
+            self.whisper_generation += 1
+            self.whisper_pending = False
+
+        await self._emit({
+            "type": "align",
+            "pos": res.pos,
+            "cue_index": res.cue_index,
+            "cue_offset": res.cue_offset,
+            "cue_progress": res.cue_progress,
+            "overall_progress": res.overall_progress,
+            "delta": res.delta,
+            "jump": res.jump,
+            "confidence": res.confidence,
+            "aligned_script": res.aligned_script,
+            "finished": res.finished,
+            "source": source,
+            "event": auto_event,
+            "stats": self._stats_snapshot(now),
+            "at": int(time.time() * 1000),
+        })
+        if auto_unhold or res.finished or res.jump in ("skip", "restart"):
+            await self.send_state()
+
+    # ------------------------------------------------------------------ 卡顿检测与耳语
+    def _compute_status(self, now: float, no_prog: float, vad_active: bool) -> str:
+        if not self.started:
+            return "idle"
+        if self.finished:
+            return "finished"
+        if self.paused:
+            return "paused"
+        if self.holding:
+            return "holding"
+        if self.whisper_pending:
+            return "thinking"
+        threshold = float(self.config["threshold"])
+        if self.whispered_in_excursion and self.last_whisper_time and (now - self.last_whisper_time) < 6.0:
+            return "whispering"
+        if no_prog >= threshold * 0.55:
+            if vad_active:
+                return "adjusting"
+            return "stalling"
+        if no_prog < 0.6 or vad_active:
+            return "speaking"
+        return "tracking"
+
+    def _schedule_whisper(self, now: float, no_prog: float) -> None:
+        threshold = float(self.config["threshold"])
+        cue_index = self.script.cue_index_at(self.aligner.pos)
+        anchor_pos = self.aligner.pos
+        anchor_progress_t = self.last_progress_at
+        self.whisper_pending = True
+        self.whisper_generation += 1
+        gen = self.whisper_generation
+        self.trigger_count += 1
+        trig = int(time.time() * 1000)
+        # 同一轮停顿里“已经提过一次、讲者还没接上”的再次提醒：
+        # 响应耗时从“冷却结束 / 阈值到达”的较晚时刻起算，不污染首次响应指标。
+        is_repeat = bool(self.whispered_in_excursion and self.last_whisper_time is not None)
+        cooldown = whisper_repeat_gap(threshold, self.last_whisper if is_repeat else None)
+        if is_repeat:
+            due_at = max(anchor_progress_t + threshold, self.last_whisper_time + cooldown)
+        else:
+            due_at = anchor_progress_t + threshold
+        asyncio.create_task(self._generate_whisper(
+            gen=gen,
+            anchor_pos=anchor_pos,
+            anchor_progress_t=anchor_progress_t,
+            threshold_at_trigger=threshold,
+            trigger_cue=cue_index,
+            triggered_at=now,
+            triggered_wall=trig,
+            due_at=due_at,
+            is_repeat=is_repeat,
+        ))
+
+    def _resolve_target_local(self, trigger_cue: int, anchor_pos: int) -> tuple[int, str]:
+        resolver = getattr(self.llm, "resolve_target", None)
+        if callable(resolver):
+            try:
+                return resolver(self.script, trigger_cue, anchor_pos)
+            except Exception:
+                pass
+        ci = max(0, min(len(self.script.cues) - 1, int(trigger_cue)))
+        cue = self.script.cues[ci]
+        next_cue = self.script.cues[ci + 1] if ci + 1 < len(self.script.cues) else None
+        remaining = self.script.remaining_text(ci, anchor_pos)
+        if next_cue and (self.script.cue_progress_at(anchor_pos) >= 0.86 or len(normalize_text(remaining)) <= 3):
+            return next_cue.index, (next_cue.text.strip() or next_cue.text)
+        return cue.index, (remaining.strip() or cue.text.strip())
+
+    async def _generate_whisper(self, gen: int, anchor_pos: int, anchor_progress_t: float,
+                                threshold_at_trigger: float, trigger_cue: int,
+                                triggered_at: float, triggered_wall: int,
+                                due_at: Optional[float] = None,
+                                is_repeat: bool = False) -> None:
+        t0 = time.perf_counter()
+        cfg = dict(self.config)
+        voice = cfg["voice"]
+        speed = int(cfg["speed"])
+        hint: Optional[Hint] = None
+        tts_wait = 1.15 if voice == "xiaoya" else 2.3
+        audio_path = None
+        tts_ms = 0
+        parallel_used = False
+
+        can_parallel = False
+        if settings.llm_parallel and cfg["llm_mode"] != "script":
+            supports = getattr(self.tts, "supports_speculative", None)
+            if callable(supports):
+                try:
+                    can_parallel = bool(supports(voice))
+                except Exception:
+                    can_parallel = False
+
+        if can_parallel:
+            parallel_used = True
+            target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
+            # 1) 立刻在保底声道合成原句（不占主声道）
+            fallback_task = asyncio.create_task(
+                self.tts.ensure_async(direct_text, voice, speed, timeout=tts_wait, priority=0, lane="spec")
+            )
+            # 2) 同时请求 LLM，只给很短的并行预算；超时就播已经/即将就绪的原句
+            budget_ms = max(80, int(settings.llm_parallel_ms))
+            llm_t0 = time.perf_counter()
+            try:
+                hint = await asyncio.wait_for(
+                    self.llm.suggest(self.script, trigger_cue, anchor_pos, mode=cfg["llm_mode"], timeout_ms=budget_ms),
+                    timeout=(budget_ms / 1000.0) + 0.12,
+                )
+            except asyncio.TimeoutError:
+                hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
+                            fallback_reason=f"LLM 超过 {budget_ms} ms 并行预算，已用原句保底",
+                            target_cue=target_idx, latency_ms=int((time.perf_counter() - llm_t0) * 1000))
+            except Exception as exc:
+                hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
+                            fallback_reason=f"提词生成异常：{exc}", target_cue=target_idx,
+                            latency_ms=int((time.perf_counter() - llm_t0) * 1000))
+
+            if hint.provider == "llm" and normalize_text(hint.text) != normalize_text(direct_text):
+                # LLM 在预算内返回了不同改写：在主声道合成改写句，超时则退回已就绪原句
+                ts = time.perf_counter()
+                try:
+                    audio_path = await self.tts.ensure_async(
+                        hint.text, voice, speed, timeout=min(tts_wait, 0.70), priority=0, lane="main"
+                    )
+                except Exception:
+                    audio_path = None
+                tts_ms = int((time.perf_counter() - ts) * 1000)
+                if audio_path is None:
+                    audio_path = await fallback_task
+                    hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
+                                fallback_reason="改写语音未在预算内合成，已播原句保底",
+                                target_cue=target_idx, latency_ms=hint.latency_ms)
+            else:
+                # LLM 没返回 / 返回的就是原句 → 直接用保底声道音频
+                ts = time.perf_counter()
+                try:
+                    audio_path = await fallback_task
+                except Exception:
+                    audio_path = None
+                tts_ms = int((time.perf_counter() - ts) * 1000)
+                if hint is None:
+                    hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
+                                fallback_reason="使用原句保底", target_cue=target_idx)
+                else:
+                    hint.text = direct_text
+        else:
+            try:
+                hint = await self.llm.suggest(
+                    self.script, trigger_cue, anchor_pos, mode=cfg["llm_mode"],
+                    timeout_ms=settings.ollama_timeout_ms,
+                )
+            except Exception as exc:
+                cue = self.script.cues[trigger_cue]
+                hint = Hint(text=cue.text, provider="script-fallback", fallback=True,
+                            fallback_reason=f"提词生成异常：{exc}", target_cue=trigger_cue)
+
+            # 生成 TTS（同一句命中缓存时直接返回，通常 <30ms）。
+            # 小雅（Piper 神经语音）首合成约 0.3–0.6s，最多等 1.15s 保证 <1.5s 出声；
+            # 小语（MeloTTS 更细腻）单句约 1.0–1.9s，给 2.3s 等待避免退回机械的浏览器语音。
+            # 超时就先下发文字（前端会用浏览器语音合成即时朗读，保证不冷场）。
+            ts = time.perf_counter()
+            try:
+                audio_path = await self.tts.ensure_async(
+                    hint.text, voice, speed, timeout=tts_wait, priority=0, lane="main"
+                )
+            except TypeError:
+                # 兼容只实现旧签名的轻量替身
+                audio_path = await self.tts.ensure_async(hint.text, voice, speed, timeout=tts_wait)
+            except Exception:
+                audio_path = None
+            tts_ms = int((time.perf_counter() - ts) * 1000)
+        assert hint is not None
+
+        # 期间若用户已恢复/暂停/切句，作废本条提示
+        if gen != self.whisper_generation:
+            return
+        now = self._now()
+        if (self.closed or not self.started or self.paused or self.holding or self.finished
+                or abs(self.last_progress_at - anchor_progress_t) > 1e-9):
+            if gen == self.whisper_generation:
+                self.whisper_pending = False
+            return
+
+        compute_ms = int((time.perf_counter() - t0) * 1000)
+        ref_time = due_at if due_at is not None else (anchor_progress_t + threshold_at_trigger)
+        decision_ms = max(0, int((now - ref_time) * 1000))
+        stall_seconds = round(max(0.0, now - anchor_progress_t), 2)
+
+        cue_for_whisper = hint.target_cue
+        if cue_for_whisper is None or cue_for_whisper >= len(self.script.cues):
+            cue_for_whisper = trigger_cue
+        audio_url = self.tts.url_for(hint.text, cfg["voice"], int(cfg["speed"])) if audio_path else None
+        audio_key = (self.tts.cache_key(hint.text, cfg["voice"], int(cfg["speed"])) if audio_path else None)
+
+        whisper = {
+            "id": "w_" + uuid.uuid4().hex[:10],
+            "trigger_cue_index": trigger_cue,
+            "cue_index": cue_for_whisper,
+            "cue_text": self.script.cues[cue_for_whisper].text,
+            "text": hint.text,
+            "provider": hint.provider,
+            "model": hint.model,
+            "fallback": hint.fallback,
+            "fallback_reason": hint.fallback_reason,
+            "grounded": hint.grounded,
+            "audio_url": audio_url,
+            "audio_key": audio_key,
+            "voice": cfg["voice"],
+            "speed": int(cfg["speed"]),
+            "stall_seconds": stall_seconds,
+            "threshold": threshold_at_trigger,
+            "decision_ms": decision_ms,
+            "compute_ms": compute_ms,
+            "llm_ms": hint.latency_ms,
+            "tts_ms": tts_ms,
+            "parallel_tts": parallel_used,
+            "created_at": triggered_wall,
+            "emitted_at": int(time.time() * 1000),
+            "triggered_at_mono": triggered_at,
+            "anchor_pos": anchor_pos,
+            "is_repeat": bool(is_repeat),
+        }
+
+        self.whisper_pending = False
+        self.last_whisper = whisper
+        self.last_whisper_time = now
+        self.last_whisper_cue = cue_for_whisper
+        self.cue_whisper_count += 1
+        self.whispered_in_excursion = True
+        self.excursion_start = anchor_progress_t
+
+        self.stats["whisper_count"] += 1
+        if not is_repeat:
+            # 只有同一轮停顿里的首次提词才计入“判定→出声”响应指标
+            self.stats["response_ms"].append(decision_ms)
+            self.stats["response_ms"] = self.stats["response_ms"][-50:]
+            self.stats["lead_ms"].append(int(stall_seconds * 1000))
+            self.stats["lead_ms"] = self.stats["lead_ms"][-50:]
+
+        source_label = "Qwen 智能提句" if hint.provider == "llm" else ("原句直提" if hint.provider == "script" else "原句兜底")
+        if is_repeat:
+            ev = self._add_event(
+                "whisper", f"耳语再提醒 · 第 {cue_for_whisper + 1} 句",
+                f"仍没接上，停顿 {stall_seconds:.1f} 秒，{decision_ms}ms 内再次轻声提醒 · {source_label}",
+                text=hint.text,
+            )
+        else:
+            ev = self._add_event(
+                "whisper", f"耳语提示 · 第 {cue_for_whisper + 1} 句",
+                f"停顿 {stall_seconds:.1f} 秒，{decision_ms}ms 内出声 · {source_label}",
+                text=hint.text,
+            )
+        await self._emit({
+            "type": "whisper",
+            "event": ev,
+            "stats": self._stats_snapshot(now),
+            **whisper,
+        })
+
+    async def _tick_loop(self) -> None:
+        try:
+            while not self.closed:
+                await asyncio.sleep(TICK_INTERVAL)
+                await self._tick()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    def start_ticker(self) -> None:
+        if self._tick_task is None:
+            self._tick_task = asyncio.create_task(self._tick_loop())
+
+    def close(self) -> None:
+        self.closed = True
+        self.whisper_generation += 1
+        self.whisper_pending = False
+        if self._tick_task is not None:
+            self._tick_task.cancel()
+            self._tick_task = None
+
+    async def _finalize_if_quiet(self, now: float) -> None:
+        """VAD 判定一句话说完并安静后，提交本轮识别文本并重置流。
+        静音等待按语速自适应（快语速更快收句，慢语速多留缓冲），
+        这样下一句指令（“跳过/重来/停”）总能作为独立短句被识别。
+        """
+        if not self.partial:
+            return
+        silence_needed = 0.50
+        if self._utt_started_at is not None:
+            elapsed = max(0.4, now - self._utt_started_at)
+            rate = len(normalize_text(self.partial)) / elapsed
+            if rate >= 4.5:
+                silence_needed = 0.40
+            elif rate <= 2.2:
+                silence_needed = 0.58
+            else:
+                silence_needed = 0.49
+        if (now - self.last_vad_activity) < silence_needed:
+            return
+        final_text = self.partial.strip()
+        await self._finalize_utterance(final_text)
+
+    async def _tick(self) -> None:
+        now = self._now()
+        if self.started and not self.paused and not self.finished:
+            await self._finalize_if_quiet(now)
+        vad_active = self._vad_active(now) if (self.started and not self.paused and not self.finished) else False
+        if self.started and not self.paused and not self.finished:
+            no_prog = max(0.0, now - self.last_progress_at)
+            quiet_for = now - self.last_substantive_voice_at
+            threshold = float(self.config["threshold"])
+            can_trigger = (
+                self.config["whisper_enabled"]
+                and not self.holding
+                and not self.whisper_pending
+                and self.started
+                and not self.paused
+                and not self.finished
+                and self.aligner.pos < self.script.total_chars
+            )
+            if can_trigger and no_prog >= threshold:
+                cue_index = self.script.cue_index_at(self.aligner.pos)
+                repeat_ok = True
+                # 同一轮停顿里，提示的可能是“下一句”（和当前所在句不同），
+                # 所以冷却与次数上限必须按“本轮停顿”判断，不能拿提示句和当前句比较；
+                # 否则跨句提示每次 tick 都会重新触发，耳语不断从头重播。
+                if self.whispered_in_excursion and self.last_whisper_time is not None:
+                    cooldown = whisper_repeat_gap(threshold, self.last_whisper)
+                    if (now - self.last_whisper_time) < cooldown:
+                        repeat_ok = False
+                    if self.cue_whisper_count >= int(self.config["repeat_limit"]):
+                        repeat_ok = False
+                elif self.last_whisper is not None and self.last_whisper_cue == cue_index:
+                    # 保险：状态未标记为同一轮时，同一句也不要在冷却内重复
+                    cooldown = whisper_repeat_gap(threshold, self.last_whisper)
+                    if (now - (self.last_whisper_time or 0.0)) < cooldown:
+                        repeat_ok = False
+                    if self.cue_whisper_count >= int(self.config["repeat_limit"]):
+                        repeat_ok = False
+                # 没有新的有意义识别结果，且真正安静下来才提示；
+                # 若识别持续吐字（正在改口），最多多等 VOICE_GRACE_CAP 秒后强制兜底。
+                voice_quiet = quiet_for >= QUIET_GRACE and (not vad_active or quiet_for >= 0.8)
+                voice_capped = no_prog >= threshold + VOICE_GRACE_CAP
+                if repeat_ok and (voice_quiet or voice_capped):
+                    self._schedule_whisper(now, no_prog)
+        else:
+            no_prog = 0.0
+
+        status = self._compute_status(now, no_prog, vad_active)
+        elapsed = (now - self.started_at) if (self.started and self.started_at is not None) else 0.0
+        hold_seconds = (now - self.hold_started_at) if (self.holding and self.hold_started_at is not None) else 0.0
+        await self._emit({
+            "type": "tick",
+            "t": round(now, 3),
+            "stall_seconds": round(no_prog, 2),
+            "threshold": float(self.config["threshold"]),
+            "vad": bool(vad_active),
+            "status": status,
+            "whisper_pending": self.whisper_pending,
+            "elapsed_seconds": round(elapsed, 1),
+            "hold_seconds": round(hold_seconds, 1),
+            "ready_for_prompt": bool(self.whispered_in_excursion),
+        })
+
+    # ------------------------------------------------------------------ 快照
+    def _heard_text(self) -> str:
+        parts = self.heard[-12:]
+        if self.partial:
+            parts = parts + [self.partial]
+        text = " ".join(p for p in parts if p)
+        if len(text) > 260:
+            text = "…" + text[-260:]
+        return text
+
+    def _stats_snapshot(self, now: float) -> dict:
+        st = self.stats
+
+        def avg(values: list) -> Optional[int]:
+            return int(sum(values) / len(values)) if values else None
+
+        if self.started:
+            end = self.ended_at if (self.finished and self.ended_at is not None) else now
+            duration = max(0.0, end - (self.started_at or end))
+        else:
+            duration = 0.0
+        pos = self.aligner.pos
+        completed = sum(1 for c in self.script.cues if c.char_end <= pos) if self.finished else sum(
+            1 for c in self.script.cues if c.char_end <= pos
+        )
+        return {
+            "duration_seconds": round(duration, 1),
+            "progress": round(self.script.overall_progress_at(pos), 4),
+            "cues_completed": completed,
+            "total_cues": len(self.script.cues),
+            "whisper_count": st["whisper_count"],
+            "resume_count": st["resume_count"],
+            "asr_chars": st["asr_chars"],
+            "jump_count": st["jump_count"],
+            "restart_count": st["restart_count"],
+            "total_stalled_seconds": round(st["total_stalled_seconds"], 1),
+            "last_asr_ms": st["asr_ms"][-1] if st["asr_ms"] else None,
+            "avg_asr_ms": avg(st["asr_ms"]),
+            "hotword_fixes": int(st.get("hotword_fixes", 0)),
+            "semantic_jumps": int(st.get("semantic_jumps", 0)),
+            "speaker_rejected": int(st.get("speaker_rejected", 0)),
+            "last_response_ms": st["response_ms"][-1] if st["response_ms"] else None,
+            "avg_response_ms": avg(st["response_ms"]),
+            "last_lead_ms": st["lead_ms"][-1] if st["lead_ms"] else None,
+            "avg_lead_ms": avg(st["lead_ms"]),
+            "last_resume_ms": st["resume_ms"][-1] if st["resume_ms"] else None,
+            "fastest_resume_ms": min(st["resume_ms"]) if st["resume_ms"] else None,
+            "avg_resume_ms": avg(st["resume_ms"]),
+        }
+
+    async def send_state(self) -> None:
+        now = self._now()
+        pos = self.aligner.pos
+        cue_index = self.script.cue_index_at(pos)
+        state = {
+            "type": "session_state",
+            "session_id": self.id,
+            "script_id": self.script.id,
+            "started": self.started,
+            "paused": self.paused,
+            "holding": self.holding,
+            "finished": self.finished,
+            "config": dict(self.config),
+            "align": {
+                "pos": pos,
+                "cue_index": cue_index,
+                "cue_offset": max(0, pos - self.script.cues[cue_index].char_start) if self.script.cues else 0,
+                "cue_progress": round(self.script.cue_progress_at(pos), 4),
+                "overall_progress": round(self.script.overall_progress_at(pos), 4),
+                "total_chars": self.script.total_chars,
+            },
+            "total_chars": self.script.total_chars,
+            "cues": [{"index": c.index, "paragraph": c.paragraph, "text": c.text,
+                      "char_start": c.char_start, "char_end": c.char_end} for c in self.script.cues],
+            "heard": self._heard_text(),
+            "partial": self.partial,
+            # 只有仍处于“卡顿等接话”的这次停顿里才把上一句耳语视为有效显示；
+            # 一旦讲者重新开口 / 跳稿 / 重来，旧耳语立即失效，避免状态同步把它复活。
+            "last_whisper": self.last_whisper if self.whispered_in_excursion else None,
+            "whisper_pending": self.whisper_pending,
+            "events": list(self.events),
+            "stats": self._stats_snapshot(now),
+            "stall_seconds": round(max(0.0, now - self.last_progress_at), 2) if (self.started and not self.paused and not self.finished) else 0.0,
+            "speaker": (self.speaker_gate.state_dict() if self.speaker_gate is not None
+                        else {"enabled": False, "status": "disabled", "enrolled": False}),
+            "models": {
+                "asr": self.engine.info.to_dict(),
+                "tts": {"available": self.tts.available, "voices": self.tts.voices},
+                "llm": self.llm.status(),
+            },
+            "at": int(time.time() * 1000),
+        }
+        await self._emit(state)
+
+    def initial_state(self) -> dict:
+        # 给 WS 连接最初的欢迎包（同步构造）
+        pos = self.aligner.pos
+        ci = self.script.cue_index_at(pos)
+        return {
+            "type": "session_state",
+            "session_id": self.id,
+            "script_id": self.script.id,
+            "started": False,
+            "paused": False,
+            "holding": False,
+            "finished": False,
+            "config": dict(self.config),
+            "align": {
+                "pos": 0,
+                "cue_index": ci,
+                "cue_offset": 0,
+                "cue_progress": 0.0,
+                "overall_progress": 0.0,
+                "total_chars": self.script.total_chars,
+            },
+            "total_chars": self.script.total_chars,
+            "cues": [{"index": c.index, "paragraph": c.paragraph, "text": c.text,
+                      "char_start": c.char_start, "char_end": c.char_end} for c in self.script.cues],
+            "heard": "",
+            "partial": "",
+            "last_whisper": None,
+            "whisper_pending": False,
+            "events": [],
+            "stats": self._stats_snapshot(self._now() if self._has_loop() else 0.0),
+            "stall_seconds": 0.0,
+            "speaker": (self.speaker_gate.state_dict() if self.speaker_gate is not None
+                        else {"enabled": False, "status": "disabled", "enrolled": False}),
+            "models": {
+                "asr": self.engine.info.to_dict(),
+                "tts": {"available": self.tts.available, "voices": self.tts.voices},
+                "llm": self.llm.status(),
+            },
+            "at": int(time.time() * 1000),
+        }
+
+    @staticmethod
+    def _has_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
