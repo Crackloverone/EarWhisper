@@ -246,6 +246,7 @@ async def health():
                 "latency_dashboard": True,
                 "hint_mode": "resume_stop|fixed|next_words|word_by_word|adaptive",
                 "fixed_hint_chars": True,
+                "keyboard_shortcuts": True,
             },
         },
         "defaults": {

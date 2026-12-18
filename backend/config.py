@@ -199,7 +199,7 @@ class Settings:
     openai_model: str = field(default_factory=lambda: os.getenv("OPENAI_MODEL", ""))
 
     # 离线识别不可用时是否允许纯文本演示（仍会加载模型）
-    version: str = "1.1.0"
+    version: str = "1.1.1"
 
 
 settings = Settings()

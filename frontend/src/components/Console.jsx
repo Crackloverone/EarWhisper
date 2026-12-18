@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, AudioLines, Check, Cpu, FastForward, Hand, Headphones, Info,
-  Library, ListChecks, ListMusic, Loader2, MessageSquareText, Mic, MicOff,
+  Keyboard, Library, ListChecks, ListMusic, Loader2, MessageSquareText, Mic, MicOff,
   Pause, Pencil, Play, Repeat2, RotateCcw, Settings, SkipForward, Square,
   Wand2, X,
 } from 'lucide-react'
@@ -79,7 +79,7 @@ function loadUiPrefs() {
     return {
       autoWhisper: obj.autoWhisper !== false,
       demoMode: !!obj.demoMode,
-      whisperVolume: !Number.isNaN(vol) && vol > 0 ? clamp(vol, 0.2, 1.0) : 0.85,
+      whisperVolume: !Number.isNaN(vol) && vol >= 0 ? clamp(vol, 0, 1.0) : 0.85,
       whisperPan: pan,
       micDeviceId: typeof obj.micDeviceId === 'string' ? obj.micDeviceId : '',
       outputDeviceId: typeof obj.outputDeviceId === 'string' ? obj.outputDeviceId : '',
@@ -177,6 +177,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
   const [drawer, setDrawer] = useState(null)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
 
   const playerState = useWhisperPlayer()
 
@@ -191,6 +192,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const sessionRef = useRef(session)
   const onMessageRef = useRef(null)
   const whisperRecvRef = useRef({ id: null, at: 0 })
+  const lastVolumeRef = useRef(0.85)
 
   useEffect(() => { configRef.current = config }, [config])
   useEffect(() => {
@@ -720,6 +722,146 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     if (w) whisperPlayer.play(w, { manual: true })
   }, [])
 
+  const stepCue = useCallback((dir) => {
+    whisperPlayer.stop()
+    setResumeInfo(null)
+    const ok = sendWs({ type: dir < 0 ? 'prev' : 'next' })
+    if (!ok) notify('本地服务未连接，暂时无法切换句子', 'error')
+  }, [sendWs, notify])
+
+  const whisperMuted = (Number(uiPrefs.whisperVolume) || 0) <= 0.001
+  useEffect(() => {
+    if (!whisperMuted) lastVolumeRef.current = Number(uiPrefs.whisperVolume) || 0.85
+  }, [whisperMuted, uiPrefs.whisperVolume])
+
+  const toggleMute = useCallback(() => {
+    if (whisperMuted) {
+      const vol = lastVolumeRef.current > 0.001 ? lastVolumeRef.current : 0.85
+      updateUiPrefs({ whisperVolume: vol })
+      notify(`耳语已恢复 · 音量 ${Math.round(vol * 100)}%`, 'ok')
+    } else {
+      lastVolumeRef.current = Number(uiPrefsRef.current.whisperVolume) || 0.85
+      updateUiPrefs({ whisperVolume: 0 })
+      notify('耳语已静音，再按 M 恢复', 'ok')
+    }
+  }, [whisperMuted, updateUiPrefs, notify])
+
+  const toggleFullscreen = useCallback(() => {
+    try {
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.()
+      } else {
+        document.documentElement.requestFullscreen?.()?.catch?.(() => notify('当前浏览器不允许进入全屏', 'error'))
+      }
+    } catch (e) {
+      notify('当前浏览器不支持全屏切换', 'error')
+    }
+  }, [notify])
+
+  const adjustThreshold = useCallback((delta) => {
+    const cur = Number(configRef.current.threshold) || 2.0
+    const next = clamp(Math.round((cur + delta) * 10) / 10, 1.0, 2.5)
+    if (next === cur) {
+      notify(delta < 0 ? '卡顿阈值已是最低 1.0s' : '卡顿阈值已是最高 2.5s', 'info')
+      return
+    }
+    updateConfig({ threshold: next })
+    notify(`卡顿阈值已调为 ${next.toFixed(1)}s`, 'ok')
+  }, [updateConfig, notify])
+
+  // ---------- 全局快捷键 ----------
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return
+      const target = e.target
+      const tag = target && target.tagName ? String(target.tagName).toLowerCase() : ''
+      const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || !!(target && target.isContentEditable)
+      const key = e.key
+      const mod = e.ctrlKey || e.metaKey
+
+      if (key === 'Escape') {
+        if (shortcutsOpen) { e.preventDefault(); setShortcutsOpen(false); return }
+        if (summaryOpen) { setSummaryOpen(false); return }
+        if (editorOpen) { setEditorOpen(false); return }
+        if (settingsOpen) { setSettingsOpen(false); return }
+        if (drawer) { setDrawer(null); return }
+        return
+      }
+      if (editorOpen || summaryOpen) return
+      if (mod && key === ',') {
+        e.preventDefault()
+        if (shortcutsOpen) { setShortcutsOpen(false); setSettingsOpen(true) }
+        else setSettingsOpen((v) => !v)
+        return
+      }
+      if (editable) return
+
+      if (shortcutsOpen) {
+        if (key === '?') { e.preventDefault(); setShortcutsOpen(false) }
+        return
+      }
+      if (settingsOpen || drawer) return
+
+      if (mod && key === 'Enter') {
+        e.preventDefault()
+        if (startedRef.current && !finishedRef.current) {
+          finishSession()
+          notify('已结束本次提词', 'ok')
+        }
+        return
+      }
+      if (mod || e.altKey) return
+
+      if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
+      if (key === ' ' || e.code === 'Space') {
+        e.preventDefault()
+        if (requesting) return
+        if (!startedRef.current || finishedRef.current) startSession()
+        else if (pausedRef.current) resumeSession()
+        else pauseSession()
+        return
+      }
+      if (e.repeat) return
+      if (key === 'f' || key === 'F') { toggleFullscreen(); return }
+      if (key === 'm' || key === 'M') { toggleMute(); return }
+      if (key === '[') { adjustThreshold(-0.1); return }
+      if (key === ']') { adjustThreshold(0.1); return }
+
+      const active = startedRef.current && !pausedRef.current && !finishedRef.current
+      if (key === 'h' || key === 'H') {
+        if (active) toggleHold()
+        return
+      }
+      if (key === 's' || key === 'S') {
+        if (active) skipCue()
+        return
+      }
+      if (key === 'r' || key === 'R') {
+        if (active) restartCue()
+        return
+      }
+      if (key === 'p' || key === 'P') {
+        if (startedRef.current && !finishedRef.current) replayWhisper()
+        return
+      }
+      if (key === 'ArrowLeft') {
+        if (active) { e.preventDefault(); stepCue(-1) }
+        return
+      }
+      if (key === 'ArrowRight') {
+        if (active) { e.preventDefault(); stepCue(1) }
+        return
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    shortcutsOpen, settingsOpen, editorOpen, summaryOpen, drawer, requesting,
+    startSession, pauseSession, resumeSession, finishSession, toggleHold,
+    skipCue, restartCue, stepCue, replayWhisper, toggleMute, toggleFullscreen,
+    adjustThreshold, notify,
+  ])
+
   const handleUseDemo = useCallback(() => {
     updateUiPrefs({ demoMode: true })
     setMicError('')
@@ -944,7 +1086,10 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <button type="button" className="icon-btn top-mobile-btn top-mobile-ear" onClick={() => setDrawer('ear')} aria-label="打开耳返提示">
             <Headphones size={18} />
           </button>
-          <button type="button" className="icon-btn" onClick={() => setSettingsOpen(true)} title="设置" aria-label="设置">
+          <button type="button" className="icon-btn top-shortcut-btn" onClick={() => setShortcutsOpen(true)} title="快捷键（按 ? 查看）" aria-label="快捷键">
+            <Keyboard size={18} />
+          </button>
+          <button type="button" className="icon-btn" onClick={() => setSettingsOpen(true)} title="设置（Ctrl/⌘ + ,）" aria-label="设置">
             <Settings size={18} />
           </button>
           <button type="button" className="btn btn-sm btn-ghost top-library" onClick={onBackToLibrary} title="返回稿本库">
@@ -1073,6 +1218,86 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           onClose={() => setSummaryOpen(false)}
         />
       ) : null}
+
+      {shortcutsOpen ? <ShortcutHelp onClose={() => setShortcutsOpen(false)} /> : null}
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ 快捷键说明面板
+const SHORTCUT_GROUPS = [
+  {
+    title: '提词控制',
+    items: [
+      { keys: ['空格'], label: '开始提词 / 暂停 / 继续' },
+      { keys: ['S'], label: '跳过当前句' },
+      { keys: ['R'], label: '回到当前句开头重讲' },
+      { keys: ['←', '→'], label: '上一句 / 下一句' },
+      { keys: ['H'], label: '我自己停一下（暂停耳语，再按恢复）' },
+      { keys: ['Ctrl/⌘', 'Enter'], label: '结束本次提词并查看总结' },
+    ],
+  },
+  {
+    title: '耳语与调试',
+    items: [
+      { keys: ['P'], label: '重播上一条耳语' },
+      { keys: ['M'], label: '耳语静音 / 恢复' },
+      { keys: ['['], label: '卡顿阈值 −0.1 秒（更敏感）' },
+      { keys: [']'], label: '卡顿阈值 +0.1 秒（更克制）' },
+      { keys: ['F'], label: '全屏 / 退出全屏' },
+    ],
+  },
+  {
+    title: '界面',
+    items: [
+      { keys: ['Ctrl/⌘', ','], label: '打开 / 关闭设置' },
+      { keys: ['?'], label: '打开 / 关闭本快捷键面板' },
+      { keys: ['Esc'], label: '关闭弹窗 / 抽屉 / 面板' },
+    ],
+  },
+]
+
+function ShortcutHelp({ onClose }) {
+  return (
+    <div className="modal-overlay shortcut-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="shortcut-modal" role="dialog" aria-label="快捷键">
+        <header className="shortcut-head">
+          <div>
+            <span className="panel-kicker">KEYBOARD SHORTCUTS</span>
+            <h2><Keyboard size={20} /> 快捷键</h2>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭快捷键面板">
+            <X size={18} />
+          </button>
+        </header>
+        <div className="shortcut-body">
+          {SHORTCUT_GROUPS.map((group) => (
+            <section className="shortcut-group" key={group.title}>
+              <h3>{group.title}</h3>
+              <ul>
+                {group.items.map((item) => (
+                  <li key={item.label}>
+                    <span className="shortcut-keys">
+                      {item.keys.map((k, i) => (
+                        <span key={`${k}-${i}`} className="shortcut-key-wrap">
+                          {i > 0 && item.keys.length === 2 && item.keys[0] === 'Ctrl/⌘' ? <em>+</em> : null}
+                          {i > 0 && item.keys.length === 2 && item.keys[0] !== 'Ctrl/⌘' ? <em>/</em> : null}
+                          <kbd>{k}</kbd>
+                        </span>
+                      ))}
+                    </span>
+                    <span className="shortcut-label">{item.label}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
+        <footer className="shortcut-foot">
+          <span className="shortcut-tip">输入框聚焦、设置/编辑弹窗打开时不会误触发；空格在开始按钮上同样生效。</span>
+          <button type="button" className="btn btn-sm btn-primary" onClick={onClose}>知道了</button>
+        </footer>
+      </div>
     </div>
   )
 }
@@ -1611,16 +1836,16 @@ function ControlDock({
           className={cx('dock-tool', session.holding && 'is-on')}
           onClick={onHold}
           disabled={!active}
-          title="我自己停一下：手动停顿期间不会触发耳语，再次开口自动恢复"
+          title="我自己停一下：手动停顿期间不会触发耳语，再次开口自动恢复（H）"
         >
           <Hand size={16} />
           <span>{session.holding ? '已停一下' : '我自己停一下'}</span>
         </button>
-        <button type="button" className="dock-tool" onClick={onSkip} disabled={!active} title="跳到下一句（也可以直接说「跳过」）">
+        <button type="button" className="dock-tool" onClick={onSkip} disabled={!active} title="跳到下一句（也可以直接说「跳过」，快捷键 S）">
           <SkipForward size={16} />
           <span>跳过</span>
         </button>
-        <button type="button" className="dock-tool" onClick={onRestart} disabled={!active} title="回到当前句开头重讲（也可以直接说「重来」）">
+        <button type="button" className="dock-tool" onClick={onRestart} disabled={!active} title="回到当前句开头重讲（也可以直接说「重来」，快捷键 R）">
           <RotateCcw size={16} />
           <span>重来</span>
         </button>

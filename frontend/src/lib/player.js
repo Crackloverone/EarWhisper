@@ -33,7 +33,7 @@ class WhisperPlayer {
   setOutputOptions(patch = {}) {
     if (patch.volume !== undefined) {
       const v = Number(patch.volume)
-      if (!Number.isNaN(v)) this._options.volume = Math.max(0.1, Math.min(1, v))
+      if (!Number.isNaN(v)) this._options.volume = Math.max(0, Math.min(1, v))
     }
     if (patch.pan === 'left' || patch.pan === 'right' || patch.pan === 'both') {
       this._options.pan = patch.pan
@@ -292,7 +292,7 @@ class WhisperPlayer {
       utter.lang = 'zh-CN'
       utter.rate = 1.05
       utter.pitch = 1.0
-      utter.volume = Math.max(0.1, Math.min(1, this._options.volume * 0.85))
+      utter.volume = Math.max(0, Math.min(1, this._options.volume * 0.85))
       const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : []
       const zh = voices.find((v) => /zh[-_]CN|Chinese|中文/i.test(`${v.lang} ${v.name}`))
       if (zh) utter.voice = zh

@@ -223,7 +223,9 @@ export default function SettingsSheet({
   const hintChars = Math.max(4, Math.min(30, Math.round(Number(config.hint_chars) || 16)))
   const speakerThreshold = Number(config.speaker_threshold) || 0.36
   const speakerLangAdaptive = !!(speakerState && speakerState.adaptive)
-  const volumePct = Math.round((Number(uiPrefs.whisperVolume) || 0.85) * 100)
+  const volumeRaw = Number(uiPrefs.whisperVolume)
+  const volumeValue = Number.isFinite(volumeRaw) ? Math.max(0, Math.min(1, volumeRaw)) : 0.85
+  const volumePct = Math.round(volumeValue * 100)
   const llmPrewarmed = ollama.prewarmed && !ollama.warming
 
   const speakerEffectiveThreshold = speakerState && speakerState.threshold != null
@@ -423,15 +425,15 @@ export default function SettingsSheet({
             <div className="sheet-slider-block">
               <div className="sheet-slider-head">
                 <b>耳语音量</b>
-                <span>{volumePct}%</span>
+                <span>{volumePct === 0 ? '已静音（M 恢复）' : `${volumePct}%`}</span>
               </div>
               <input
                 type="range"
                 className="range range-orange"
-                min="0.2"
+                min="0"
                 max="1.0"
                 step="0.05"
-                value={Number(uiPrefs.whisperVolume) || 0.85}
+                value={volumeValue}
                 onChange={(e) => updateUiPrefs({ whisperVolume: Number(e.target.value) })}
                 aria-label="耳语音量"
               />
