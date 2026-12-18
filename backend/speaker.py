@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -17,18 +19,28 @@ SAMPLE_RATE = 16000
 
 
 class SpeakerVerifier:
-    """共享的声纹向量提取器（512 维余弦相似度）。"""
+    """共享的声纹向量提取器（512 维余弦相似度）+ 本机预录声纹档案管理。"""
 
-    def __init__(self, model_path: Optional[Path] = None, num_threads: int = 2, enabled: bool = True):
+    def __init__(
+        self,
+        model_path: Optional[Path] = None,
+        num_threads: int = 2,
+        enabled: bool = True,
+        profile_path: Optional[Path] = None,
+    ):
         self.enabled = bool(enabled)
         self.available = False
         self.model_path = str(model_path or settings.speaker_model)
+        self.profile_path = Path(profile_path or (settings.data_dir / "speaker_profile.json"))
         self.dim = 512
         self.error = ""
         self.load_ms = 0
         self._extractor = None
         self._lock = threading.Lock()
+        self._profile_lock = threading.Lock()
+        self._saved_profile: Optional[dict] = None
         self._load(num_threads)
+        self._load_saved_profile()
 
     def _load(self, num_threads: int) -> None:
         if not self.enabled:
@@ -92,6 +104,92 @@ class SpeakerVerifier:
             return 0.0
         return max(-1.0, min(1.0, float(np.dot(a, b) / denom)))
 
+    # ---------- 预录声纹档案（持久化到 data/speaker_profile.json） ----------
+    def _load_saved_profile(self) -> None:
+        with self._profile_lock:
+            self._saved_profile = None
+            if not self.profile_path.exists():
+                return
+            try:
+                data = json.loads(self.profile_path.read_text(encoding="utf-8"))
+                vec = data.get("embedding")
+                if not isinstance(vec, list) or not vec:
+                    return
+                arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+                norm = float(np.linalg.norm(arr))
+                if norm <= 1e-8 or (self.dim > 0 and arr.size != self.dim):
+                    return
+                self._saved_profile = {
+                    "embedding": arr / norm,
+                    "updated_at": float(data.get("updated_at") or 0.0),
+                    "duration_seconds": float(data.get("duration_seconds") or 0.0),
+                    "dim": int(arr.size),
+                }
+            except Exception:
+                self._saved_profile = None
+
+    def get_saved_voiceprint(self) -> Optional[np.ndarray]:
+        with self._profile_lock:
+            if not self._saved_profile:
+                return None
+            return self._saved_profile["embedding"].copy()
+
+    def profile_info(self) -> dict:
+        with self._profile_lock:
+            if not self._saved_profile:
+                return {"has_profile": False, "updated_at": None, "duration_seconds": 0.0}
+            return {
+                "has_profile": True,
+                "updated_at": self._saved_profile["updated_at"],
+                "duration_seconds": round(float(self._saved_profile["duration_seconds"]), 2),
+            }
+
+    def enroll_profile(self, samples: np.ndarray) -> dict:
+        """用上台前录制的 2–4 秒本人语音提取并持久化声纹档案。"""
+        if not self.available or self._extractor is None:
+            raise RuntimeError(self.error or "声纹模型未就绪")
+        x = np.asarray(samples, dtype=np.float32).reshape(-1)
+        duration = float(x.size) / float(SAMPLE_RATE)
+        if x.size < int(SAMPLE_RATE * 0.8):
+            raise ValueError("录制语音过短，请清晰朗读 2–3 秒")
+        rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+        if rms < 0.005:
+            raise ValueError("没有检测到清晰人声，请靠近麦克风重试")
+        emb = self.embed(x)
+        if emb is None:
+            raise RuntimeError(self.error or "声纹提取失败，请重新录制")
+        now = time.time()
+        payload = {
+            "version": 1,
+            "model": "3dspeaker_eres2net_base_sv_zh_cn_16k",
+            "dim": int(emb.size),
+            "duration_seconds": round(duration, 2),
+            "updated_at": now,
+            "embedding": [round(float(v), 6) for v in emb.tolist()],
+        }
+        with self._profile_lock:
+            self.profile_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.profile_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.profile_path)
+            self._saved_profile = {
+                "embedding": emb.copy(),
+                "updated_at": now,
+                "duration_seconds": duration,
+                "dim": int(emb.size),
+            }
+        return self.profile_info()
+
+    def clear_profile(self) -> dict:
+        with self._profile_lock:
+            self._saved_profile = None
+            try:
+                if self.profile_path.exists():
+                    self.profile_path.unlink()
+            except OSError:
+                pass
+        return self.profile_info()
+
     def status(self) -> dict:
         return {
             "enabled": bool(self.enabled),
@@ -101,14 +199,18 @@ class SpeakerVerifier:
             "threshold": float(settings.speaker_threshold),
             "load_ms": int(self.load_ms),
             "error": self.error,
+            "profile": self.profile_info(),
         }
 
 
 class SpeakerGate:
     """单会话声纹门控状态机。
 
-    - 开头累计讲者约 2 秒语音，静默提取声纹（enrolled）。
-    - 之后每 0.7 秒做一次余弦相似度校验：
+    防开场误录机制：
+    - 若用户已提前预录个人声纹档案，开局直接进入 verified 状态，绝不误录主持人/评委；
+    - 否则在静默自动注册模式下，若开启 require_script_match，仅当语音已匹配到稿件内容后
+      才锁定讲者声纹（未匹配稿件前只保留极短滚动尾窗，避免把开场报幕人录成讲者）。
+    - 锁定后每 0.7 秒做一次余弦相似度校验：
       * 相似度 >= 阈值：送入 ASR；rejected 状态下重新通过时返回 replay，把这一小段补送 ASR。
       * 相似度 < 阈值：返回 reject（首次）/ drop，绝不把这段声音送进识别与对齐。
     """
@@ -119,20 +221,57 @@ class SpeakerGate:
         threshold: Optional[float] = None,
         enroll_seconds: Optional[float] = None,
         probe_seconds: Optional[float] = None,
+        enabled: bool = True,
+        require_script_match: bool = False,
+        use_saved_profile: bool = True,
     ):
         self.verifier = verifier if (verifier is not None and getattr(verifier, "available", False)) else None
-        self.enabled = self.verifier is not None
-        self.threshold = float(threshold if threshold is not None else settings.speaker_threshold)
+        self.available = self.verifier is not None
+        self.enabled = bool(enabled and self.available)
+        self.threshold = max(0.15, min(0.75, float(threshold if threshold is not None else settings.speaker_threshold)))
         self.enroll_seconds = float(enroll_seconds if enroll_seconds is not None else settings.speaker_enroll_seconds)
         self.probe_seconds = float(probe_seconds if probe_seconds is not None else settings.speaker_probe_seconds)
+        self.require_script_match = bool(require_script_match)
+        self.use_saved_profile = bool(use_saved_profile)
         self.enroll_target = max(int(SAMPLE_RATE * 0.5), int(SAMPLE_RATE * self.enroll_seconds))
         self.probe_target = max(int(SAMPLE_RATE * 0.35), int(SAMPLE_RATE * self.probe_seconds))
+        self._pre_match_cap = int(SAMPLE_RATE * 0.45)
         self.reset()
 
-    def reset(self) -> None:
+    def set_enabled(self, enabled: bool) -> None:
+        want = bool(enabled and self.available)
+        if want == self.enabled:
+            return
+        self.enabled = want
+        if not self.enabled:
+            self.status = "disabled"
+            self.clear_probe()
+        else:
+            if self.enrolled and self.voiceprint is not None:
+                self.status = "verified"
+            else:
+                self.status = "waiting_script" if self.require_script_match and not self.script_matched else "enrolling"
+
+    def set_threshold(self, threshold: float) -> None:
+        try:
+            self.threshold = max(0.15, min(0.75, round(float(threshold), 3)))
+        except (TypeError, ValueError):
+            pass
+
+    def mark_script_matched(self) -> None:
+        """由会话对齐器通知：已识别到讲者正在读稿本，允许完成自动声纹锁定。"""
+        if self.script_matched:
+            return
+        self.script_matched = True
+        if self.enabled and not self.enrolled and self.status == "waiting_script":
+            self.status = "enrolling"
+
+    def reset(self, use_saved_profile: Optional[bool] = None) -> None:
+        allow_saved = self.use_saved_profile if use_saved_profile is None else bool(use_saved_profile)
         self.enrolled = False
+        self.enroll_source: Optional[str] = None
         self.voiceprint: Optional[np.ndarray] = None
-        self.status = "enrolling" if self.enabled else "disabled"
+        self.script_matched = not self.require_script_match
         self.last_similarity: Optional[float] = None
         self.enroll_buf: list[np.ndarray] = []
         self.enroll_len = 0
@@ -141,11 +280,36 @@ class SpeakerGate:
         self.silence_samples = 0
         self.rejected_count = 0
 
+        saved = None
+        if allow_saved and self.verifier is not None:
+            getter = getattr(self.verifier, "get_saved_voiceprint", None)
+            if callable(getter):
+                try:
+                    saved = getter()
+                except Exception:
+                    saved = None
+
+        if saved is not None:
+            self.voiceprint = saved
+            self.enrolled = True
+            self.enroll_source = "profile"
+            self.last_similarity = 1.0
+            self.status = "verified" if self.enabled else "disabled"
+        elif not self.enabled:
+            self.status = "disabled"
+        else:
+            self.status = "waiting_script" if self.require_script_match else "enrolling"
+
     def clear_probe(self) -> None:
         """暂停/手动跳转后清空当前校验窗口，但保留已记住的声纹。"""
         self.probe_buf = []
         self.probe_len = 0
         self.silence_samples = 0
+
+    def _trim_enroll_buf(self, max_samples: int) -> None:
+        while self.enroll_buf and self.enroll_len > max_samples:
+            old = self.enroll_buf.pop(0)
+            self.enroll_len -= int(old.size)
 
     def _embed(self, chunks: list[np.ndarray]) -> Optional[np.ndarray]:
         if not chunks or self.verifier is None:
@@ -174,6 +338,10 @@ class SpeakerGate:
             if self.silence_samples >= int(SAMPLE_RATE * 0.45):
                 # 说话人切换通常发生在停顿之后：清空窗口，避免把两个人的声音混在一个向量里
                 self.clear_probe()
+                # 尚未匹配稿本前的停顿（例如主持人报幕结束后的静音）直接丢弃缓冲，避免污染讲者声纹
+                if not self.enrolled and not self.script_matched:
+                    self.enroll_buf = []
+                    self.enroll_len = 0
             if self.enrolled and self.status == "rejected":
                 return {"action": "drop", "samples": np.zeros(0, dtype=np.float32), "event": None, "similarity": self.last_similarity}
             return {"action": "pass", "samples": x, "event": None, "similarity": self.last_similarity}
@@ -183,11 +351,18 @@ class SpeakerGate:
         if not self.enrolled:
             self.enroll_buf.append(x)
             self.enroll_len += int(x.size)
+            if not self.script_matched:
+                # 还没对齐到稿件内容：只保留极短滚动尾窗，绝不锁定非讲者声纹
+                self.status = "waiting_script"
+                self._trim_enroll_buf(self._pre_match_cap)
+                return {"action": "pass", "samples": x, "event": None, "similarity": None}
+            self.status = "enrolling"
             if self.enroll_len >= self.enroll_target:
                 emb = self._embed(self.enroll_buf)
                 if emb is not None:
                     self.voiceprint = emb
                     self.enrolled = True
+                    self.enroll_source = "auto"
                     self.status = "verified"
                     self.last_similarity = 1.0
                     self.enroll_buf = []
@@ -195,8 +370,7 @@ class SpeakerGate:
                     return {"action": "pass", "samples": x, "event": "enrolled", "similarity": 1.0}
                 # 提取失败：继续累计，最多 6 秒，避免无限缓存
                 if self.enroll_len > int(SAMPLE_RATE * 6):
-                    self.enroll_buf = self.enroll_buf[-int(SAMPLE_RATE * 3):]
-                    self.enroll_len = sum(int(c.size) for c in self.enroll_buf)
+                    self._trim_enroll_buf(int(SAMPLE_RATE * 3))
             return {"action": "pass", "samples": x, "event": None, "similarity": None}
 
         self.probe_buf.append(x)
@@ -213,6 +387,12 @@ class SpeakerGate:
         sim = SpeakerVerifier.similarity(self.voiceprint, emb) if emb is not None else 0.0
         self.last_similarity = round(float(sim), 3)
         if sim >= self.threshold:
+            # 高置信度命中本人时做轻微 EMA 自适应，缓解长时间演讲变声或离麦距离变化
+            if emb is not None and sim >= max(0.62, self.threshold + 0.18) and self.voiceprint is not None:
+                blended = 0.94 * self.voiceprint + 0.06 * emb
+                nrm = float(np.linalg.norm(blended))
+                if nrm > 1e-8:
+                    self.voiceprint = blended / nrm
             if self.status == "rejected":
                 self.status = "verified"
                 return {"action": "replay", "samples": window, "event": "accepted", "similarity": self.last_similarity}
@@ -226,10 +406,22 @@ class SpeakerGate:
         return {"action": "reject", "samples": np.zeros(0, dtype=np.float32), "event": "rejected", "similarity": self.last_similarity}
 
     def state_dict(self) -> dict:
+        has_saved = False
+        if self.verifier is not None:
+            info_fn = getattr(self.verifier, "profile_info", None)
+            if callable(info_fn):
+                try:
+                    has_saved = bool(info_fn().get("has_profile"))
+                except Exception:
+                    has_saved = False
         return {
             "enabled": bool(self.enabled),
+            "available": bool(self.available),
             "status": self.status,
             "enrolled": bool(self.enrolled),
+            "enroll_source": self.enroll_source,
+            "script_matched": bool(self.script_matched),
+            "has_saved_profile": has_saved,
             "threshold": round(self.threshold, 3),
             "last_similarity": self.last_similarity,
             "rejected_count": int(self.rejected_count),

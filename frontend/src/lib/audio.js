@@ -34,19 +34,66 @@ export class AudioCapture {
     this._resamplePhase = 0
   }
 
-  static async requestStream() {
+  static async requestStream(deviceId = '') {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error('当前浏览器不支持麦克风采集，请使用 Chrome / Edge，或切换到演示模式')
     }
-    return navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-      video: false,
-    })
+    const baseAudio = {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: false,
+      autoGainControl: false,
+    }
+    if (deviceId) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: { ...baseAudio, deviceId: { exact: deviceId } },
+          video: false,
+        })
+      } catch (err) {
+        // 指定麦克风已拔出或不可用时自动回退到系统默认麦克风
+        if (err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+          return navigator.mediaDevices.getUserMedia({ audio: baseAudio, video: false })
+        }
+        throw err
+      }
+    }
+    return navigator.mediaDevices.getUserMedia({ audio: baseAudio, video: false })
+  }
+
+  static async listDevices({ requestPermission = false } = {}) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      return { inputs: [], outputs: [], canSetSinkId: false, hasLabels: false }
+    }
+    if (requestPermission && navigator.mediaDevices.getUserMedia) {
+      let tempStream = null
+      try {
+        tempStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+      } finally {
+        if (tempStream) tempStream.getTracks().forEach((t) => t.stop())
+      }
+    }
+    const all = await navigator.mediaDevices.enumerateDevices()
+    const inputs = all
+      .filter((d) => d.kind === 'audioinput')
+      .map((d, idx) => ({
+        deviceId: d.deviceId,
+        label: d.label || (d.deviceId === 'default' ? '系统默认麦克风' : `麦克风 ${idx + 1}`),
+        hasLabel: !!d.label,
+      }))
+    const outputs = all
+      .filter((d) => d.kind === 'audiooutput')
+      .map((d, idx) => ({
+        deviceId: d.deviceId,
+        label: d.label || (d.deviceId === 'default' ? '系统默认耳机/扬声器' : `输出设备 ${idx + 1}`),
+        hasLabel: !!d.label,
+      }))
+    const canSetSinkId =
+      typeof HTMLMediaElement !== 'undefined' &&
+      (typeof HTMLMediaElement.prototype.setSinkId === 'function' ||
+        (typeof AudioContext !== 'undefined' && typeof AudioContext.prototype.setSinkId === 'function'))
+    const hasLabels = inputs.some((d) => d.hasLabel) || outputs.some((d) => d.hasLabel)
+    return { inputs, outputs, canSetSinkId, hasLabels }
   }
 
   async start(stream) {
@@ -191,4 +238,40 @@ export class AudioCapture {
     this._resamplePhase = 0
     if (this.onLevel) this.onLevel(0)
   }
+}
+
+// 录制一段固定时长的 16kHz Int16 PCM 片段，用于上台前预录个人声纹
+export async function recordPcmClip({ deviceId = '', durationMs = 3000, onProgress, onLevel } = {}) {
+  const stream = await AudioCapture.requestStream(deviceId)
+  const chunks = []
+  let totalBytes = 0
+  const cap = new AudioCapture({
+    onChunk: (buf) => {
+      chunks.push(new Uint8Array(buf))
+      totalBytes += buf.byteLength
+    },
+    onLevel: (lv) => {
+      if (onLevel) onLevel(lv)
+    },
+  })
+  await cap.start(stream)
+  const startedAt = performance.now()
+  return new Promise((resolve) => {
+    const timer = window.setInterval(() => {
+      const elapsed = performance.now() - startedAt
+      const pct = Math.min(1, elapsed / durationMs)
+      if (onProgress) onProgress(pct)
+      if (elapsed >= durationMs) {
+        window.clearInterval(timer)
+        cap.stop()
+        const merged = new Uint8Array(totalBytes)
+        let offset = 0
+        for (const c of chunks) {
+          merged.set(c, offset)
+          offset += c.byteLength
+        }
+        resolve(merged.buffer)
+      }
+    }, 60)
+  })
 }

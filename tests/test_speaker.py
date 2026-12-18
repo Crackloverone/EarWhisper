@@ -145,3 +145,83 @@ def test_session_ignores_other_speaker_and_rolls_back_progress():
             s.close()
 
     run(scene())
+
+
+def test_speaker_gate_script_guard_prevents_enrolling_host():
+    """开场若主持人先报幕（未对齐到稿件），绝不误录主持人声纹；等讲者读稿后才锁定本人声纹。"""
+    script = build_script("各位老师好，我是今天的答辩人。首先，我想请大家想象一个场景。")
+
+    class HostThenSpeakerEngine(FakeVadEngine):
+        def accept_and_decode(self, stream, samples):
+            amp = float(np.mean(np.abs(samples)))
+            self.fed.append(round(amp, 3))
+            if amp >= 0.15:
+                # 主持人报幕：与稿件无关
+                return "下面有请三号同学上台答辩大家掌声欢迎", False
+            return "各位老师好我是今天的答辩人", False
+
+    async def scene():
+        events = []
+
+        async def send(m):
+            events.append(m)
+
+        engine = HostThenSpeakerEngine()
+        s = CoachSession(
+            script, send, engine, DummyTTS(), DummyLLM(),
+            {"voice": "xiaoya", "llm_mode": "script", "speaker_enabled": True},
+            speaker=FakeVerifier(),
+        )
+        await s.start()
+        try:
+            assert s.speaker_gate.status == "waiting_script"
+            # 1) 主持人先讲 3 秒无关报幕
+            for _ in range(150):
+                await s.feed_audio(_pcm(0.25))
+            assert s.speaker_gate.enrolled is False, "未对齐稿件前绝不能把主持人锁成讲者声纹"
+            assert s.speaker_gate.status == "waiting_script"
+
+            # 2) 短暂停顿后，讲者本人开始读稿 2.2 秒
+            for _ in range(30):
+                await s.feed_audio(_pcm(0.0))
+            for _ in range(110):
+                await s.feed_audio(_pcm(0.05))
+            assert s.speaker_gate.enrolled is True
+            assert s.speaker_gate.enroll_source == "auto"
+            assert s.speaker_gate.status == "verified"
+
+            # 3) 主持人再次插话，应被准确拦截
+            for _ in range(40):
+                await s.feed_audio(_pcm(0.25))
+            assert s.stats["speaker_rejected"] >= 1
+        finally:
+            s.close()
+
+    run(scene())
+
+
+def test_speaker_saved_profile_enrolls_immediately(tmp_path):
+    """预录个人声纹档案持久化，且新会话开局即刻进入 verified（无需等 2 秒自动注册）。"""
+    from backend.speaker import SpeakerVerifier
+
+    v = SpeakerVerifier(model_path=tmp_path / "missing.onnx", enabled=False, profile_path=tmp_path / "sp.json")
+    v.available = True
+    v._extractor = object()
+    v.dim = 2
+    v.embed = lambda samples: np.array([1.0, 0.0], dtype=np.float32)
+
+    samples = np.full(16000 * 2, 0.08, dtype=np.float32)
+    info = v.enroll_profile(samples)
+    assert info["has_profile"] is True
+    assert (tmp_path / "sp.json").exists()
+
+    gate = SpeakerGate(v, threshold=0.36, require_script_match=True)
+    assert gate.enrolled is True
+    assert gate.enroll_source == "profile"
+    assert gate.status == "verified"
+
+    cleared = v.clear_profile()
+    assert cleared["has_profile"] is False
+    gate.reset()
+    assert gate.enrolled is False
+    assert gate.status == "waiting_script"

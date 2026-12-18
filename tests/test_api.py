@@ -178,3 +178,24 @@ def test_ws_unknown_message_returns_error(client):
         err = ws.receive_json()
         assert err["type"] == "error"
         assert "未知" in err["message"]
+
+
+def test_tts_cache_and_speaker_profile_endpoints(client, tmp_path):
+    from backend.tts import TTSService
+
+    tts = TTSService(audio_dir=tmp_path / "audio", max_cache_files=10, max_cache_mb=10, load_engines=False)
+    (tmp_path / "audio" / "a1.wav").write_bytes(b"RIFF" + b"\x00" * 120)
+    app.state.tts = tts
+
+    r = client.get("/api/tts/cache")
+    assert r.status_code == 200
+    assert r.json()["cache"]["files"] == 1
+
+    clr = client.delete("/api/tts/cache")
+    assert clr.status_code == 200
+    assert clr.json()["removed_files"] == 1
+    assert clr.json()["cache"]["files"] == 0
+
+    sp = client.get("/api/speaker/profile")
+    assert sp.status_code == 200
+    assert "profile" in sp.json()

@@ -21,6 +21,8 @@ const DEFAULT_CONFIG = {
   speed: 0,
   whisper_enabled: true,
   repeat_limit: 2,
+  speaker_enabled: true,
+  speaker_threshold: 0.36,
 }
 
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
@@ -34,6 +36,8 @@ function pickServerConfig(c) {
     speed: Number(c.speed) || 0,
     whisper_enabled: !!c.whisper_enabled,
     repeat_limit: Number(c.repeat_limit) || 2,
+    speaker_enabled: c.speaker_enabled !== false,
+    speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
   }
 }
 
@@ -47,6 +51,8 @@ function loadConfig() {
       threshold: clamp(Number(obj.threshold) || DEFAULT_CONFIG.threshold, 1.0, 2.5),
       speed: [1, 0, -1].includes(Number(obj.speed)) ? Number(obj.speed) : 0,
       voice: !obj.voice || LEGACY_VOICES.has(obj.voice) ? DEFAULT_CONFIG.voice : obj.voice,
+      speaker_enabled: obj.speaker_enabled !== false,
+      speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
     }
   } catch (e) {
     return { ...DEFAULT_CONFIG }
@@ -57,9 +63,25 @@ function loadUiPrefs() {
   try {
     const raw = localStorage.getItem('ear_ui')
     const obj = raw ? JSON.parse(raw) : {}
-    return { autoWhisper: obj.autoWhisper !== false, demoMode: !!obj.demoMode }
+    const pan = ['left', 'right', 'both'].includes(obj.whisperPan) ? obj.whisperPan : 'both'
+    const vol = Number(obj.whisperVolume)
+    return {
+      autoWhisper: obj.autoWhisper !== false,
+      demoMode: !!obj.demoMode,
+      whisperVolume: !Number.isNaN(vol) && vol > 0 ? clamp(vol, 0.2, 1.0) : 0.85,
+      whisperPan: pan,
+      micDeviceId: typeof obj.micDeviceId === 'string' ? obj.micDeviceId : '',
+      outputDeviceId: typeof obj.outputDeviceId === 'string' ? obj.outputDeviceId : '',
+    }
   } catch (e) {
-    return { autoWhisper: true, demoMode: false }
+    return {
+      autoWhisper: true,
+      demoMode: false,
+      whisperVolume: 0.85,
+      whisperPan: 'both',
+      micDeviceId: '',
+      outputDeviceId: '',
+    }
   }
 }
 
@@ -155,7 +177,14 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const onMessageRef = useRef(null)
 
   useEffect(() => { configRef.current = config }, [config])
-  useEffect(() => { uiPrefsRef.current = uiPrefs }, [uiPrefs])
+  useEffect(() => {
+    uiPrefsRef.current = uiPrefs
+    whisperPlayer.setOutputOptions({
+      volume: uiPrefs.whisperVolume,
+      pan: uiPrefs.whisperPan,
+      sinkId: uiPrefs.outputDeviceId,
+    })
+  }, [uiPrefs])
   useEffect(() => { sessionRef.current = session }, [session])
 
   const sendWs = useCallback((payload) => {
@@ -549,7 +578,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     }
     setRequesting(true)
     try {
-      const stream = await AudioCapture.requestStream()
+      const stream = await AudioCapture.requestStream(uiPrefsRef.current.micDeviceId)
       const cap = new AudioCapture({
         onChunk: handleChunk,
         onLevel: (lv) => setMicLevel(lv),
@@ -591,7 +620,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     if (uiPrefsRef.current.demoMode) return
     setRequesting(true)
     try {
-      const stream = await AudioCapture.requestStream()
+      const stream = await AudioCapture.requestStream(uiPrefsRef.current.micDeviceId)
       const cap = new AudioCapture({
         onChunk: handleChunk,
         onLevel: (lv) => setMicLevel(lv),
@@ -706,13 +735,24 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     sendSim(word, true)
   }, [sendSim])
 
-  const refreshLlm = useCallback(async () => {
-    await api.refreshLlm()
+  const refreshHealth = useCallback(async () => {
     try {
       const h = await api.health()
       setHealth(h)
-    } catch (e) { /* ignore */ }
+      return h
+    } catch (e) {
+      return null
+    }
   }, [])
+
+  const refreshLlm = useCallback(async () => {
+    await api.refreshLlm()
+    await refreshHealth()
+  }, [refreshHealth])
+
+  const resetSpeaker = useCallback((useSavedProfile = true) => {
+    sendWs({ type: 'speaker_reset', use_saved_profile: useSavedProfile })
+  }, [sendWs])
 
   // ---------- 派生状态 ----------
   const align = session.align || { pos: 0, cue_index: 0, cue_offset: 0, overall_progress: 0 }
@@ -931,7 +971,11 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           uiPrefs={uiPrefs}
           updateUiPrefs={updateUiPrefs}
           health={health}
+          speakerState={session.speaker}
+          sessionStarted={session.started && !session.finished}
           onRefreshLlm={refreshLlm}
+          onRefreshHealth={refreshHealth}
+          onResetSpeaker={resetSpeaker}
           notify={notify}
           onClose={() => setSettingsOpen(false)}
         />

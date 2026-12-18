@@ -117,6 +117,8 @@ class Settings:
     speaker_enroll_seconds: float = field(default_factory=lambda: _env_float("EAR_SPEAKER_ENROLL_SECONDS", 2.0))
     speaker_probe_seconds: float = field(default_factory=lambda: _env_float("EAR_SPEAKER_PROBE_SECONDS", 0.7))
     speaker_num_threads: int = field(default_factory=lambda: _env_int("EAR_SPEAKER_THREADS", 2))
+    # 防开场误录：静默自动注册声纹前，要求至少先对齐到稿件开头（预录档案不受此限）
+    speaker_require_script_match: bool = field(default_factory=lambda: os.getenv("EAR_SPEAKER_REQUIRE_SCRIPT_MATCH", "1") not in ("0", "false", "False"))
 
     # 默认提词参数
     default_threshold: float = field(default_factory=lambda: _env_float("EAR_STALL_THRESHOLD", 2.0))
@@ -133,6 +135,11 @@ class Settings:
     tts_num_threads: int = field(default_factory=lambda: _env_int("EAR_TTS_THREADS", 8))
     # 并行保底声道：Piper 额外克隆一份轻量引擎专门合成“原句保底”，与 LLM 改写声道互不阻塞
     tts_speculative_lane: bool = field(default_factory=lambda: os.getenv("EAR_TTS_SPECULATIVE", "1") not in ("0", "false", "False"))
+    # 滑动前瞻预合成：讲到当前句时后台预合成后续若干句，卡壳时直接命中缓存 (<50ms)
+    tts_lookahead_cues: int = field(default_factory=lambda: max(0, min(5, _env_int("EAR_TTS_LOOKAHEAD_CUES", 2))))
+    # TTS 磁盘缓存 LRU 上限
+    tts_cache_max_files: int = field(default_factory=lambda: max(20, _env_int("EAR_TTS_CACHE_MAX_FILES", 500)))
+    tts_cache_max_mb: int = field(default_factory=lambda: max(10, _env_int("EAR_TTS_CACHE_MAX_MB", 200)))
 
     # Ollama 本地模型
     ollama_base_url: str = field(default_factory=lambda: os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"))

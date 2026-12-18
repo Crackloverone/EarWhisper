@@ -106,7 +106,6 @@ class CoachSession:
         self.llm = llm
         self.semantic = semantic
         self.speaker = speaker
-        self.speaker_gate: Optional[SpeakerGate] = SpeakerGate(speaker) if speaker is not None else None
         self._speaker_snapshot: Optional[dict] = None
         self.closed = False
         self.aligner = ScriptAligner(script)
@@ -123,9 +122,21 @@ class CoachSession:
             "speed": 0,
             "whisper_enabled": True,
             "repeat_limit": MAX_REPEATS_PER_CUE,
+            "speaker_enabled": bool(settings.speaker_enabled),
+            "speaker_threshold": float(settings.speaker_threshold),
         }
+        self.speaker_gate: Optional[SpeakerGate] = (
+            SpeakerGate(
+                speaker,
+                threshold=self.config["speaker_threshold"],
+                enabled=self.config["speaker_enabled"],
+                require_script_match=settings.speaker_require_script_match,
+            )
+            if speaker is not None else None
+        )
         if config:
             self._merge_config(config)
+        self._last_lookahead_key: Optional[tuple] = None
 
         self.events: deque[dict] = deque(maxlen=40)
         self.stats: dict[str, Any] = {
@@ -217,10 +228,75 @@ class CoachSession:
                 cfg["repeat_limit"] = max(1, min(3, int(data["repeat_limit"])))
             except (TypeError, ValueError):
                 pass
+        if "speaker_enabled" in data:
+            cfg["speaker_enabled"] = bool(data["speaker_enabled"])
+            if self.speaker_gate is not None:
+                self.speaker_gate.set_enabled(cfg["speaker_enabled"])
+        if "speaker_threshold" in data:
+            try:
+                th = max(0.20, min(0.60, round(float(data["speaker_threshold"]), 2)))
+                cfg["speaker_threshold"] = th
+                if self.speaker_gate is not None:
+                    self.speaker_gate.set_threshold(th)
+            except (TypeError, ValueError):
+                pass
 
     async def set_config(self, data: dict) -> None:
+        prev_voice = self.config.get("voice")
+        prev_speed = self.config.get("speed")
         self._merge_config(data or {})
+        if (self.config.get("voice") != prev_voice or self.config.get("speed") != prev_speed):
+            self._last_lookahead_key = None
+            if self.started and not self.finished:
+                self._schedule_lookahead()
         await self.send_state()
+
+    async def reset_speaker(self, use_saved_profile: bool = True) -> None:
+        if self.speaker_gate is None:
+            return
+        self.speaker_gate.reset(use_saved_profile=use_saved_profile)
+        self._speaker_snapshot = self._take_speaker_snapshot()
+        if self.speaker_gate.enrolled and self.speaker_gate.enroll_source == "profile":
+            self._add_event("speaker", "已应用预录声纹", "将按你提前录好的声纹校验说话人")
+        else:
+            self._add_event("speaker", "已重置本场声纹", "你继续按稿件朗读约 2 秒后将重新锁定本人声纹")
+        await self.send_state()
+
+    def _schedule_lookahead(self, cue_index: Optional[int] = None, force: bool = False) -> None:
+        """滑动前瞻预合成：在后台提前合成即将讲到的 1–2 句，卡壳时直接命中缓存 (<50ms)。"""
+        if self.closed or not getattr(self.tts, "available", False):
+            return
+        enqueuer = getattr(self.tts, "enqueue_lookahead", None)
+        if not callable(enqueuer):
+            return
+        n_ahead = int(settings.tts_lookahead_cues)
+        if n_ahead <= 0 or not self.script.cues:
+            return
+        voice = str(self.config.get("voice") or DEFAULT_VOICE)
+        speed = int(self.config.get("speed") or 0)
+        pos = self.aligner.pos
+        ci = self.script.cue_index_at(pos) if cue_index is None else max(0, min(len(self.script.cues) - 1, int(cue_index)))
+        # 无独立保底声道的慢引擎（如小语 MeloTTS）只前瞻 1 句，避免主声道长队阻塞；Piper 双声道前瞻 2 句
+        supports_spec = bool(getattr(self.tts, "supports_speculative", lambda v: False)(voice))
+        extra = n_ahead if supports_spec else min(1, n_ahead)
+        cue_prog = self.script.cue_progress_at(pos)
+        phase = 1 if cue_prog >= 0.45 else 0
+        key = (ci, phase, voice, speed)
+        if not force and key == self._last_lookahead_key:
+            return
+        self._last_lookahead_key = key
+
+        texts: list[str] = []
+        if phase == 0:
+            texts.append(self.script.cues[ci].text)
+        for step in range(1, extra + 1):
+            nxt = ci + step
+            if nxt < len(self.script.cues):
+                texts.append(self.script.cues[nxt].text)
+        try:
+            enqueuer(texts, voice, speed)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 发送
     async def _emit(self, payload: dict) -> None:
@@ -274,9 +350,12 @@ class CoachSession:
         self.aligner.reset(0)
         self.align_committed = ""
         if self.speaker_gate is not None:
+            self.speaker_gate.set_enabled(bool(self.config.get("speaker_enabled", True)))
+            self.speaker_gate.set_threshold(float(self.config.get("speaker_threshold", settings.speaker_threshold)))
             self.speaker_gate.reset()
         self._speaker_snapshot = self._take_speaker_snapshot()
         self._semantic_generation += 1
+        self._last_lookahead_key = None
         self._reset_audio_pipeline()
         if self.semantic is not None and settings.semantic_enabled:
             try:
@@ -285,6 +364,9 @@ class CoachSession:
                                  name="semantic-prepare").start()
             except Exception:
                 pass
+        self._schedule_lookahead(cue_index=0, force=True)
+        if self.speaker_gate is not None and self.speaker_gate.enabled and self.speaker_gate.enroll_source == "profile":
+            self._add_event("speaker", "已加载预录声纹", "开场即锁定本人声音，自动忽略主持人和现场旁人")
         self._add_event("start", "开始提词", "正在监听你的讲述，停顿超过阈值才会开口")
         await self.send_state()
 
@@ -318,6 +400,7 @@ class CoachSession:
         self.whispered_in_excursion = False
         self.whisper_generation += 1
         self._reset_audio_pipeline(keep_pos=True)
+        self._schedule_lookahead(force=True)
         self._add_event("resume_session", "继续提词", "已恢复监听")
         await self.send_state()
 
@@ -410,6 +493,7 @@ class CoachSession:
             detail = "已到稿末，本次提词完成"
         elif self.started:
             self.finished = False
+            self._schedule_lookahead(cue_index=res.cue_index, force=True)
         title = {
             "skip": "跳过这一段",
             "restart": "回到句首",
@@ -430,8 +514,7 @@ class CoachSession:
 
     # ------------------------------------------------------------------ 音频管线
     def _reset_audio_pipeline(self, keep_pos: bool = True) -> None:
-        if self.asr_stream is None or True:
-            self.asr_stream = self.engine.new_stream()
+        self.asr_stream = self.engine.new_stream()
         if self.asr_stream is not None and not keep_pos:
             self.engine.reset_stream(self.asr_stream)
         self._vad_buf = np.zeros(0, dtype=np.float32)
@@ -976,7 +1059,12 @@ class CoachSession:
             self.cue_whisper_count = 0
             if self.last_whisper_cue != res.cue_index:
                 self.last_whisper_cue = None
-        # 注：神经语音单线程合成，实时耳语优先；不再后台整篇预合成，避免与卡顿时的提词抢占合成线程
+        # 讲者已真正对齐到稿件内容：通知声纹门控允许完成静默自动锁定（防开场误录主持人）
+        if self.speaker_gate is not None and res.pos >= 4:
+            self.speaker_gate.mark_script_matched()
+        # 滑动前瞻预合成：趁讲者平稳讲述时在后台预合成下 1–2 句，卡壳时直接命中缓存
+        if not res.finished:
+            self._schedule_lookahead(cue_index=res.cue_index)
 
         auto_event = None
         if res.jump == "skip":
@@ -1101,6 +1189,7 @@ class CoachSession:
         tts_wait = 1.15 if voice == "xiaoya" else 2.3
         audio_path = None
         tts_ms = 0
+        tts_cached = False
         parallel_used = False
 
         can_parallel = False
@@ -1115,7 +1204,8 @@ class CoachSession:
         if can_parallel:
             parallel_used = True
             target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
-            # 1) 立刻在保底声道合成原句（不占主声道）
+            direct_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(direct_text, voice, speed))
+            # 1) 立刻在保底声道合成原句（若已被滑动前瞻预合成，立刻命中磁盘缓存）
             fallback_task = asyncio.create_task(
                 self.tts.ensure_async(direct_text, voice, speed, timeout=tts_wait, priority=0, lane="spec")
             )
@@ -1138,6 +1228,7 @@ class CoachSession:
 
             if hint.provider == "llm" and normalize_text(hint.text) != normalize_text(direct_text):
                 # LLM 在预算内返回了不同改写：在主声道合成改写句，超时则退回已就绪原句
+                hint_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(hint.text, voice, speed))
                 ts = time.perf_counter()
                 try:
                     audio_path = await self.tts.ensure_async(
@@ -1148,9 +1239,12 @@ class CoachSession:
                 tts_ms = int((time.perf_counter() - ts) * 1000)
                 if audio_path is None:
                     audio_path = await fallback_task
+                    tts_cached = bool(audio_path and direct_was_cached)
                     hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
                                 fallback_reason="改写语音未在预算内合成，已播原句保底",
                                 target_cue=target_idx, latency_ms=hint.latency_ms)
+                else:
+                    tts_cached = bool(hint_was_cached)
             else:
                 # LLM 没返回 / 返回的就是原句 → 直接用保底声道音频
                 ts = time.perf_counter()
@@ -1159,6 +1253,7 @@ class CoachSession:
                 except Exception:
                     audio_path = None
                 tts_ms = int((time.perf_counter() - ts) * 1000)
+                tts_cached = bool(audio_path and direct_was_cached)
                 if hint is None:
                     hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
                                 fallback_reason="使用原句保底", target_cue=target_idx)
@@ -1175,10 +1270,10 @@ class CoachSession:
                 hint = Hint(text=cue.text, provider="script-fallback", fallback=True,
                             fallback_reason=f"提词生成异常：{exc}", target_cue=trigger_cue)
 
-            # 生成 TTS（同一句命中缓存时直接返回，通常 <30ms）。
-            # 小雅（Piper 神经语音）首合成约 0.3–0.6s，最多等 1.15s 保证 <1.5s 出声；
-            # 小语（MeloTTS 更细腻）单句约 1.0–1.9s，给 2.3s 等待避免退回机械的浏览器语音。
-            # 超时就先下发文字（前端会用浏览器语音合成即时朗读，保证不冷场）。
+            # 生成 TTS（滑动前瞻命中缓存时直接返回，通常 <20ms）。
+            # 小雅（Piper 神经语音）首合成约 0.3–0.6s，最多等 1.15s；
+            # 小语（MeloTTS 更细腻）单句约 1.0–1.9s，未命中前瞻时给 2.3s 等待。
+            hint_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(hint.text, voice, speed))
             ts = time.perf_counter()
             try:
                 audio_path = await self.tts.ensure_async(
@@ -1190,6 +1285,7 @@ class CoachSession:
             except Exception:
                 audio_path = None
             tts_ms = int((time.perf_counter() - ts) * 1000)
+            tts_cached = bool(audio_path and hint_was_cached)
         assert hint is not None
 
         # 期间若用户已恢复/暂停/切句，作废本条提示
@@ -1234,6 +1330,7 @@ class CoachSession:
             "compute_ms": compute_ms,
             "llm_ms": hint.latency_ms,
             "tts_ms": tts_ms,
+            "tts_cached": tts_cached,
             "parallel_tts": parallel_used,
             "created_at": triggered_wall,
             "emitted_at": int(time.time() * 1000),
@@ -1406,9 +1503,7 @@ class CoachSession:
         else:
             duration = 0.0
         pos = self.aligner.pos
-        completed = sum(1 for c in self.script.cues if c.char_end <= pos) if self.finished else sum(
-            1 for c in self.script.cues if c.char_end <= pos
-        )
+        completed = sum(1 for c in self.script.cues if c.char_end <= pos)
         return {
             "duration_seconds": round(duration, 1),
             "progress": round(self.script.overall_progress_at(pos), 4),

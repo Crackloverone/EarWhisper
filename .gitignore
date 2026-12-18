@@ -8,6 +8,7 @@ __pycache__/
 data/audio/
 data/cache/
 data/scripts.json
+data/speaker_profile.json
 
 # 前端依赖与构建缓存
 frontend/node_modules/

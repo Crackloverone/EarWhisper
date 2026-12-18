@@ -38,6 +38,18 @@ export const api = {
     request('/api/tts/prewarm', { method: 'POST', body: JSON.stringify({ script_id, voice, speed }) }),
   ttsPreview: (voice, speed = 0) =>
     request(`/api/tts/preview?voice=${encodeURIComponent(voice)}&speed=${speed}`),
+  ttsCacheStats: () => request('/api/tts/cache'),
+  clearTtsCache: () => request('/api/tts/cache', { method: 'DELETE' }),
+  getSpeakerProfile: () => request('/api/speaker/profile'),
+  clearSpeakerProfile: () => request('/api/speaker/profile', { method: 'DELETE' }),
+  enrollSpeakerProfile: async (pcmBuffer) => {
+    const res = await fetch('/api/speaker/enroll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: pcmBuffer,
+    })
+    return parseResponse(res)
+  },
   refreshLlm: () => request('/api/llm/refresh', { method: 'POST' }),
 }
 

@@ -122,9 +122,17 @@ class _Job:
 
 
 class TTSService:
-    def __init__(self, audio_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        audio_dir: Optional[Path] = None,
+        max_cache_files: Optional[int] = None,
+        max_cache_mb: Optional[int] = None,
+        load_engines: bool = True,
+    ):
         self.audio_dir = audio_dir or (settings.data_dir / "audio")
         self.audio_dir.mkdir(parents=True, exist_ok=True)
+        self.max_cache_files = max(1, int(max_cache_files if max_cache_files is not None else settings.tts_cache_max_files))
+        self.max_cache_bytes = max(1, int(max_cache_mb if max_cache_mb is not None else settings.tts_cache_max_mb)) * 1024 * 1024
         self.available = False
         self.error: Optional[str] = None
         self.voices: list[str] = []
@@ -139,7 +147,13 @@ class TTSService:
         self._closed = False
         self._worker: Optional[threading.Thread] = None
         self._worker_spec: Optional[threading.Thread] = None
-        self._load_engines()
+        self._last_evict_at = 0.0
+        if load_engines:
+            self._load_engines()
+            try:
+                self.evict_cache(force=True)
+            except Exception:
+                pass
 
     # ---------- 模型加载 ----------
     def _root_for(self, prof: dict) -> Path:
@@ -273,10 +287,173 @@ class TTSService:
         except Exception:
             return False
 
+    @staticmethod
+    def _touch_cache(path: Path) -> None:
+        """LRU 命中刷新 mtime（超过 60 秒才写一次，避免高频磁盘元数据写入）。"""
+        try:
+            now = time.time()
+            st = path.stat()
+            if now - st.st_mtime >= 60.0:
+                os.utime(path, (now, now))
+        except Exception:
+            pass
+
+    def is_cached(self, text: str, voice: str = DEFAULT_VOICE, speed: int = 0) -> bool:
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        prof = self._profile(voice)
+        path = self.path_for(raw, prof["id"], max(-1, min(1, int(speed))))
+        return self._cached(path)
+
+    def _active_paths(self) -> set[Path]:
+        with self._cond:
+            return {job.path for job in self._jobs.values() if job.state == "running"}
+
+    def _list_cache_wavs(self) -> list[tuple[float, int, Path]]:
+        entries: list[tuple[float, int, Path]] = []
+        try:
+            for p in self.audio_dir.glob("*.wav"):
+                name = p.name
+                # 跳过正在合成的临时文件
+                if ".raw." in name or ".out." in name or name.endswith(".mix.wav"):
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, st.st_size, p))
+        except Exception:
+            return []
+        return entries
+
+    def cache_stats(self) -> dict:
+        entries = self._list_cache_wavs()
+        total_bytes = sum(sz for _, sz, _ in entries)
+        return {
+            "files": len(entries),
+            "total_bytes": int(total_bytes),
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "max_files": int(self.max_cache_files),
+            "max_mb": round(self.max_cache_bytes / (1024 * 1024), 1),
+        }
+
+    def evict_cache(self, force: bool = False) -> dict:
+        """按 LRU（最久未命中优先）淘汰超限的磁盘 WAV 缓存。"""
+        now = time.monotonic()
+        if not force and (now - self._last_evict_at) < 2.0:
+            return {"removed_files": 0, "freed_bytes": 0}
+        self._last_evict_at = now
+        entries = self._list_cache_wavs()
+        total_files = len(entries)
+        total_bytes = sum(sz for _, sz, _ in entries)
+        if total_files <= self.max_cache_files and total_bytes <= self.max_cache_bytes:
+            return {"removed_files": 0, "freed_bytes": 0}
+        active = self._active_paths()
+        entries.sort(key=lambda item: item[0])  # mtime 升序：最旧先删
+        removed = 0
+        freed = 0
+        for _mtime, sz, p in entries:
+            if total_files <= self.max_cache_files and total_bytes <= self.max_cache_bytes:
+                break
+            if p in active:
+                continue
+            try:
+                p.unlink()
+                total_files -= 1
+                total_bytes -= sz
+                removed += 1
+                freed += sz
+            except OSError:
+                continue
+        return {"removed_files": removed, "freed_bytes": freed}
+
+    def clear_cache(self) -> dict:
+        """手动清空全部非占用磁盘 WAV 缓存。"""
+        active = self._active_paths()
+        entries = self._list_cache_wavs()
+        removed = 0
+        freed = 0
+        for _mtime, sz, p in entries:
+            if p in active:
+                continue
+            try:
+                p.unlink()
+                removed += 1
+                freed += sz
+            except OSError:
+                continue
+        return {
+            "removed_files": removed,
+            "freed_bytes": freed,
+            "freed_mb": round(freed / (1024 * 1024), 2),
+            "cache": self.cache_stats(),
+        }
+
     def supports_speculative(self, voice: str) -> bool:
         prof = self._profile(voice)
         eng = self._engines.get(prof["engine"]) if prof else None
         return bool(self.available and eng is not None and eng.get("tts_spec") is not None)
+
+    def enqueue_lookahead(self, texts: list[str], voice: str = DEFAULT_VOICE, speed: int = 0) -> int:
+        """非阻塞滑动前瞻预合成：把即将讲到的 1–2 句压入低优先级队列，同时丢弃过期的旧前瞻任务。"""
+        if not texts or not self.available or not self._engines or self._closed:
+            return 0
+        prof = self._profile(voice)
+        eng = self._engines.get(prof["engine"])
+        if eng is None:
+            return 0
+        voice = prof["id"]
+        speed = max(-1, min(1, int(speed)))
+        factor = self._speed_factor(prof, speed)
+        # Piper 有独立 spec 声道，前瞻走 spec 声道完全不占主声道；MeloTTS 走主声道低优先级 (priority=2)
+        lane = "spec" if eng.get("tts_spec") is not None else "main"
+        desired: list[tuple[str, Path]] = []
+        seen_paths: set[Path] = set()
+        for raw_text in texts:
+            raw = (raw_text or "").strip()
+            if not raw:
+                continue
+            path = self.path_for(raw, voice, speed)
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            if self._cached(path):
+                self._touch_cache(path)
+                continue
+            desired.append((raw, path))
+
+        enqueued = 0
+        with self._cond:
+            # 取消已经不在当前前瞻窗口里的旧低优先级任务，避免跳稿后队列堆积
+            for k, existing in list(self._jobs.items()):
+                if existing.state == "pending" and existing.priority >= 2 and existing.path not in seen_paths:
+                    existing.state = "cancelled"
+                    existing.event.set()
+                    self._jobs.pop(k, None)
+            target_heap = self._heap_spec if lane == "spec" else self._heap
+            for raw, path in desired:
+                if self._cached(path):
+                    continue
+                key = f"{lane}:{path}"
+                # 如果另一条声道已经在合成同一个文件，就不重复入队
+                other_key = f"{'main' if lane == 'spec' else 'spec'}:{path}"
+                if other_key in self._jobs and self._jobs[other_key].state in ("pending", "running"):
+                    continue
+                job = self._jobs.get(key)
+                if job is not None and job.state in ("pending", "running"):
+                    continue
+                job = _Job(
+                    key=key, text=raw, tts_text=sanitize_tts_text(raw), path=path,
+                    voice=voice, engine_key=prof["engine"], speed=speed, speed_factor=factor,
+                    priority=2, seq=next(self._seq), lane=lane,
+                )
+                self._jobs[key] = job
+                heapq.heappush(target_heap, (2, job.seq, job))
+                enqueued += 1
+            if enqueued > 0:
+                self._cond.notify_all()
+        return enqueued
 
     # ---------- 对外合成入口 ----------
     def ensure(self, text: str, voice: str = DEFAULT_VOICE, speed: int = 0,
@@ -295,11 +472,13 @@ class TTSService:
         speed = max(-1, min(1, int(speed)))
         path = self.path_for(raw, voice, speed)
         if self._cached(path):
+            self._touch_cache(path)
             return path
         factor = self._speed_factor(prof, speed)
         key = f"{lane}:{path}"
         with self._cond:
             if self._cached(path):
+                self._touch_cache(path)
                 return path
             job = self._jobs.get(key)
             if job is not None and job.state in ("pending", "running"):
@@ -309,18 +488,27 @@ class TTSService:
                     heapq.heappush(target_heap, (priority, job.seq, job))
                     self._cond.notify_all()
             else:
-                job = _Job(
-                    key=key, text=raw, tts_text=sanitize_tts_text(raw), path=path,
-                    voice=voice, engine_key=prof["engine"], speed=speed, speed_factor=factor,
-                    priority=priority, seq=next(self._seq), lane=lane,
-                )
-                self._jobs[key] = job
-                target_heap = self._heap_spec if lane == "spec" else self._heap
-                heapq.heappush(target_heap, (priority, job.seq, job))
-                self._cond.notify_all()
+                # 若另一条声道正在合成同一个文件，且当前请求并非紧急抢占，可直接复用其事件
+                other_key = f"{'main' if lane == 'spec' else 'spec'}:{path}"
+                other = self._jobs.get(other_key)
+                if other is not None and other.state == "running":
+                    job = other
+                else:
+                    job = _Job(
+                        key=key, text=raw, tts_text=sanitize_tts_text(raw), path=path,
+                        voice=voice, engine_key=prof["engine"], speed=speed, speed_factor=factor,
+                        priority=priority, seq=next(self._seq), lane=lane,
+                    )
+                    self._jobs[key] = job
+                    target_heap = self._heap_spec if lane == "spec" else self._heap
+                    heapq.heappush(target_heap, (priority, job.seq, job))
+                    self._cond.notify_all()
         if not job.event.wait(timeout):
             return None
-        return job.result if (job.result is not None and job.result.exists()) else None
+        if job.result is not None and job.result.exists():
+            self._touch_cache(job.result)
+            return job.result
+        return None
 
     async def ensure_async(self, text: str, voice: str = DEFAULT_VOICE, speed: int = 0,
                            timeout: float = 8.0, priority: int = 0, lane: str = "main") -> Optional[Path]:
@@ -328,6 +516,7 @@ class TTSService:
             return None
         path = self.path_for(text, voice, speed)
         if self._cached(path):
+            self._touch_cache(path)
             return path
         if not self.available:
             return None
@@ -360,7 +549,11 @@ class TTSService:
             ok = False
             err = ""
             try:
-                ok = self._generate(job)
+                if self._cached(job.path):
+                    self._touch_cache(job.path)
+                    ok = True
+                else:
+                    ok = self._generate(job)
             except Exception as exc:
                 err = str(exc)
                 self.error = f"语音合成失败：{exc}"
@@ -371,6 +564,11 @@ class TTSService:
                 if self._jobs.get(job.key) is job:
                     self._jobs.pop(job.key, None)
                 job.event.set()
+            if ok:
+                try:
+                    self.evict_cache()
+                except Exception:
+                    pass
 
     def _generate(self, job: _Job) -> bool:
         prof = self._profile(job.voice)

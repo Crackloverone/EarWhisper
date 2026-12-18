@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -172,6 +173,7 @@ async def health():
                 "model": "vits-piper-zh_CN-xiao_ya-medium + vits-melo-tts-zh_en",
                 "error": tts.error,
                 "speculative_lane": bool(getattr(tts, "supports_speculative", lambda v: False)(settings.default_voice)),
+                "cache": tts.cache_stats() if hasattr(tts, "cache_stats") else None,
             },
             "llm": llm.status(),
             "semantic": (app.state.semantic.status() if getattr(app.state, "semantic", None) is not None else {"enabled": False}),
@@ -181,7 +183,9 @@ async def health():
                 "hotwords": bool(settings.hotwords_enabled),
                 "semantic_fallback": bool(settings.semantic_enabled),
                 "speaker_gate": bool(settings.speaker_enabled),
+                "speaker_script_guard": bool(settings.speaker_require_script_match),
                 "parallel_llm_tts": bool(settings.llm_parallel and settings.tts_speculative_lane),
+                "tts_lookahead_cues": int(settings.tts_lookahead_cues),
                 "partial_stability_frames": settings.asr_stable_frames,
             },
         },
@@ -190,6 +194,8 @@ async def health():
             "voice": settings.default_voice,
             "llm_mode": settings.default_llm_mode,
             "llm_timeout_ms": settings.ollama_timeout_ms,
+            "speaker_enabled": bool(settings.speaker_enabled),
+            "speaker_threshold": float(settings.speaker_threshold),
             "latency_budget_ms": 1500,
         },
         "commands": [
@@ -304,6 +310,63 @@ async def tts_preview(voice: Optional[str] = None, speed: int = 0):
     return {"ok": True, "audio_url": app.state.tts.url_for(text, v, max(-1, min(1, int(speed)))), "text": text}
 
 
+@app.get("/api/tts/cache")
+async def tts_cache_stats():
+    tts = app.state.tts
+    stats = tts.cache_stats() if hasattr(tts, "cache_stats") else {"files": 0, "total_bytes": 0, "total_mb": 0.0, "max_files": 0, "max_mb": 0.0}
+    return {"ok": True, "cache": stats}
+
+
+@app.delete("/api/tts/cache")
+@app.post("/api/tts/cache/clear")
+async def tts_cache_clear():
+    tts = app.state.tts
+    if not hasattr(tts, "clear_cache"):
+        return {"ok": True, "removed_files": 0, "freed_bytes": 0, "freed_mb": 0.0, "cache": {"files": 0, "total_bytes": 0, "total_mb": 0.0}}
+    res = await asyncio.to_thread(tts.clear_cache)
+    return {"ok": True, **res}
+
+
+# ------------------------------------------------------------------ 声纹档案 API
+@app.get("/api/speaker/profile")
+async def speaker_profile_get():
+    sp = getattr(app.state, "speaker", None)
+    if sp is None:
+        return {"ok": True, "available": False, "profile": {"has_profile": False, "updated_at": None, "duration_seconds": 0.0}}
+    return {"ok": True, "available": bool(sp.available), "profile": sp.profile_info(), "speaker": sp.status()}
+
+
+@app.post("/api/speaker/enroll")
+async def speaker_profile_enroll(request: Request):
+    sp = getattr(app.state, "speaker", None)
+    if sp is None or not getattr(sp, "available", False):
+        raise HTTPException(status_code=503, detail="本地声纹模型未就绪")
+    body = await request.body()
+    if not body or len(body) < 16000 * 2 * 0.8:
+        raise HTTPException(status_code=400, detail="录制语音过短，请清晰朗读约 2–3 秒")
+    if len(body) > 16000 * 2 * 12:
+        body = body[: 16000 * 2 * 12]
+    if len(body) % 2 == 1:
+        body = body[:-1]
+    samples = np.frombuffer(body, dtype="<i2").astype(np.float32) / 32768.0
+    try:
+        info = await asyncio.to_thread(sp.enroll_profile, samples)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"声纹提取失败：{exc}")
+    return {"ok": True, "profile": info, "speaker": sp.status()}
+
+
+@app.delete("/api/speaker/profile")
+async def speaker_profile_clear():
+    sp = getattr(app.state, "speaker", None)
+    if sp is None:
+        return {"ok": True, "profile": {"has_profile": False, "updated_at": None, "duration_seconds": 0.0}}
+    info = await asyncio.to_thread(sp.clear_profile)
+    return {"ok": True, "profile": info, "speaker": sp.status()}
+
+
 @app.get("/api/audio/{key}.wav")
 async def get_audio(key: str):
     if not AUDIO_KEY_RE.match(key):
@@ -342,6 +405,7 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         speaker=getattr(app.state, "speaker", None),
     )
     session.start_ticker()
+    session._schedule_lookahead(cue_index=0, force=True)
     try:
         await send_json(session.initial_state())
         while True:
@@ -406,6 +470,9 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
         return
     if mtype == "hold":
         await session.set_hold(bool(data.get("on")))
+        return
+    if mtype == "speaker_reset":
+        await session.reset_speaker(use_saved_profile=bool(data.get("use_saved_profile", True)))
         return
     if mtype == "sim":
         await session.sim_text(str(data.get("text", "")), bool(data.get("final", True)))
