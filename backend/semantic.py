@@ -136,6 +136,23 @@ class SemanticMatcher:
         idx = idx[np.argsort(-sims[idx])]
         return [(int(i), float(sims[i])) for i in idx]
 
+    def score_cues(self, text: str, script: ScriptModel, cue_indices: list[int]) -> list[tuple[int, float]]:
+        """Score selected cues directly, even when they are outside the global top-k."""
+        query = (text or "").strip()
+        if len(query) < 4 or not self.prepare(script):
+            return []
+        key = (script.id, round(float(script.updated_at or 0), 1), script.total_chars)
+        vecs = self._script_cache.get(key)
+        query_vec = self._encode([query])
+        if vecs is None or query_vec is None:
+            return []
+        q = query_vec[0]
+        scored = []
+        for idx in dict.fromkeys(int(i) for i in cue_indices):
+            if 0 <= idx < len(vecs):
+                scored.append((idx, float(vecs[idx] @ q)))
+        return scored
+
 
 _semantic_singleton: Optional[SemanticMatcher] = None
 _semantic_lock = threading.Lock()

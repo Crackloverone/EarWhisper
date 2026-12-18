@@ -59,6 +59,7 @@ if ($busy) {
 # ---------- 3. 找到一个装了依赖的 Python（优先 Python 3.10） ----------
 $candidates = @()
 if ($env:EAR_PYTHON) { $candidates += $env:EAR_PYTHON }
+$candidates += (Join-Path $Root '.venv\Scripts\python.exe')
 $candidates += 'C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe'
 foreach ($name in 'python', 'python3', 'py') {
   $cmd = Get-Command $name -ErrorAction SilentlyContinue

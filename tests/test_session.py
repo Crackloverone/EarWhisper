@@ -431,10 +431,14 @@ def test_semantic_fallback_does_not_far_jump_on_similar_content():
         available = True
         def __init__(self):
             self.pairs = []
+            self.cue_scores = []
         def prepare(self, script):
             return True
         def match(self, text, script, top_k=3):
             return list(self.pairs)[:top_k]
+        def score_cues(self, text, script, cue_indices):
+            allowed = set(cue_indices)
+            return [(idx, score) for idx, score in self.cue_scores if idx in allowed]
 
     async def scene():
         script = sample_script()
@@ -467,5 +471,101 @@ def test_semantic_fallback_does_not_far_jump_on_similar_content():
             assert s.stats["semantic_jumps"] == 1
         finally:
             s.close()
+
+    run(scene())
+
+
+def test_semantic_rephrase_completes_current_cue():
+    """A high-confidence paraphrase of the active cue advances to its successor."""
+    from backend.session import CoachSession
+    from conftest import DummyEngine, DummyTTS
+
+    class FakeSemantic:
+        available = True
+        def __init__(self):
+            self.cue_scores = []
+        def prepare(self, script):
+            return True
+        def match(self, text, script, top_k=3):
+            return []
+        def score_cues(self, text, script, cue_indices):
+            allowed = set(cue_indices)
+            return [(idx, score) for idx, score in self.cue_scores if idx in allowed]
+
+    async def scene():
+        script = sample_script()
+        fake = FakeSemantic()
+        events = []
+        async def send(message):
+            events.append(message)
+        session = CoachSession(script, send, DummyEngine(), DummyTTS(), DummyLLM(),
+                               {"voice": "xiaoyu", "llm_mode": "script"}, semantic=fake)
+        session.started = True
+        session.started_at = session._now()
+        session.last_progress_at = session._now()
+        session.aligner.seek_cue(2, 6)
+        fake.cue_scores = [(2, 0.70), (3, 0.55), (4, 0.40)]
+        old_pos = session.aligner.pos
+        try:
+            await session._run_semantic_fallback(
+                "汇报讲到一半，突然卡壳", old_pos, 2, "asr", session._semantic_generation
+            )
+            assert script.cue_index_at(session.aligner.pos) == 3
+            assert session.stats["semantic_jumps"] == 1
+            aligned = [m for m in events if m.get("type") == "align"][-1]
+            assert aligned["source"] == "asr-semantic-complete"
+            assert aligned["confidence"] == 0.70
+        finally:
+            session.close()
+
+    run(scene())
+
+
+def test_semantic_rephrase_completion_respects_confidence_and_progress(monkeypatch):
+    """Weak, ambiguous, early, disabled, and final-cue cases never auto-complete."""
+    from backend import session as session_module
+    from backend.session import CoachSession
+    from conftest import DummyEngine, DummyTTS
+
+    class FakeSemantic:
+        available = True
+        def __init__(self, cue_scores):
+            self.cue_scores = cue_scores
+        def prepare(self, script):
+            return True
+        def match(self, text, script, top_k=3):
+            return []
+        def score_cues(self, text, script, cue_indices):
+            allowed = set(cue_indices)
+            return [(idx, score) for idx, score in self.cue_scores if idx in allowed]
+
+    async def check_case(cue_index, offset, cue_scores, semantic_enabled=True):
+        script = sample_script()
+        events = []
+        async def send(message):
+            events.append(message)
+        matcher = FakeSemantic(cue_scores)
+        session = CoachSession(script, send, DummyEngine(), DummyTTS(), DummyLLM(),
+                               {"voice": "xiaoyu", "llm_mode": "script"}, semantic=matcher)
+        session.started = True
+        session.started_at = session._now()
+        session.last_progress_at = session._now()
+        session.aligner.seek_cue(cue_index, offset)
+        old_pos = session.aligner.pos
+        monkeypatch.setattr(session_module.settings, "semantic_enabled", semantic_enabled)
+        try:
+            await session._run_semantic_fallback(
+                "汇报讲到一半，突然卡壳", old_pos, cue_index, "asr", session._semantic_generation
+            )
+            return script.cue_index_at(session.aligner.pos), session.stats["semantic_jumps"]
+        finally:
+            session.close()
+
+    async def scene():
+        assert await check_case(2, 6, [(2, 0.61), (3, 0.50)]) == (2, 0)
+        assert await check_case(2, 6, [(2, 0.70), (3, 0.65)]) == (2, 0)
+        assert await check_case(2, 5, [(2, 0.90), (3, 0.50)]) == (2, 0)
+        assert await check_case(2, 6, [(2, 0.90), (3, 0.50)], semantic_enabled=False) == (2, 0)
+        assert await check_case(9, 6, [(9, 0.90)]) == (9, 0)
 
     run(scene())

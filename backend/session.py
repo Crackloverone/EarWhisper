@@ -1129,58 +1129,89 @@ class CoachSession:
         return asyncio.create_task(coro)
 
     async def _run_semantic_fallback(self, query: str, old_pos: int, old_cue: int, source: str, gen: int) -> None:
+        if self.semantic is None or not settings.semantic_enabled:
+            self._semantic_busy = False
+            return
         try:
             matches = await asyncio.to_thread(self.semantic.match, query, self.script, 12)
         except Exception:
             matches = []
+        try:
+            if self.closed or not self.started or self.paused or self.finished or gen != self._semantic_generation:
+                return
+            if self.aligner.pos != old_pos:
+                return
+            import re as _re
+            meta_re = _re.compile(r"^\s*第\s*\d+\s*页|^\s*第\s*[一二三四五六七八九十]+\s*部分")
+            scores = {int(idx): float(sc) for idx, sc in matches}
+            threshold = float(settings.semantic_threshold)
+            if old_cue + 1 < len(self.script.cues):
+                cue_progress = self.script.cue_progress_at(old_pos)
+                if cue_progress >= 0.20:
+                    nearby = list(range(old_cue, min(len(self.script.cues), old_cue + 4)))
+                    try:
+                        cue_scores = await asyncio.to_thread(
+                            self.semantic.score_cues, query, self.script, nearby
+                        )
+                    except Exception:
+                        cue_scores = []
+                    if (self.closed or not self.started or self.paused or self.finished
+                            or gen != self._semantic_generation or self.aligner.pos != old_pos):
+                        return
+                    selected = {int(idx): float(score) for idx, score in cue_scores}
+                    current_score = selected.get(old_cue, 0.0)
+                    next_score = max((selected.get(idx, 0.0) for idx in nearby if idx > old_cue), default=0.0)
+                    if current_score >= threshold and current_score - next_score >= 0.08:
+                        target_idx = old_cue + 1
+                        res = self.aligner.seek_cue(target_idx, 0)
+                        res.delta = res.pos - old_pos
+                        res.changed = res.delta != 0
+                        if res.changed:
+                            res.jump = "skip"
+                            res.confidence = round(current_score, 3)
+                            self.stats["semantic_jumps"] = int(self.stats.get("semantic_jumps", 0)) + 1
+                            await self._handle_progress(res, old_pos, old_cue, self._now(), source + "-semantic-complete")
+                            return
+            # 当前/已讲区域里若有更高的相似句，说明讲者还在复述这一段，不要往前跳
+            cur_best = max([sc for idx, sc in scores.items() if idx <= old_cue] or [0.0])
+            best = None
+            # 语义兜底只负责“原地改口后往前跟 1 句左右”，不做远距离瞬移：
+            # 远跳必须靠字面/关键词锚点或手动跳过，避免把 20% 处与 70% 处相似的句子误判为跳稿。
+            for step in range(1, 7):
+                idx = old_cue + step
+                if idx >= len(self.script.cues):
+                    break
+                cue = self.script.cues[idx]
+                if cue.char_start - old_pos > 240:
+                    break
+                if meta_re.search(cue.text or ""):
+                    continue
+                score = scores.get(idx, 0.0)
+                need = threshold + 0.025 * (step - 1)
+                if score < need:
+                    continue
+                if step == 1:
+                    if score < cur_best - 0.02:
+                        continue
+                elif score < cur_best:
+                    # 往前跨多句时，目标句必须比当前句更像正在说的内容
+                    continue
+                best = (idx, score)
+                break
+            if best is None:
+                return
+            idx, score = best
+            res = self.aligner.seek_cue(idx, 0)
+            res.delta = res.pos - old_pos
+            res.changed = res.delta != 0
+            if not res.changed:
+                return
+            res.jump = "skip" if res.delta > 0 else None
+            res.confidence = round(float(score), 3)
+            self.stats["semantic_jumps"] = int(self.stats.get("semantic_jumps", 0)) + 1
+            await self._handle_progress(res, old_pos, old_cue, self._now(), source + "-semantic")
         finally:
             self._semantic_busy = False
-        if self.closed or not self.started or self.paused or self.finished or gen != self._semantic_generation:
-            return
-        if self.aligner.pos != old_pos:
-            return
-        import re as _re
-        meta_re = _re.compile(r"^\s*第\s*\d+\s*页|^\s*第\s*[一二三四五六七八九十]+\s*部分")
-        scores = {int(idx): float(sc) for idx, sc in matches}
-        threshold = float(settings.semantic_threshold)
-        # 当前/已讲区域里若有更高的相似句，说明讲者还在复述这一段，不要往前跳
-        cur_best = max([sc for idx, sc in scores.items() if idx <= old_cue] or [0.0])
-        best = None
-        # 语义兜底只负责“原地改口后往前跟 1 句左右”，不做远距离瞬移：
-        # 远跳必须靠字面/关键词锚点或手动跳过，避免把 20% 处与 70% 处相似的句子误判为跳稿。
-        for step in range(1, 7):
-            idx = old_cue + step
-            if idx >= len(self.script.cues):
-                break
-            cue = self.script.cues[idx]
-            if cue.char_start - old_pos > 240:
-                break
-            if meta_re.search(cue.text or ""):
-                continue
-            score = scores.get(idx, 0.0)
-            need = threshold + 0.025 * (step - 1)
-            if score < need:
-                continue
-            if step == 1:
-                if score < cur_best - 0.02:
-                    continue
-            elif score < cur_best:
-                # 往前跨多句时，目标句必须比当前句更像正在说的内容
-                continue
-            best = (idx, score)
-            break
-        if best is None:
-            return
-        idx, score = best
-        res = self.aligner.seek_cue(idx, 0)
-        res.delta = res.pos - old_pos
-        res.changed = res.delta != 0
-        if not res.changed:
-            return
-        res.jump = "skip" if res.delta > 0 else None
-        res.confidence = round(float(score), 3)
-        self.stats["semantic_jumps"] = int(self.stats.get("semantic_jumps", 0)) + 1
-        await self._handle_progress(res, old_pos, old_cue, self._now(), source + "-semantic")
 
     async def _handle_progress(self, res: AlignResult, old_pos: int, old_cue: int, now: float, source: str) -> None:
         prev_progress_at = self.last_progress_at
