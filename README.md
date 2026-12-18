@@ -16,6 +16,7 @@
 - **英文符号/数字对齐与播报**：稿本与 ASR 转写统一做英文口播展开（`$500 → five hundred dollars`、`20% → twenty percent`、`C++ → C plus plus`、`30 FPS → thirty FPS`、`$1,200 → one thousand two hundred dollars` 等），解决英文稿含货币符号、百分号、数字时对齐停滞与 TTS 漏读；`ScriptModel.remaining_text` 会反向映射回原文 `$500`。
 - **英文/双语防误跳加固**：远处跳转要求更长且唯一的匹配证据，并且必须两次包含新语音内容的连续 partial 指向同一目标（同一段 partial 重复刷新不算二次确认）；本地仍能自然对上当前句、或远处匹配片段在当前位置附近有相似/重复副本时不会自动远跳，避免读到 20% 处与 70% 处相似内容时默认中间已读。
 - **英文切句与对齐**：英文句号会排除小数、省略号与 `Mr./Dr./e.g./i.e.` 等缩写；英文句按 96 字符归一上限软切，优先在空格/逗号处断开；支持 `(pause)` 等英文舞台提示清理；对齐器保留中英字符/拼音混合对齐，英文/双语稿的远距离跳转必须连续两帧确认，防止相似短句一瞬间把未讲的大段内容误判为已读。
+- **英文实时跟随修复**：英文归一去空格后不能按 2 元字母组判断“本地是否已有相似段落”（任意英文都会共享大量高频字母对，导致读到第三部分仍被误锁在第二部分）。纯英文稿改用 4 元组判断重复段落，并提高自然前进/后退/句间跳转的最小连续匹配与密度要求，避免零散字母误推动光标；读到新部分时可在第一句内稳定跟到正确位置。
 - **逐句双语 TTS**：新增英文 Piper 音色 `en_lessac`（`vits-piper-en_US-lessac-medium`）；`EAR_BILINGUAL_AUTO_VOICE=1` 时英文句子自动用 `en_lessac`，中文句子沿用当前所选音色（小雅/小语），滑动前瞻预合成也会逐句切换音色。`sherpa-onnx 2.x` 已移除内置 espeak 前端，英文 Piper 使用共享的 `lexicon-en-us.txt`（保存为模型目录下的 `lexicon.txt`）；合成前会把 OOV 英文长词按词典拆成已知词根（如 `teleprompting → tele prompting`）、把 `ASR` 等全大写缩写拆成字母，避免直接漏读。
 - **英文提词与清理**：LLM 对英文句自动切换英文 system prompt（最多 12 个英文词、从第一个词原样复述），保留单词间空格、按 84 字符且尽量在空格处截断；严格前缀校验同样阻止漏掉开头单词；中文语义兜底（`bge-small-zh`）对英文/双语稿自动停用，避免中文语义模型误召回。
 - **接口与前端**：`/api/health` 的 `features` 新增 `bilingual_script / bilingual_auto_voice`；`/api/tts/cue`、`/api/tts/prewarm`、会话耳语均按句选音色；设置面板新增英文音色卡片，示例稿卡片显示「中文 / English / 中英双语」标签。
@@ -289,7 +290,9 @@ ear/
 | POST | `/api/llm/refresh` | 重新探测 Ollama / API 状态 |
 | WS | `/ws/session?script_id=…` | 实时会话：二进制帧为 16 kHz 单声道 Int16 PCM（建议 640 样本/帧）；JSON 消息见下 |
 
-WebSocket 客户端 → 服务端：`ping`、`start`（可带 `config`：`threshold / llm_mode / voice / speed / whisper_enabled / repeat_limit`）、`pause`、`resume`、`stop`、`config`、`hold{on}`、`sim{text,final,settle}`、`settle`、`skip`、`restart`、`prev`、`next`、`seek{cue,offset}`、`control{action}`。
+WebSocket 客户端 → 服务端：`ping`、`start`（可带 `config`：`threshold / llm_mode / voice / speed / whisper_enabled / repeat_limit / hint_mode / hint_chars`）、`pause`、`resume`、`stop`、`config`、`hold{on}`、`sim{text,final,settle}`、`settle`、`skip`、`restart`、`prev`、`next`、`seek{cue,offset}`、`control{action}`。
+
+`hint_mode` 支持两种提示模式：`resume_stop`（默认，讲者重新开口即停止当前耳语）与 `fixed`（固定提示字数，每段从卡住位置按原稿顺序取 `hint_chars` 个字/英文词，中文按字、英文按词计数，即使讲者重新开口也会把这一段读完；范围 4–30，默认 16）。固定模式直接从原稿截取并合成，不等待大模型，出声更快且字数准确。
 
 服务端 → 客户端：`session_state`、`tick`、`asr`、`align`、`whisper`（含 `event` 与 `stats`、`decision_ms`、`compute_ms`、`llm_ms`、`is_repeat`、`audio_url` 等）、`whisper_cancel`、`resume`、`jump`、`command`、`error`、`pong`。
 
@@ -302,7 +305,7 @@ cd D:\Xuzj\ky\Project\ear
 C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-当前结果：**36 passed**（约 28 秒），覆盖：
+当前结果：**67 passed**，覆盖：
 
 - `tests/test_aligner.py`：逐句精确对齐、同音错字、改口、整段跳过、句内回退重来、噪声忽略、手动定位/跳过/重来/到稿末、全文覆盖。
 - `tests/test_session.py`：语音指令解析、配置边界、卡顿触发时机与阈值、触发后恢复讲述、未到阈值不早触发、hold 抑制与自动解除、暂停/恢复重置计时、结束会话不再提词、同一轮停顿重复提醒与指标口径、自动跳稿清空旧耳语并给出新提示、手动跳过/重来清空耳语、慢模型不拖住耳语。
@@ -342,6 +345,7 @@ C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pyt
 - **partial 稳定性确认**：流式 ASR 单调增长立即更新高亮（0 额外延迟）；只有出现回退/改写时，同一规范化结果连续稳定 2 帧才应用，减少字幕与光标抖动；端点结果始终以最终复核为准。
 - **本地语义向量兜底**：`backend/semantic.py` 懒加载 `models/bge-small-zh-v1.5`（transformers + torch CPU，后台线程加载，不阻塞服务启动），稿本 cue 向量缓存；当字面+拼音对齐完全没进展时，异步用最近 48 字语义召回候选（阈值 0.62，跳过「第 X 页｜…」幻灯片标题 cue），命中则重新定位。
 - **声纹门控**：`backend/speaker.py` 使用 3D-Speaker ERes2Net-base（sherpa-onnx 512 维声纹向量，CPU）。开始演讲后的前约 2 秒讲者语音会在后台静默注册声纹；之后每 0.7 秒用余弦相似度校验（默认阈值 0.36）。其他人的声音不会送入流式 ASR，也不会推进对齐进度；如果非讲者声音在判定前短暂进入识别，会回滚到上一个已确认的讲者进度，讲者回来后自动恢复并补送这一小段音频。可通过 `EAR_SPEAKER_ENABLED / EAR_SPEAKER_THRESHOLD / EAR_SPEAKER_ENROLL_SECONDS / EAR_SPEAKER_PROBE_SECONDS` 调整。
+- **两种提示模式（设置 → 耳语触发 → 提示模式）**：`随讲停止` 保持原方案，讲者重新开口立刻收起当前耳语；`固定字数` 每次提示从卡住的位置起按原稿顺序固定取 N 个字（中文按字、英文按词，4–30 可调），直接由原稿截取合成、不经过大模型，并且即使讲者重新开口，也会先把这一小段完整读完再停。固定模式下的自动重对齐同样不会打断正在播放的提示；手动暂停、跳过、重来或结束仍会立刻停止。
 - **LLM 与保底 TTS 并行**：`backend/tts.py` 为 Piper 克隆第二份引擎（约 60MB）与独立 `tts-spec-worker` 声道。卡顿时 ① 立即在保底声道合成原句；② 同时给 Ollama 260ms 预算尝试改写；③ 改写返回且不同则在主声道合成，超时则直接播已就绪原句。服务启动时主/备声道各预热一条，避免首句冷启动；实测并行会话生成 0.32s（LLM 50ms + 改写 TTS 255ms），预热后的 qwen2.5:3b 约 0.12s 返回。
 - **推理与事件循环解耦**：VAD + 流式 ASR 通过 `asyncio.to_thread` 在后台线程执行，音频 WebSocket 事件循环不再被 ONNX 推理卡住；语义匹配同样在工作线程运行。
 - **前端声学优化**：麦克风 16k PCM 分块 40ms → **20ms**（首包/分块延迟减半）；关闭 `noiseSuppression` / `autoGainControl` 避免耳机近场麦吞字与增益抖动，保留 `echoCancellation`。重新构建 `frontend/dist` 即生效。

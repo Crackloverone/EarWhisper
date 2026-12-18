@@ -223,6 +223,51 @@ def test_english_far_jump_blocked_when_local_and_far_sections_are_similar():
     assert r.cue_index <= early_idx + 1
 
 
+def test_english_reads_third_part_after_skipping_rest_of_second_part():
+    """真实场景：系统停在第二部分，用户已经读到第三部分，要尽快跟随到第三部分。"""
+    part1 = "Good morning professors and welcome to my presentation."
+    part2 = [
+        "In the background section we explain why online presentations are now a daily routine for students and engineers.",
+        "Many speakers still watch a screen instead of looking at the audience during the whole talk.",
+        "This makes the presentation feel distant and unnatural, so we decided to build a better tool.",
+        "Existing teleprompters also require special hardware and careful scrolling by an assistant.",
+        "Some mobile applications use voice recognition but they often confuse similar words and lose track of the current sentence.",
+        "Therefore the second part of this talk describes the system design in detail and explains each module.",
+        "Our system captures audio from a microphone continuously and transcribes it in real time on a laptop.",
+        "It then aligns the recognized text with the script using a robust fuzzy matcher that tolerates small errors.",
+        "When the speaker stops speaking for a moment, the system reads a short prompt into the earphone.",
+        "The prompt is synthesized offline and stays under one second so that the speaker can continue naturally.",
+    ]
+    part3 = [
+        "The third part presents our evaluation results and the lessons we learned from the study.",
+        "We tested the prototype on twenty volunteers in a quiet classroom at our university.",
+        "The average response latency was around one second across all participants and all scripts.",
+        "The alignment accuracy remained stable even when the speaker made small mistakes or repeated a phrase.",
+    ]
+    script = build_script(
+        part1 + "\n\n" + " ".join(part2) + "\n\n" + " ".join(part3),
+        title="Three Parts", scene="答辩",
+    )
+    third_start_cue = next(c.index for c in script.cues if c.text.startswith("The third part"))
+    assert script.cues[third_start_cue].char_start - script.cue_end(1) > 400
+    a = ScriptAligner(script)
+    a.update(part1)
+    a.update(part2[0])
+    stuck_pos = a.pos
+    assert script.cue_index_at(stuck_pos) < third_start_cue
+    # 用户直接开始念第三部分，逐词增长的 partial 应在第一句内就跟到第三部分
+    words = part3[0].split()
+    for i in range(1, len(words) + 1):
+        r = a.update(" ".join(words[:i]))
+    assert r.cue_index >= third_start_cue, f"读到第三部分仍停留在第 {r.cue_index} 句 (pos={r.pos})"
+    assert r.pos > script.cues[third_start_cue].char_start
+    # 后续第三部分各句持续正常前进，不再退回第二部分
+    for sent in part3[1:]:
+        for i in range(1, len(sent.split()) + 1):
+            r = a.update(" ".join(sent.split()[:i]))
+        assert r.cue_index >= third_start_cue + 1
+
+
 class _LangEngine:
     class _Info:
         asr_ready = True
@@ -312,5 +357,145 @@ def test_session_keeps_chinese_script_on_zh_asr():
         session._new_engine_stream()
         assert eng.langs == ["zh"]
         assert session._voice_for_text("各位老师好。") == "xiaoya"
+    finally:
+        session.close()
+
+def test_english_hotwords_context_correction_keeps_common_words():
+    from backend.hotwords import HotwordBias
+    text = (
+        "Good morning professors and welcome to my presentation. "
+        "Today I will introduce our real time teleprompting system. "
+        "The system listens to the speaker continuously and aligns the transcript with the script using a robust fuzzy matcher. "
+        "When the speaker pauses for more than two seconds, it whispers a short prompt through the earpiece."
+    )
+    bias = HotwordBias(build_script(text, title="Hotwords", scene="答辩"))
+    cases = [
+        ("good morning professors and welcome to my preentation",
+         "good morning professors and welcome to my presentation"),
+        ("the system listens to the speaker continuously and lines the transcript with the script using a robust fuzzy matter",
+         "the system listens to the speaker continuously and lines the transcript with the script using a robust fuzzy matcher"),
+        ("when the speaker pases for more than two seconds it whisper is a short promp through the eairpiece",
+         "when the speaker pauses for more than two seconds it whispers a short prompt through the earpiece"),
+        ("welcome to my presentation and one second", "welcome to my presentation and one second"),
+        ("today i will introduce our real time teleprompting system", "today i will introduce our real time teleprompting system"),
+    ]
+    for raw, expected in cases:
+        out = bias.correct(raw, pos=0)
+        assert out.lower() == expected.lower(), f"{raw!r} -> {out!r}"
+
+
+def test_session_ensemble_picks_candidate_closer_to_script():
+    script = _english_script()
+    eng = _LangEngine()
+    session = CoachSession(script, lambda m: None, eng, _VoiceTTS(), _DummyLLM(), config={"voice": "xiaoya"})
+    try:
+        session.aligner.pos = 0
+        session._ensemble_source = "primary"
+        # 主引擎听到错误词，第二路更贴近稿本时应选第二路
+        primary = "good morning everyone today I will present our project"
+        alt = "good morning everyone today I will present our project on real time teleprompting"
+        chosen = session._select_ensemble(primary, alt)
+        assert "teleprompting" in chosen
+        assert session._ensemble_source == "alt"
+        # 第二路突然变差时能切回主引擎（不会卡死在某一路）
+        session.aligner.pos = 0
+        chosen2 = session._select_ensemble(
+            "good morning everyone today I will present our project",
+            "good marning nonsense words that do not match",
+        )
+        assert "present our project" in chosen2
+        assert session._ensemble_source == "primary"
+    finally:
+        session.close()
+
+
+def test_session_accepts_alt_engine_stream_without_breaking():
+    class _AltEngine(_LangEngine):
+        def __init__(self):
+            super().__init__()
+            self.alt_calls = 0
+
+        def new_alt_stream(self):
+            return object()
+
+        def accept_and_decode_alt(self, stream, samples):
+            self.alt_calls += 1
+            return "good morning everyone"
+
+        def reset_stream_alt(self, stream):
+            self.alt_calls += 10
+
+    eng = _AltEngine()
+    session = CoachSession(_english_script(), lambda m: None, eng, _VoiceTTS(), _DummyLLM(), config={"voice": "xiaoya"})
+    try:
+        session.asr_stream_alt = session._new_alt_engine_stream()
+        assert session.asr_stream_alt is not None
+        assert session._engine_accept_alt(None) == "good morning everyone"
+        session._engine_reset_stream()
+        assert eng.alt_calls >= 11
+    finally:
+        session.close()
+
+
+def test_english_progress_never_moves_backward_on_noise_or_repeated_old_cue():
+    """英文稿读到 25% 后，ASR partial 改写/旧句残留/噪声都不能把进度拉回 20%。"""
+    cues = [
+        "Good morning professors and welcome to my presentation.",
+        "Today I will introduce our real time teleprompting system for speakers.",
+        "The system listens to the speaker and aligns every sentence with the script.",
+        "Existing teleprompters require special hardware and constant manual scrolling.",
+        "Some mobile applications use speech recognition but often lose the current sentence.",
+        "Our project is designed to run fully offline on an ordinary laptop.",
+        "We capture audio from a microphone and transcribe it continuously in real time.",
+        "The transcript is compared with the script using a fuzzy word matcher.",
+        "When the speaker pauses for more than two seconds the system gives a short hint.",
+        "The hint is played through an earpiece and stays below one second.",
+        "In the second part we explain the system architecture and each module.",
+        "The front end displays the current sentence and highlights the next words.",
+        "The back end receives audio chunks and performs alignment in a worker thread.",
+        "Speaker verification ignores other voices that appear during the talk.",
+        "Hotword correction restores technical terms that are common in academic talks.",
+        "The third part presents the evaluation results from twenty volunteers.",
+        "We tested the prototype in a quiet classroom at the university.",
+        "The average response latency was around one second for every participant.",
+        "Alignment accuracy remained stable when the speaker repeated a phrase.",
+        "Finally we summarize the results and discuss future improvements.",
+    ]
+    script = build_script("\n\n".join(cues), title="Monotonic", scene="答辩")
+    a = ScriptAligner(script)
+    committed = ""
+    for c in script.cues[:6]:
+        words = c.text.split()
+        for k in range(1, len(words) + 1):
+            a.update((committed + " " + " ".join(words[:k])).strip())
+        committed = (committed + " " + c.text).strip()
+    peak = a.pos
+    assert peak / script.total_chars >= 0.20
+    old_tail = script.cues[4].text + " " + script.cues[5].text
+    probes = [
+        committed + " we capture audio from a microphone",
+        committed + " we capture audio from a mike and transcribe it continuous in real time",
+        committed + " we capture audio from a microphone and transcribe it continuously in real time and the the",
+        old_tail,
+        script.cues[5].text,
+        "we capture audio " + old_tail + " the the the",
+    ]
+    for probe in probes:
+        r = a.update(probe)
+        assert r.pos >= peak, f"read progress went backwards: {peak} -> {r.pos} on {probe[-60:]!r}"
+        assert r.delta >= 0
+
+
+def test_english_speaker_reject_keeps_aligned_progress():
+    import asyncio
+    eng = _LangEngine()
+    session = CoachSession(_english_script(), lambda m: None, eng, _VoiceTTS(), _DummyLLM(), config={"voice": "xiaoya"})
+    try:
+        session.aligner.seek_cue(3)
+        peak = session.aligner.pos
+        session.partial = "our system listens"
+        asyncio.run(session._handle_speaker_rejected(0.12))
+        assert session.aligner.pos == peak
+        assert session.partial == ""
     finally:
         session.close()

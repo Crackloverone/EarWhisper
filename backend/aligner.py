@@ -76,6 +76,23 @@ RESTART_MIN_SCORE = 75
 RESTART_MIN_FUZZY = 0.70
 RESTART_MIN_MATCHES = 4
 
+# 英文是连续字母串（normalize 后无空格），字符级编辑距离很容易在无关英文里
+# 靠零散字母碰出“低分自然前进/回退”，既会让光标在第二段里乱跳，又会挡住真正
+# 读到第三部分的远跳。对纯英文稿额外要求更长的连续证据与更高的匹配密度。
+EN_MIN_SUFFIX = 10
+EN_FWD_MIN_MATCHES = 6
+EN_FWD_MIN_NEW_MATCHES = 4
+EN_FWD_MIN_FUZZY = 0.62
+EN_FWD_MIN_DENSITY = 0.50
+EN_FWD_MIN_SCORE = 70
+EN_JUMP_MIN_MATCHES = 8
+EN_JUMP_MIN_FUZZY = 0.60
+EN_JUMP_MIN_DENSITY = 0.50
+EN_JUMP_MIN_SCORE = 90
+EN_RESTART_MIN_MATCHES = 6
+EN_RESTART_MIN_FUZZY = 0.74
+EN_RESTART_MIN_SCORE = 105
+
 # 局部搜索窗口（字符数）；更远处依靠关键词（二元组）锚点定位
 LOCAL_LOOKBACK = 28
 LOCAL_LOOKAHEAD = 260
@@ -245,6 +262,7 @@ class ScriptAligner:
         self.script = script
         self._lang = getattr(script, "language", "zh") or "zh"
         self._strict_far = self._lang != "zh"
+        self._word_strict = self._lang == "en"
         self.pos: int = 0
         self.pending_target: Optional[int] = None
         self.pending_streak: int = 0
@@ -333,6 +351,18 @@ class ScriptAligner:
             return False
         if snippet in local:
             return True
+        cjk_count = sum(1 for ch in snippet if "\u4e00" <= ch <= "\u9fff")
+        english_like = self._word_strict or (self._lang == "mixed" and cjk_count <= max(1, len(snippet) // 8))
+        if english_like:
+            # 英文不能按 2 元字母组判断“相似段落”：任意两段英文都会共享大量 th/in/er/on
+            # 之类高频字母对，会把几乎所有远跳都误杀，导致讲者读到下一部分系统还停在上一部分。
+            # 改用 4 元组，只有真正重复的句子/近似副本才会高覆盖。
+            n = 4
+            grams = {local[i:i + n] for i in range(max(0, len(local) - n + 1))}
+            if not grams:
+                return False
+            hit = sum(1 for i in range(max(0, len(snippet) - n + 1)) if snippet[i:i + n] in grams)
+            return (hit / max(1, len(snippet) - n + 1)) >= 0.50
         grams = {local[i:i + 2] for i in range(max(0, len(local) - 1))}
         if not grams:
             return False
@@ -429,32 +459,9 @@ class ScriptAligner:
                 )
 
                 if is_back:
-                    back = pos - new_pos
-                    # 重来：尾缀必须从“回到的那一句”的句首开始，且证据足够强
-                    target_idx = script.cue_index_at(new_pos)
-                    target_cue = script.cues[target_idx]
-                    at_cue_start = (
-                        abs(res["start"] - target_cue.char_start) <= 2
-                        and res["end"] >= target_cue.char_start
-                    )
-                    strong_back = (
-                        matches >= RESTART_MIN_MATCHES
-                        and fuzzy >= RESTART_MIN_FUZZY
-                        and score >= RESTART_MIN_SCORE
-                    )
-                    within_same_or_prev = (
-                        target_idx in (cur_idx, cur_idx - 1)
-                        and (back <= 6 or res["start"] >= target_cue.char_start - 2)
-                    )
-                    if back <= 6 and matches >= 2 and within_same_or_prev:
-                        # 允许少量重复/回看，但不能跨句回退
-                        res["kind"] = "restart"
-                        res["adj"] = score - 4
-                        candidates.append(res)
-                    elif strong_back and at_cue_start and within_same_or_prev and back > 3:
-                        res["kind"] = "restart"
-                        res["adj"] = score + 8
-                        candidates.append(res)
+                    # 无论中文还是英文稿，进度一律单向推进：读过的部分绝不因 partial 改写、
+                    # 旧句文本残留、近音相似句或噪声自动回跳。需要回到上一句/重来时，
+                    # 由用户手动点选、点“重来”或说“重来”指令触发 reset。
                     continue
 
                 if ahead <= 0:
@@ -480,6 +487,22 @@ class ScriptAligner:
                     )
                     if not medium:
                         continue
+                    if self._word_strict:
+                        if res["suffix_len"] < EN_MIN_SUFFIX:
+                            continue
+                        if not (
+                            matches >= EN_JUMP_MIN_MATCHES
+                            and fuzzy >= EN_JUMP_MIN_FUZZY
+                            and score >= EN_JUMP_MIN_SCORE
+                            and density >= EN_JUMP_MIN_DENSITY
+                        ):
+                            continue
+                        instant = (
+                            matches >= 12
+                            and fuzzy >= 0.68
+                            and score >= 180
+                            and density >= 0.55
+                        )
                     res["kind"] = "jump"
                     res["instant"] = instant
                     res["adj"] = score - 4  # 比同分自然前进略保守
@@ -494,12 +517,24 @@ class ScriptAligner:
                     new_matches = sum(1 for p in res["matched_positions"] if p >= pos)
                     density = new_matches / max(1, new_span)
                     # 跨句边界时，如果整段匹配从很早开始但新部分很短，至少要有 2 个新匹配
-                    if new_matches < 2 or new_matches < min(2, ahead):
-                        continue
-                    if density < 0.35:
-                        continue
-                    if score < NORMAL_MIN_SCORE:
-                        continue
+                    if self._word_strict:
+                        if res["suffix_len"] < EN_MIN_SUFFIX:
+                            continue
+                        if (
+                            new_matches < EN_FWD_MIN_NEW_MATCHES
+                            or matches < EN_FWD_MIN_MATCHES
+                            or density < EN_FWD_MIN_DENSITY
+                            or fuzzy < EN_FWD_MIN_FUZZY
+                            or score < EN_FWD_MIN_SCORE
+                        ):
+                            continue
+                    else:
+                        if new_matches < 2 or new_matches < min(2, ahead):
+                            continue
+                        if density < 0.35:
+                            continue
+                        if score < NORMAL_MIN_SCORE:
+                            continue
                     res["kind"] = "forward"
                     res["instant"] = True
                     res["new_matches"] = new_matches
@@ -546,9 +581,19 @@ class ScriptAligner:
                         and top_jump["fuzzy"] >= min_fuzzy
                         and top_jump.get("density", 0.0) >= min_density
                     )
-                    # 本地自然前进仍能对上当前句/下一句时，优先相信本地进度
+                    # 本地自然前进仍能对上当前句/下一句时，优先相信本地进度。
+                    # 英文必须要求足够强的整词级连续匹配，不能靠零散字母碰字挡住真正的远跳。
                     if far_ok and top_fwd is not None:
-                        if top_fwd["matches"] >= 3 and top_fwd["fuzzy"] >= 0.40:
+                        if self._word_strict:
+                            local_strong = (
+                                top_fwd["matches"] >= EN_FWD_MIN_MATCHES
+                                and top_fwd["fuzzy"] >= EN_FWD_MIN_FUZZY
+                                and top_fwd.get("density", 0.0) >= EN_FWD_MIN_DENSITY
+                                and top_fwd.get("new_matches", 0) >= EN_FWD_MIN_NEW_MATCHES
+                            )
+                        else:
+                            local_strong = top_fwd["matches"] >= 3 and top_fwd["fuzzy"] >= 0.40
+                        if local_strong:
                             far_ok = False
                     if far_ok and self._local_duplicate_of_far(pos, top_jump.get("aligned_script", ""), top_jump.get("start", total)):
                         far_ok = False

@@ -21,6 +21,8 @@ const DEFAULT_CONFIG = {
   speed: 0,
   whisper_enabled: true,
   repeat_limit: 2,
+  hint_mode: 'resume_stop',
+  hint_chars: 16,
   speaker_enabled: true,
   speaker_threshold: 0.36,
 }
@@ -36,6 +38,8 @@ function pickServerConfig(c) {
     speed: Number(c.speed) || 0,
     whisper_enabled: !!c.whisper_enabled,
     repeat_limit: Number(c.repeat_limit) || 2,
+    hint_mode: c.hint_mode === 'fixed' ? 'fixed' : 'resume_stop',
+    hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 4, 30),
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
   }
@@ -51,6 +55,8 @@ function loadConfig() {
       threshold: clamp(Number(obj.threshold) || DEFAULT_CONFIG.threshold, 1.0, 2.5),
       speed: [1, 0, -1].includes(Number(obj.speed)) ? Number(obj.speed) : 0,
       voice: !obj.voice || LEGACY_VOICES.has(obj.voice) ? DEFAULT_CONFIG.voice : obj.voice,
+      hint_mode: obj.hint_mode === 'fixed' ? 'fixed' : 'resume_stop',
+      hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 4, 30),
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
     }
@@ -287,7 +293,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       case 'align': {
         if (msg.finished) finishedRef.current = true
         const autoJump = msg.jump === 'skip' || msg.jump === 'restart'
-        if (autoJump) {
+        // 固定字数模式：自然接话/改口导致的自动前进不打断正在读完的提示
+        const keepFixedWhisper = autoJump && configRef.current.hint_mode === 'fixed' && whisperPlayer.playing
+        if (autoJump && !keepFixedWhisper) {
           whisperPlayer.stop()
           setResumeInfo(null)
         }
@@ -301,7 +309,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             overall_progress: msg.overall_progress,
             total_chars: prev.align.total_chars,
           },
-          last_whisper: autoJump ? null : prev.last_whisper,
+          last_whisper: (autoJump && !keepFixedWhisper) ? null : prev.last_whisper,
           finished: msg.finished ? true : prev.finished,
           events: prependEvent(prev.events, msg.event),
           stats: msg.stats || prev.stats,
@@ -315,6 +323,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           cue_index: msg.cue_index,
           cue_text: msg.cue_text,
           text: msg.text,
+          hint_mode: msg.hint_mode || 'resume_stop',
+          hint_chars: msg.hint_chars,
           provider: msg.provider,
           model: msg.model,
           fallback: msg.fallback,
@@ -351,7 +361,20 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         break
       }
       case 'resume': {
-        whisperPlayer.stop()
+        const fixed = configRef.current.hint_mode === 'fixed'
+        const stillPlaying = fixed && whisperPlayer.playing
+          && (!msg.whisper_id || whisperPlayer.currentId === msg.whisper_id)
+        if (!stillPlaying) whisperPlayer.stop()
+        if (stillPlaying) {
+          // 固定字数模式：用户重新开口，但正在读的这一小段必须完整读完
+          setSession((prev) => ({
+            ...prev,
+            whisper_pending: false,
+            events: prependEvent(prev.events, msg.event),
+            stats: msg.stats || prev.stats,
+          }))
+          break
+        }
         setResumeInfo({
           resumed_after_ms: msg.resumed_after_ms,
           total_stall_ms: msg.total_stall_ms,
@@ -1252,7 +1275,8 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
 
   let sourceLabel = '原稿原句直提'
   if (last) {
-    if (last.provider === 'llm') sourceLabel = `Qwen 智能提句${last.model ? ` · ${last.model}` : ''}`
+    if (last.hint_mode === 'fixed') sourceLabel = `固定 ${last.hint_chars || 16} 字提示`
+    else if (last.provider === 'llm') sourceLabel = `Qwen 智能提句${last.model ? ` · ${last.model}` : ''}`
     else if (last.provider === 'script-fallback') sourceLabel = '原句兜底'
     else if (last.provider === 'script') sourceLabel = '原稿原句直提'
     else sourceLabel = last.provider || '原稿原句直提'

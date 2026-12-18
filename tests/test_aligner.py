@@ -61,13 +61,18 @@ def test_skip_forward_to_cue4():
 
 def test_restart_when_speaker_backtracks_in_sentence():
     a = new_aligner()
+    script = sample_script()
     a.seek_cue(4)
-    a.update("现有的屏幕提词器需要一直盯着屏幕眼神会飘而通用语音助手")
-    assert a.pos == 104
+    a.update("现有的屏幕提词器需要一直盯着屏幕眼神会飘")
+    mid = a.pos
+    assert script.cue_index_at(mid) == 4 and mid < script.cues[4].char_end
+    # 自动对齐只前进不回跳（partial 改写/旧句残留都不能把已读进度拉回去）
     r = a.update("现有的屏幕提词器需要一直盯着")
-    assert r.jump == "restart"
+    assert r.delta == 0 and a.pos == mid
+    # 用户明确要重来时，通过手动/语音重来控制回到当前句首
+    r = a.restart_cue()
     assert r.cue_index == 4
-    assert r.pos < 104
+    assert r.pos < mid
 
 
 def test_noise_and_fillers_do_not_move_position():
@@ -179,3 +184,27 @@ def test_similar_short_phrase_in_later_section_does_not_far_jump():
     # 真正完整说出后文的独特长句时，仍应能跳到后文
     r2 = a.update("热爱这片土地尊重我们的民族文化认同我们的民族精神")
     assert r2.cue_index >= len(script.cues) - 3
+
+
+def test_chinese_progress_never_backtracks_on_noise_and_old_phrase():
+    a = new_aligner()
+    script = sample_script()
+    committed = ""
+    for c in script.cues[:5]:
+        words = [c.text[i:i + 2] for i in range(0, len(c.text), 2)]
+        for k in range(1, len(words) + 1):
+            a.update(committed + "".join(words[:k]))
+        committed += c.text
+    peak = a.pos
+    assert peak > 60
+    old = script.cues[3].text
+    for probe in [
+        committed + "我们继续往下讲",
+        committed + "这里有些识别错误的内容",
+        old,
+        committed[:max(0, len(committed) - 20)],
+        old + "嗯嗯那个就是",
+    ]:
+        r = a.update(probe)
+        assert r.pos >= peak, f"中文进度回跳：{peak} -> {r.pos}"
+        assert r.delta >= 0

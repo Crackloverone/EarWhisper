@@ -50,6 +50,34 @@ def whisper_repeat_gap(threshold: float, whisper: Optional[dict] = None) -> floa
     return gap
 
 _FILLER_RE = re.compile(r"(嗯+|啊+|呃+|额+|哦+|噢+|唔+|唉+|哎+|那个|这个|就是|然后|那什么|怎么说呢|嗯呐)+")
+_FIXED_UNIT_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+    r"|[0-9][0-9,]*(?:\.[0-9]+)?"
+    r"|[A-Za-z]+(?:['’\-][A-Za-z0-9]+)*"
+)
+HINT_MODES = ("resume_stop", "fixed")
+MIN_HINT_CHARS = 4
+MAX_HINT_CHARS = 30
+
+
+def count_fixed_units(text: str) -> int:
+    """固定提示字数计数：中文按字、英文按词（不把标点和空格算进去）。"""
+    return len(_FIXED_UNIT_RE.findall(text or ""))
+
+
+def truncate_fixed_hint(text: str, limit: int) -> str:
+    """从原稿开头截取固定提示长度，不截断英文单词，也不留下悬空标点。"""
+    raw = (text or "").strip()
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 16
+    limit = max(1, limit)
+    matches = list(_FIXED_UNIT_RE.finditer(raw))
+    if len(matches) <= limit:
+        return raw
+    end = matches[limit - 1].end()
+    return raw[:end].rstrip(" \t\r\n,，、;；:：")
 
 _COMMANDS: list[tuple[str, list[str]]] = [
     ("skip", ["跳过", "下一段", "下一句", "跳到下一段", "跳过去", "skip", "next"]),
@@ -126,6 +154,8 @@ class CoachSession:
             "speed": 0,
             "whisper_enabled": True,
             "repeat_limit": MAX_REPEATS_PER_CUE,
+            "hint_mode": settings.default_hint_mode if settings.default_hint_mode in HINT_MODES else "resume_stop",
+            "hint_chars": max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, int(settings.default_hint_chars))),
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
         }
@@ -177,6 +207,8 @@ class CoachSession:
         self.heard: list[str] = []
 
         self.asr_stream = None
+        self.asr_stream_alt = None
+        self._ensemble_source = "primary"
         self._vad_buf = np.zeros(0, dtype=np.float32)
         self._vad_probs: deque[float] = deque(maxlen=8)
         self._vad_state = None
@@ -230,6 +262,13 @@ class CoachSession:
         if "repeat_limit" in data:
             try:
                 cfg["repeat_limit"] = max(1, min(3, int(data["repeat_limit"])))
+            except (TypeError, ValueError):
+                pass
+        if "hint_mode" in data and data["hint_mode"] in HINT_MODES:
+            cfg["hint_mode"] = data["hint_mode"]
+        if "hint_chars" in data:
+            try:
+                cfg["hint_chars"] = max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, int(round(float(data["hint_chars"])))))
             except (TypeError, ValueError):
                 pass
         if "speaker_enabled" in data:
@@ -535,6 +574,24 @@ class CoachSession:
         except TypeError:
             return fn()
 
+    def _new_alt_engine_stream(self):
+        fn = getattr(self.engine, "new_alt_stream", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:
+            return None
+
+    def _engine_accept_alt(self, samples: np.ndarray) -> str:
+        fn = getattr(self.engine, "accept_and_decode_alt", None)
+        if not callable(fn) or self.asr_stream_alt is None:
+            return ""
+        try:
+            return fn(self.asr_stream_alt, samples) or ""
+        except Exception:
+            return ""
+
     def _engine_accept(self, samples: np.ndarray) -> tuple[str, bool]:
         fn = self.engine.accept_and_decode
         try:
@@ -543,6 +600,13 @@ class CoachSession:
             return fn(self.asr_stream, samples)
 
     def _engine_reset_stream(self) -> None:
+        if self.asr_stream_alt is not None:
+            fn_alt = getattr(self.engine, "reset_stream_alt", None)
+            if callable(fn_alt):
+                try:
+                    fn_alt(self.asr_stream_alt)
+                except Exception:
+                    pass
         if self.asr_stream is None:
             return
         fn = getattr(self.engine, "reset_stream", None)
@@ -552,6 +616,8 @@ class CoachSession:
             fn(self.asr_stream, lang=self.asr_lang)
         except TypeError:
             fn(self.asr_stream)
+        except Exception:
+            pass
 
     def _voice_for_text(self, text: str) -> str:
         """双语稿本按句自动切换音色：英文句子优先用双语/英文音色，中文句子沿用当前音色。"""
@@ -581,6 +647,7 @@ class CoachSession:
 
     def _reset_audio_pipeline(self, keep_pos: bool = True) -> None:
         self.asr_stream = self._new_engine_stream()
+        self.asr_stream_alt = self._new_alt_engine_stream()
         if self.asr_stream is not None and not keep_pos:
             self._engine_reset_stream()
         self._vad_buf = np.zeros(0, dtype=np.float32)
@@ -663,15 +730,17 @@ class CoachSession:
         else:
             chunks = [samples]
 
-        # 3) 流式 ASR（只喂通过声纹门控的音频）
-        text, endpoint = "", False
+        # 3) 流式 ASR（只喂通过声纹门控的音频）；双语稿同时喂第二路引擎
+        text, alt_text, endpoint = "", "", False
         accepted: list[np.ndarray] = []
         if self.asr_stream is not None and self.engine.info.asr_ready:
             for chunk in chunks:
                 text, endpoint = self._engine_accept(chunk)
+                if self.asr_stream_alt is not None:
+                    alt_text = self._engine_accept_alt(chunk) or alt_text
                 accepted.append(chunk)
         return {
-            "text": text, "endpoint": bool(endpoint), "accepted": accepted,
+            "text": text, "alt_text": alt_text, "endpoint": bool(endpoint), "accepted": accepted,
             "speaker_event": gate_event, "similarity": similarity,
             "voiced": bool(voiced), "action": "pass",
         }
@@ -735,24 +804,53 @@ class CoachSession:
                 "similarity": round(sim, 3), "event": ev, "stats": self._stats_snapshot(now),
             })
 
-        await self._on_asr_update(res.get("text", ""), bool(res.get("endpoint")), now)
+        await self._on_asr_update(res.get("text", ""), bool(res.get("endpoint")), now, alt_text=res.get("alt_text", ""))
         if speaker_event in ("enrolled", "accepted", "window_ok"):
             self._speaker_snapshot = self._take_speaker_snapshot()
 
-    def _apply_hotwords(self, text: str) -> tuple[str, bool]:
+    def _apply_hotwords(self, text: str, pos: Optional[int] = None) -> tuple[str, bool]:
         if not text or self.hotwords is None:
             return text, False
-        cached = self._hw_cache.get(text)
+        try:
+            cue = self.script.cue_index_at(int(pos)) if pos is not None else -1
+        except Exception:
+            cue = -1
+        key = (text, cue)
+        cached = self._hw_cache.get(key)
         if cached is not None:
             return cached
-        out, changed = self.hotwords.correct_with_flag(text)
+        out, changed = self.hotwords.correct_with_flag(text, pos)
         if changed:
             self.stats["hotword_fixes"] = int(self.stats.get("hotword_fixes", 0)) + 1
-        self._hw_cache[text] = (out, changed)
+        self._hw_cache[key] = (out, changed)
         if len(self._hw_cache) > 256:
             for k in list(self._hw_cache.keys())[:64]:
                 self._hw_cache.pop(k, None)
         return out, changed
+
+    def _select_ensemble(self, primary_raw: str, alt_raw: str) -> str:
+        """双语稿双引擎候选择优：按与当前稿本位置的贴合度打分，带滞回避免来回抖动。"""
+        pos = int(self.aligner.pos)
+        primary, _ = self._apply_hotwords(primary_raw, pos)
+        if not alt_raw or alt_raw.strip() == primary_raw.strip():
+            return primary
+        alt, _ = self._apply_hotwords(alt_raw, pos)
+        if not primary:
+            return alt or primary
+        if not alt or alt == primary:
+            return primary
+        try:
+            p_score, p_fuzzy, _ = self.aligner.score_text(primary, around=pos, use_pinyin=False)
+            a_score, a_fuzzy, _ = self.aligner.score_text(alt, around=pos, use_pinyin=False)
+        except Exception:
+            return primary
+        # 当前来源有 6 分滞回优势；只有另一路明显更贴合稿本才切换
+        margin = 6 if self._ensemble_source == "primary" else -6
+        if a_score + margin > p_score or (a_score == p_score and a_fuzzy > p_fuzzy + 0.08 and margin < 0):
+            self._ensemble_source = "alt"
+            return alt
+        self._ensemble_source = "primary"
+        return primary
 
     def _partial_stable_ready(self, text: str, endpoint: bool) -> bool:
         """ASR partial 稳定性确认：单调增长立即生效；回退/改写需要连续几帧一致。"""
@@ -779,6 +877,7 @@ class CoachSession:
         self._pending_partial = ""
         self._pending_partial_count = 0
         self._last_applied_partial_norm = ""
+        self._ensemble_source = "primary"
         if reset_stream and not self.closed:
             self._engine_reset_stream()
 
@@ -813,7 +912,14 @@ class CoachSession:
         """检测到非讲者：丢弃这一小段并回滚到上一个已确认的讲者进度。"""
         self.stats["speaker_rejected"] = int(self.stats.get("speaker_rejected", 0)) + 1
         snap = self._speaker_snapshot
-        if snap is not None:
+        sim = float(similarity or 0.0)
+        threshold = float(self.speaker_gate.threshold) if self.speaker_gate is not None else 0.0
+        # 只有“明显不是本人”的拒绝才回滚进度；擦边误判（口音/语调波动）只丢弃当前半句，
+        # 防止中文讲稿读到 25% 时因为声纹相似度短暂偏低被拉回 20%。
+        clear_other = threshold <= 0.0 or sim < threshold * 0.7
+        if self.script_language != "zh" or not clear_other:
+            self.partial = ""
+        elif snap is not None:
             self._restore_speaker_snapshot(snap)
         else:
             self.partial = ""
@@ -870,7 +976,7 @@ class CoachSession:
 
     async def _finalize_utterance(self, streaming_text: str) -> None:
         final_text = await self._refine_utterance(streaming_text)
-        final_text, _ = self._apply_hotwords(final_text)
+        final_text, _ = self._apply_hotwords(final_text, self.aligner.pos)
         self.partial = ""
         if final_text:
             cmd = detect_voice_command(final_text)
@@ -891,9 +997,9 @@ class CoachSession:
             })
         self._reset_utt_buffers(reset_stream=True)
 
-    async def _on_asr_update(self, text: str, endpoint: bool, now: float) -> None:
+    async def _on_asr_update(self, text: str, endpoint: bool, now: float, alt_text: str = "") -> None:
         raw_text = (text or "").strip()
-        text, _fixed = self._apply_hotwords(raw_text)
+        text = self._select_ensemble(raw_text, (alt_text or "").strip())
         changed = text != self.partial
 
         if changed and text:
@@ -1095,14 +1201,21 @@ class CoachSession:
             self.stats["total_stalled_seconds"] += max(0.0, (now - self.excursion_start)) if self.excursion_start else 0.0
             self.stats["resume_ms"].append(inferred_resume_ms)
             self.stats["resume_ms"] = self.stats["resume_ms"][-50:]
+            hint_mode = self.config.get("hint_mode", "resume_stop")
             ev = self._add_event(
-                "resume", "恢复讲述 · 耳语收起",
-                f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，提词用了 {inferred_resume_ms / 1000:.1f} 秒",
+                "resume",
+                "恢复讲述 · 固定提示读完" if hint_mode == "fixed" else "恢复讲述 · 耳语收起",
+                (
+                    f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，固定字数提示会继续读完"
+                    if hint_mode == "fixed"
+                    else f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，提词用了 {inferred_resume_ms / 1000:.1f} 秒"
+                ),
                 cue_index=res.cue_index,
             )
             await self._emit({
                 "type": "resume",
                 "had_whisper": True,
+                "hint_mode": hint_mode,
                 "cue_index": res.cue_index,
                 "resumed_after_ms": inferred_resume_ms,
                 "total_stall_ms": total_stall_ms,
@@ -1247,6 +1360,20 @@ class CoachSession:
             return next_cue.index, (next_cue.text.strip() or next_cue.text)
         return cue.index, (remaining.strip() or cue.text.strip())
 
+    def _fixed_hint_text(self, trigger_cue: int, anchor_pos: int, limit: int) -> tuple[int, str]:
+        """固定字数模式：从当前卡住的位置起，按原稿顺序取满 N 个字（不够时跨到下一句续取）。"""
+        target_idx, base = self._resolve_target_local(trigger_cue, anchor_pos)
+        combined = (base or "").strip()
+        next_idx = target_idx + 1
+        while count_fixed_units(combined) < limit and next_idx < len(self.script.cues):
+            nxt = (self.script.cues[next_idx].text or "").strip()
+            if nxt:
+                sep = " " if (combined and combined[-1].isascii() and combined[-1].isalnum()
+                              and nxt[0].isascii() and nxt[0].isalnum()) else ""
+                combined = combined + sep + nxt
+            next_idx += 1
+        return target_idx, truncate_fixed_hint(combined, limit)
+
     async def _generate_whisper(self, gen: int, anchor_pos: int, anchor_progress_t: float,
                                 threshold_at_trigger: float, trigger_cue: int,
                                 triggered_at: float, triggered_wall: int,
@@ -1255,8 +1382,12 @@ class CoachSession:
         t0 = time.perf_counter()
         cfg = dict(self.config)
         speed = int(cfg["speed"])
+        fixed_mode = cfg.get("hint_mode") == "fixed"
         hint: Optional[Hint] = None
-        target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
+        if fixed_mode:
+            target_idx, direct_text = self._fixed_hint_text(trigger_cue, anchor_pos, int(cfg.get("hint_chars") or 16))
+        else:
+            target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
         direct_voice = self._voice_for_text(direct_text)
         voice = direct_voice
         tts_wait = self._tts_wait_for(direct_voice)
@@ -1267,7 +1398,7 @@ class CoachSession:
         parallel_used = False
 
         can_parallel = False
-        if settings.llm_parallel and cfg["llm_mode"] != "script":
+        if settings.llm_parallel and not fixed_mode and cfg["llm_mode"] != "script":
             supports = getattr(self.tts, "supports_speculative", None)
             if callable(supports):
                 try:
@@ -1338,15 +1469,28 @@ class CoachSession:
                 else:
                     hint.text = direct_text
         else:
-            try:
-                hint = await self.llm.suggest(
-                    self.script, trigger_cue, anchor_pos, mode=cfg["llm_mode"],
-                    timeout_ms=settings.ollama_timeout_ms,
+            if fixed_mode:
+                # 固定字数模式：直接从原稿截取固定长度，不经过大模型，保证字数准确、出声更快
+                hint = Hint(
+                    text=direct_text,
+                    provider="script",
+                    model="",
+                    latency_ms=0,
+                    grounded=True,
+                    fallback=False,
+                    fallback_reason="",
+                    target_cue=target_idx,
                 )
-            except Exception as exc:
-                cue = self.script.cues[trigger_cue]
-                hint = Hint(text=cue.text, provider="script-fallback", fallback=True,
-                            fallback_reason=f"提词生成异常：{exc}", target_cue=trigger_cue)
+            else:
+                try:
+                    hint = await self.llm.suggest(
+                        self.script, trigger_cue, anchor_pos, mode=cfg["llm_mode"],
+                        timeout_ms=settings.ollama_timeout_ms,
+                    )
+                except Exception as exc:
+                    cue = self.script.cues[trigger_cue]
+                    hint = Hint(text=cue.text, provider="script-fallback", fallback=True,
+                                fallback_reason=f"提词生成异常：{exc}", target_cue=trigger_cue)
 
             # 生成 TTS（滑动前瞻命中缓存时直接返回，通常 <20ms）。
             # 小雅（Piper 神经语音）首合成约 0.3–0.6s，最多等 1.15s；
@@ -1396,6 +1540,8 @@ class CoachSession:
             "cue_index": cue_for_whisper,
             "cue_text": self.script.cues[cue_for_whisper].text,
             "text": hint.text,
+            "hint_mode": cfg.get("hint_mode", "resume_stop"),
+            "hint_chars": int(cfg.get("hint_chars") or 16),
             "provider": hint.provider,
             "model": hint.model,
             "fallback": hint.fallback,

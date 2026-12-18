@@ -120,6 +120,8 @@ class Settings:
         "EAR_ASR_BILINGUAL_FALLBACK_DIR",
         str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-streaming-paraformer-bilingual-zh-en"),
     )))
+    # 英文/双语稿双引擎融合：Zipformer + Paraformer 同时流式识别，按稿本贴合度择优
+    asr_ensemble_enabled: bool = field(default_factory=lambda: os.getenv("EAR_ASR_ENSEMBLE", "1") not in ("0", "false", "False"))
     # 双语稿本：英文句子自动使用英文音色（MeloTTS zh_en / 后续可替换英文 Piper）
     bilingual_auto_voice: bool = field(default_factory=lambda: os.getenv("EAR_BILINGUAL_AUTO_VOICE", "1") not in ("0", "false", "False"))
     # 不稳定 partial 需要连续确认的帧数（单调增长仍即时生效，不额外加延迟）
@@ -149,6 +151,9 @@ class Settings:
     default_threshold: float = field(default_factory=lambda: _env_float("EAR_STALL_THRESHOLD", 2.0))
     default_voice: str = field(default_factory=lambda: os.getenv("EAR_VOICE", DEFAULT_VOICE))
     default_llm_mode: str = field(default_factory=lambda: os.getenv("EAR_LLM_MODE", "auto"))
+    # 提示模式：resume_stop = 讲者重新开口即停止当前耳语；fixed = 固定提示字数，开口后仍把这段读完
+    default_hint_mode: str = field(default_factory=lambda: os.getenv("EAR_HINT_MODE", "resume_stop"))
+    default_hint_chars: int = field(default_factory=lambda: _env_int("EAR_HINT_CHARS", 16))
 
     # 本地神经语音合成（sherpa-onnx + Piper / MeloTTS）
     tts_model_dir: Path = field(default_factory=lambda: Path(os.getenv(
@@ -192,7 +197,8 @@ settings.data_dir.mkdir(parents=True, exist_ok=True)
 # 启动时把环境中的变量同步回 settings 字段（便于实例化后修改）
 for _name in (
     "ollama_base_url", "ollama_model", "ollama_timeout_ms", "default_threshold",
-    "default_voice", "default_llm_mode", "openai_base_url", "openai_api_key", "openai_model",
+    "default_voice", "default_llm_mode", "default_hint_mode", "default_hint_chars",
+    "openai_base_url", "openai_api_key", "openai_model",
 ):
     _val = os.getenv("EAR_SETTINGS_" + _name.upper())
     if _val is not None and hasattr(settings, _name):

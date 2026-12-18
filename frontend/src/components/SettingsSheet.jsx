@@ -204,6 +204,8 @@ export default function SettingsSheet({
     : VOICES.map((v) => ({ id: v.id, name: v.name, style: v.style }))
 
   const threshold = Number(config.threshold) || 2
+  const hintMode = config.hint_mode === 'fixed' ? 'fixed' : 'resume_stop'
+  const hintChars = Math.max(4, Math.min(30, Math.round(Number(config.hint_chars) || 16)))
   const speakerThreshold = Number(config.speaker_threshold) || 0.36
   const volumePct = Math.round((Number(uiPrefs.whisperVolume) || 0.85) * 100)
   const llmPrewarmed = ollama.prewarmed && !ollama.warming
@@ -254,6 +256,58 @@ export default function SettingsSheet({
               <span>2.0s 推荐</span>
               <span>2.5s 更克制</span>
             </div>
+
+            <div className="sheet-row">
+              <div>
+                <b>提示模式</b>
+                <span>
+                  {hintMode === 'fixed'
+                    ? '固定提示字数：你已经重新开口，也会把这一小段读完'
+                    : '随讲停止：重新开口后立刻停止当前提示（当前方案）'}
+                </span>
+              </div>
+              <div className="seg-control">
+                <button
+                  type="button"
+                  className={cx(hintMode === 'resume_stop' && 'is-on')}
+                  onClick={() => updateConfig({ hint_mode: 'resume_stop' })}
+                >
+                  随讲停止
+                </button>
+                <button
+                  type="button"
+                  className={cx(hintMode === 'fixed' && 'is-on')}
+                  onClick={() => updateConfig({ hint_mode: 'fixed' })}
+                >
+                  固定字数
+                </button>
+              </div>
+            </div>
+
+            {hintMode === 'fixed' ? (
+              <div className="sheet-slider-block">
+                <div className="sheet-slider-head">
+                  <b>固定提示字数</b>
+                  <span>{hintChars} 字</span>
+                </div>
+                <input
+                  type="range"
+                  className="range range-orange"
+                  min="4"
+                  max="30"
+                  step="1"
+                  value={hintChars}
+                  onChange={(e) => updateConfig({ hint_chars: Number(e.target.value) })}
+                  aria-label="固定提示字数"
+                />
+                <div className="range-ticks">
+                  <span>4 字 极简</span>
+                  <span>16 字 推荐</span>
+                  <span>30 字 完整</span>
+                </div>
+                <p className="sheet-hint">每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词计算。即使你重新开口，也会先把这一段读完再停。</p>
+              </div>
+            ) : null}
 
             <div className="sheet-row">
               <div>

@@ -3,7 +3,12 @@ import asyncio
 import time
 
 from backend import session as session_mod
-from backend.session import detect_voice_command, is_substantive
+from backend.session import (
+    count_fixed_units,
+    detect_voice_command,
+    is_substantive,
+    truncate_fixed_hint,
+)
 from conftest import DummyLLM, cue_norm, run, sample_script
 
 
@@ -41,21 +46,41 @@ def test_is_substantive():
     assert is_substantive("今天我答辩的题目") is True
 
 
+def test_fixed_hint_truncation_units():
+    assert count_fixed_units("爱国，藏在历史长河里。") == 9
+    assert truncate_fixed_hint("爱国，藏在历史长河里，是风雨来时", 8) == "爱国，藏在历史长河"
+    assert truncate_fixed_hint("爱国，藏在历史长河里", 4) == "爱国，藏在"
+    assert truncate_fixed_hint("Good morning, professors and students", 2) == "Good morning"
+    assert truncate_fixed_hint("Real-time alignment keeps latency low.", 3) == "Real-time alignment keeps"
+    assert truncate_fixed_hint("The budget is $1,200 for the project.", 5) == "The budget is $1,200 for"
+    # 原稿不足设定字数时原样返回
+    assert truncate_fixed_hint("谢谢大家。", 16) == "谢谢大家。"
+    assert truncate_fixed_hint("Thanks everyone.", 20) == "Thanks everyone."
+
+
 def test_config_clamps(harness_factory):
     async def scene():
         h = harness_factory()
         s = h.session
         assert s.config["threshold"] == 1.5
-        s._merge_config({"threshold": 99, "repeat_limit": 9, "speed": 5, "llm_mode": "bogus", "voice": "nope"})
+        assert s.config["hint_mode"] == "resume_stop"
+        assert s.config["hint_chars"] == 16
+        s._merge_config({"threshold": 99, "repeat_limit": 9, "speed": 5, "llm_mode": "bogus", "voice": "nope",
+                         "hint_mode": "bogus", "hint_chars": 99})
         assert s.config["threshold"] == 4.0
         assert s.config["repeat_limit"] == 3
         assert s.config["speed"] == 1
         assert s.config["llm_mode"] == "script"   # 非法值被忽略
         assert s.config["voice"] == "xiaoyu"
-        s._merge_config({"threshold": 0.1, "repeat_limit": 0, "speed": -9})
+        assert s.config["hint_mode"] == "resume_stop"
+        assert s.config["hint_chars"] == 30
+        s._merge_config({"threshold": 0.1, "repeat_limit": 0, "speed": -9,
+                         "hint_mode": "fixed", "hint_chars": 1})
         assert s.config["threshold"] == 1.0
         assert s.config["repeat_limit"] == 1
         assert s.config["speed"] == -1
+        assert s.config["hint_mode"] == "fixed"
+        assert s.config["hint_chars"] == 4
 
     run(scene())
 
@@ -116,6 +141,39 @@ def test_stall_triggers_whisper_then_resume(harness_factory):
         # 恢复后 0.6 秒内不应再冒耳语
         await asyncio.sleep(0.6)
         assert len(h.of("whisper")) == 1
+
+    run(scene())
+
+
+def test_fixed_hint_mode_emits_exact_chars_without_llm(harness_factory):
+    async def scene():
+        llm = DummyLLM(delay=0.6, provider="llm")
+        h = harness_factory(
+            config={"threshold": 1.2, "repeat_limit": 1, "hint_mode": "fixed", "hint_chars": 8, "llm_mode": "auto"},
+            llm=llm,
+        )
+        s = h.session
+        script = sample_script()
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        w = await h.wait_type("whisper", timeout=3.5)
+        assert w is not None
+        assert w["provider"] == "script"
+        assert w["hint_mode"] == "fixed"
+        assert w["hint_chars"] == 8
+        assert w["text"] == "今天我答辩的题目"
+        assert count_fixed_units(w["text"]) == 8
+        assert w["llm_ms"] == 0
+        assert llm.calls == [], "固定字数模式应直接从原稿截取，不等待大模型"
+        assert w["decision_ms"] < 1000
+
+        # 讲者重新开口：仍会通知前端 resume（固定模式由前端决定不打断正在读的提示）
+        await s.sim_text(cue_norm(script, 1)[:6])
+        r = await h.wait_type("resume", timeout=1.5)
+        assert r is not None
+        assert r["hint_mode"] == "fixed"
+        assert r["event"]["detail"].endswith("固定字数提示会继续读完")
+        await s.stop()
 
     run(scene())
 

@@ -29,6 +29,8 @@ class EngineInfo:
     bilingual_model: str = ""
     bilingual_type: str = ""
     bilingual_load_ms: int = 0
+    bilingual_alt_ready: bool = False
+    bilingual_alt_model: str = ""
     error: str = ""
 
     def to_dict(self) -> dict:
@@ -46,6 +48,8 @@ class EngineInfo:
             "bilingual_model": self.bilingual_model,
             "bilingual_type": self.bilingual_type,
             "bilingual_load_ms": self.bilingual_load_ms,
+            "bilingual_alt_ready": self.bilingual_alt_ready,
+            "bilingual_alt_model": self.bilingual_alt_model,
             "error": self.error,
         }
 
@@ -127,6 +131,7 @@ class SpeechEngine:
         self.info = EngineInfo()
         self.online = None
         self.online_bilingual = None
+        self.online_bilingual_alt = None
         self._bilingual_checked = False
         self._bilingual_lock = __import__("threading").Lock()
         self.offline = None
@@ -135,7 +140,12 @@ class SpeechEngine:
         self._load()
 
     def _load_bilingual_recognizer(self) -> bool:
-        """按需加载英文/中英双语流式模型：优先双语 Zipformer，其次流式 Paraformer 双语。"""
+        """按需加载英文/中英双语流式模型。
+
+        主引擎：双语 Zipformer（干净环境准确率更高）；
+        融合引擎：双语流式 Paraformer（嘈杂环境/口音下更稳）。
+        两者同时流式解码，按与演讲稿的贴合度择优。
+        """
         if not self.cfg.asr_bilingual_enabled:
             self._bilingual_checked = True
             return False
@@ -172,16 +182,15 @@ class SpeechEngine:
                     self.info.bilingual_model = "zipformer-bilingual-zh-en-int8"
                     self.info.bilingual_type = "transducer"
                     self.info.bilingual_load_ms = int((time.perf_counter() - t0) * 1000)
-                    return True
                 except Exception as exc:
                     self.info.error = (self.info.error + "；" if self.info.error else "") + f"双语 Zipformer 加载失败：{exc}"
-            # 回退：已有的流式 Paraformer 双语模型
+            # 回退 / 融合引擎：流式 Paraformer 双语模型
             fb = Path(self.cfg.asr_bilingual_fallback_dir)
             if fb.exists() and hasattr(sherpa_onnx.OnlineRecognizer, "from_paraformer"):
                 try:
                     enc, dec, tok = fb / "encoder.int8.onnx", fb / "decoder.int8.onnx", fb / "tokens.txt"
                     if all(p.exists() for p in (enc, dec, tok)):
-                        self.online_bilingual = sherpa_onnx.OnlineRecognizer.from_paraformer(
+                        para = sherpa_onnx.OnlineRecognizer.from_paraformer(
                             tokens=str(tok),
                             encoder=str(enc),
                             decoder=str(dec),
@@ -194,15 +203,23 @@ class SpeechEngine:
                             rule3_min_utterance_length=9.0,
                             provider="cpu",
                         )
-                        self.info.bilingual_ready = True
-                        self.info.bilingual_model = "streaming-paraformer-bilingual"
-                        self.info.bilingual_type = "paraformer"
-                        self.info.bilingual_load_ms = int((time.perf_counter() - t0) * 1000)
-                        return True
+                        if self.online_bilingual is None:
+                            self.online_bilingual = para
+                            self.info.bilingual_ready = True
+                            self.info.bilingual_model = "streaming-paraformer-bilingual"
+                            self.info.bilingual_type = "paraformer"
+                            self.info.bilingual_load_ms = int((time.perf_counter() - t0) * 1000)
+                        elif self.cfg.asr_ensemble_enabled:
+                            self.online_bilingual_alt = para
+                            self.info.bilingual_alt_ready = True
+                            self.info.bilingual_alt_model = "streaming-paraformer-bilingual"
                 except Exception as exc:
-                    self.info.error = (self.info.error + "；" if self.info.error else "") + f"双语 Paraformer 加载失败：{exc}"
+                    if self.online_bilingual is None:
+                        self.info.error = (self.info.error + "；" if self.info.error else "") + f"双语 Paraformer 加载失败：{exc}"
             self.info.bilingual_load_ms = int((time.perf_counter() - t0) * 1000)
-            return False
+            if not self.info.bilingual_ready:
+                self.info.error = (self.info.error + "；" if self.info.error else "") + "双语模型均未加载成功"
+            return bool(self.online_bilingual is not None)
 
     def _load_final_recognizer(self) -> None:
         """加载第二遍离线复核模型（Paraformer-small）。模型缺失时静默跳过。"""
@@ -349,6 +366,32 @@ class SpeechEngine:
         # 注：贪心解码的流式模型对 hotwords 参数要求 modified_beam_search，容易报错；
         # 会话级热词由 backend/hotwords.py 在转写后按稿本纠错，效果等价且零额外延迟。
         return rec.create_stream()
+
+    def new_alt_stream(self):
+        """双语稿第二路流式引擎（Paraformer），用于和主引擎并行识别择优。"""
+        if self.online_bilingual_alt is None:
+            return None
+        return self.online_bilingual_alt.create_stream()
+
+    def accept_and_decode_alt(self, stream, samples: np.ndarray) -> Optional[str]:
+        if self.online_bilingual_alt is None or stream is None:
+            return None
+        if len(samples) > 0:
+            stream.accept_waveform(16000, samples.astype(np.float32, copy=False))
+        while self.online_bilingual_alt.is_ready(stream):
+            self.online_bilingual_alt.decode_stream(stream)
+        try:
+            return self.online_bilingual_alt.get_result(stream) or ""
+        except Exception:
+            return ""
+
+    def reset_stream_alt(self, stream) -> None:
+        if self.online_bilingual_alt is None or stream is None:
+            return
+        try:
+            self.online_bilingual_alt.reset(stream)
+        except Exception:
+            pass
 
     def refine(self, audio: np.ndarray, fallback: str = "", lang: str = "zh") -> str:
         """第二遍离线复核：用更稳的离线模型重解当前整句；失败返回流式结果。
