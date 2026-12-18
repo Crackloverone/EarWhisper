@@ -66,6 +66,16 @@ async def lifespan(app: FastAPI):
     if app.state.semantic is not None:
         try:
             threading.Thread(target=app.state.semantic.ensure_loaded, daemon=True, name="semantic-load").start()
+
+            def _warm_multilingual():
+                warm = getattr(app.state.semantic, "warm_multilingual", None)
+                if callable(warm):
+                    try:
+                        warm()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_warm_multilingual, daemon=True, name="semantic-multi-load").start()
         except Exception:
             pass
 
@@ -226,7 +236,15 @@ async def health():
                 "bilingual_script": bool(settings.asr_bilingual_enabled),
                 "bilingual_ensemble": bool(settings.asr_ensemble_enabled),
                 "bilingual_auto_voice": bool(settings.bilingual_auto_voice),
-                "hint_mode": "resume_stop|fixed",
+                "phonetic_match": True,
+                "asr_hotwords_decode": bool(settings.asr_hotwords_decode),
+                "semantic_multilingual": bool(settings.semantic_enabled),
+                "speaker_lang_adapt": True,
+                "intra_sentence_bilingual_tts": True,
+                "audio_chunk_ms": 40,
+                "alt_engine_on_demand": bool(settings.asr_ensemble_enabled),
+                "latency_dashboard": True,
+                "hint_mode": "resume_stop|fixed|next_words|word_by_word|adaptive",
                 "fixed_hint_chars": True,
             },
         },
@@ -234,11 +252,13 @@ async def health():
             "threshold": settings.default_threshold,
             "voice": settings.default_voice,
             "llm_mode": settings.default_llm_mode,
-            "hint_mode": settings.default_hint_mode if settings.default_hint_mode in ("resume_stop", "fixed") else "resume_stop",
+            "hint_mode": settings.default_hint_mode if settings.default_hint_mode in (
+                "resume_stop", "fixed", "next_words", "word_by_word", "adaptive") else "resume_stop",
             "hint_chars": max(4, min(30, int(settings.default_hint_chars))),
             "llm_timeout_ms": settings.ollama_timeout_ms,
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
+            "speaker_threshold_en": float(settings.speaker_threshold_en),
             "latency_budget_ms": 1500,
         },
         "commands": [
@@ -528,6 +548,15 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
         return
     if mtype == "speaker_reset":
         await session.reset_speaker(use_saved_profile=bool(data.get("use_saved_profile", True)))
+        return
+    if mtype == "speaker_remember":
+        await session.remember_speaker()
+        return
+    if mtype == "playback":
+        await session.record_playback(
+            str(data.get("whisper_id") or "") or None,
+            data.get("client_ms") if isinstance(data.get("client_ms"), (int, float)) else None,
+        )
         return
     if mtype == "sim":
         await session.sim_text(str(data.get("text", "")), bool(data.get("final", True)))

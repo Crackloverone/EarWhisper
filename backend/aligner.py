@@ -8,11 +8,13 @@
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, asdict
 from typing import Optional
 
 from .lang import expand_english_segments, expand_english_spoken
+from .phonetics import word_similarity
 from .script_model import ScriptModel, normalize_text
 
 # 分值统一乘 10，使用整数 DP
@@ -119,6 +121,7 @@ class AlignResult:
     score: int = 0
     pending_jump: bool = False
     finished: bool = False
+    method: str = "char"          # char / phonetic
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -277,6 +280,163 @@ class ScriptAligner:
             index.setdefault(norm[i:i + 2], []).append(i)
         self._bigram_index = index
         self._script_py = [pinyin_of(c) for c in norm]
+        # 英文词级音素索引（仅英文/双语稿）：[(word, char_start, char_end)]，位置对应 script.norm
+        self._en_words: list[tuple[str, int, int]] = (
+            self._build_en_words(script) if self._lang in ("en", "mixed") else []
+        )
+
+    def _build_en_words(self, script: ScriptModel) -> list[tuple[str, int, int]]:
+        words: list[tuple[str, int, int]] = []
+        norm = script.norm
+        for cue in script.cues:
+            raw = getattr(cue, "text", "") or ""
+            if self._lang == "en":
+                expanded = expand_english_spoken(raw)
+            else:
+                expanded = expand_english_segments(raw)
+            # 与 normalize_for_script 保持同样的小写字母数字流，并记录每个英文词的位置
+            from .script_model import normalize_text as _nt
+            compact = _nt(expanded)
+            expect = norm[cue.char_start:cue.char_end]
+            if compact != expect:
+                # 极少数不一致时跳过该句的音素索引，不影响主对齐
+                continue
+            offset = 0
+            for m in re.finditer(r"[a-z]+(?:'[a-z]+)?", expanded.lower()):
+                # 统计 match 之前有多少个字母数字字符
+                before = len(_nt(expanded[:m.start()]))
+                w = m.group(0)
+                start = cue.char_start + before
+                end = start + len(w)
+                if end <= len(norm) and norm[start:end] == w:
+                    words.append((w, start, end))
+                offset = end
+        return words
+
+    # ---------- 英文词级音素兜底（局部前进、绝不回退/远跳） ----------
+    def _phonetic_fallback(self, T_full: str, pos: int) -> Optional[dict]:
+        if not self._en_words:
+            return None
+        if self._lang == "mixed":
+            latin = sum(1 for c in T_full if "a" <= c <= "z")
+            cjk = sum(1 for c in T_full if "\u4e00" <= c <= "\u9fff")
+            if latin < 8 or latin < cjk:
+                return None
+        q_words = re.findall(r"[a-z]+(?:'[a-z]+)?", T_full.lower())[-10:]
+        if len(q_words) < 3:
+            return None
+        # 候选只取当前位置附近未来窗口（最多 300 字符 / 48 个词），避免远距离误跳
+        lo_char = max(0, pos - 24)
+        hi_char = min(self.script.total_chars, pos + 300)
+        cands = [(w, s, e) for (w, s, e) in self._en_words if e > lo_char and s < hi_char]
+        if len(cands) < 3:
+            return None
+        M, N = len(q_words), len(cands)
+        D = [[NEG] * (N + 1) for _ in range(M + 1)]
+        P = [[0] * (N + 1) for _ in range(M + 1)]
+        for j in range(N + 1):
+            D[0][j] = 0.0
+            P[0][j] = 4
+        sims_cache: dict[tuple[str, str], float] = {}
+        for i in range(1, M + 1):
+            qw = q_words[i - 1]
+            row, prow = D[i], D[i - 1]
+            rowp = P[i]
+            row[0] = prow[0] - 10.0
+            rowp[0] = 2
+            for j in range(1, N + 1):
+                sw = cands[j - 1][0]
+                key = (qw, sw)
+                sim = sims_cache.get(key)
+                if sim is None:
+                    sim = word_similarity(qw, sw)
+                    sims_cache[key] = sim
+                if qw == sw:
+                    sub = 20.0
+                elif sim >= 0.62:
+                    sub = sim * 18.0
+                else:
+                    sub = -9.0
+                diag = prow[j - 1] + sub
+                up = prow[j] - 10.0
+                left = row[j - 1] - 7.0
+                if diag >= up and diag >= left:
+                    row[j] = diag
+                    rowp[j] = 1
+                elif up >= left:
+                    row[j] = up
+                    rowp[j] = 2
+                else:
+                    row[j] = left
+                    rowp[j] = 3
+        best_val = NEG
+        best_j = 0
+        for j in range(1, N + 1):
+            if P[M][j] == 3:
+                continue
+            if D[M][j] > best_val:
+                best_val = D[M][j]
+                best_j = j
+        if best_j == 0 or best_val <= NEG // 2:
+            return None
+        i, j = M, best_j
+        matched: list[tuple[str, str, float, int, int]] = []
+        mismatches = 0
+        extra = 0
+        while i > 0:
+            op = P[i][j]
+            if op == 1:
+                qw = q_words[i - 1]
+                sw, s, e = cands[j - 1]
+                sim = 1.0 if qw == sw else sims_cache.get((qw, sw), 0.0)
+                if qw == sw or sim >= 0.62:
+                    matched.append((qw, sw, sim, s, e))
+                else:
+                    mismatches += 1
+                i -= 1
+                j -= 1
+            elif op == 2:
+                extra += 1
+                i -= 1
+            elif op == 3:
+                j -= 1
+            else:
+                break
+        if len(matched) < 3:
+            return None
+        matched.reverse()
+        last_s, last_e = matched[-1][3], matched[-1][4]
+        new_pos = self._clamp(last_e)
+        if new_pos <= pos:
+            return None
+        # 必须有至少 2 个匹配词落在当前位置之后，确保是“新说出的内容”在推进
+        new_matches = sum(1 for (_, _, _, _s, e) in matched if e > pos)
+        if new_matches < 2:
+            return None
+        spoken_cols = len(matched) + mismatches + extra
+        fuzzy = sum(sim for (_, _, sim, _s, _e) in matched) / max(1, spoken_cols)
+        if fuzzy < 0.72:
+            return None
+        if last_e - pos > 300 or last_s > pos + 280:
+            return None
+        first_s = matched[0][3]
+        exact = sum(1 for (qw, sw, _sim, _s, _e) in matched if qw == sw)
+        return {
+            "kind": "forward",
+            "instant": True,
+            "new_pos": new_pos,
+            "start": first_s,
+            "end": last_e - 1,
+            "matches": len(matched),
+            "exact_matches": exact,
+            "fuzzy": fuzzy,
+            "score": int(round(best_val)),
+            "density": len(matched) / max(1, len(matched) + mismatches + extra),
+            "aligned_script": self.script.norm[first_s:last_e],
+            "suffix": " ".join(q_words),
+            "method": "phonetic",
+            "new_matches": new_matches,
+        }
 
     # ---------- 手动控制 ----------
     def reset(self, pos: int = 0) -> AlignResult:
@@ -675,6 +835,11 @@ class ScriptAligner:
         self.pending_signature = ""
         self.pending_full_len = 0
         if chosen is None:
+            # 英文/双语稿：字面/锚点都没找到推进时，用词级音素相似做保守的局部兜底
+            fb = self._phonetic_fallback(T_full, self.pos)
+            if fb is not None:
+                chosen = fb
+        if chosen is None:
             return self._no_change()
 
         new_pos = self._clamp(chosen["new_pos"])
@@ -694,6 +859,7 @@ class ScriptAligner:
             aligned_end=chosen["end"],
             confidence=round(float(chosen["fuzzy"]), 3),
             score=int(chosen["score"]),
+            method=chosen.get("method", "char"),
         )
         self.last_result = result
         return result
@@ -768,7 +934,7 @@ class ScriptAligner:
 
     def _snapshot(self, delta: int, jump: Optional[str], matched_text: str,
                   aligned_script: str, aligned_start: int, aligned_end: int,
-                  confidence: float, score: int) -> AlignResult:
+                  confidence: float, score: int, method: str = "char") -> AlignResult:
         script = self.script
         total = script.total_chars
         pos = self._clamp(self.pos)
@@ -794,6 +960,7 @@ class ScriptAligner:
             score=score,
             pending_jump=False,
             finished=pos >= total,
+            method=method,
         )
 
     def _no_change(self, pending_jump: bool = False, target: Optional[int] = None) -> AlignResult:

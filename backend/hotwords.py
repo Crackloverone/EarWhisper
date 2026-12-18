@@ -14,6 +14,7 @@ from collections import OrderedDict
 from typing import Iterable, Optional
 
 from .aligner import pinyin_of
+from .phonetics import phoneme_similarity
 from .script_model import ScriptModel
 
 _EN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#./-]{1,}")
@@ -146,6 +147,44 @@ class HotwordBias:
     def preview(self, limit: int = 12) -> list[str]:
         return [v for v in list(self.en_map.values())[:limit // 2]] + [t for t, _ in self.cn_terms[:limit // 2]]
 
+    def decoder_terms(self, max_terms: int = 56) -> list[str]:
+        """给 ASR 解码期热词偏置用的原词表：优先技术术语/英文专有词 + 稿本中文关键词。"""
+        terms: list[str] = []
+        seen: set[str] = set()
+
+        def add(t: str) -> None:
+            t = (t or "").strip()
+            key = t.lower()
+            if not t or key in seen or len(t) > 14:
+                return
+            seen.add(key)
+            terms.append(t)
+
+        # 英文：不在词典里、带大小写/符号、或较长的词优先（更可能是技术术语/专有名词）
+        en_ranked: list[tuple[int, str]] = []
+        for low, canon in self.en_rare.items():
+            score = 0
+            if low not in self._en_lexicon:
+                score += 4
+            if any(ch.isupper() for ch in canon[1:]) or any(ch in "+#." for ch in canon):
+                score += 3
+            score += min(len(low), 14)
+            en_ranked.append((score, canon))
+        en_ranked.sort(key=lambda x: (-x[0], -len(x[1])))
+        en_budget = max(12, max_terms // 2) if self.cn_terms else max_terms
+        for _score, canon in en_ranked:
+            if sum(1 for t in terms if re.search(r"[A-Za-z]", t)) >= en_budget:
+                break
+            # 至少 3 个字母，避免把常用短词塞进热词表导致解码偏置过强
+            if len(re.sub(r"[^A-Za-z]", "", canon)) >= 3:
+                add(canon)
+        for term, _py in self.cn_terms:
+            if len(terms) >= max_terms:
+                break
+            if all(_is_cjk(c) for c in term) and 2 <= len(term) <= 6:
+                add(term)
+        return terms[:max_terms]
+
     def correct(self, text: str, pos: Optional[int] = None) -> str:
         """返回偏置纠错后的文本；给出 pos 时英文只参考当前句前后几句的稿本词表。"""
         if not text:
@@ -242,7 +281,14 @@ class HotwordBias:
                     continue
                 if key == low:
                     continue
-                ratio = difflib.SequenceMatcher(None, low, key).ratio()
+                char_ratio = difflib.SequenceMatcher(None, low, key).ratio()
+                ratio = char_ratio
+                # 英文词级音素匹配：按发音拼错的词（tele prompting / telepromter / mater→matcher）
+                # 即使拼写差异较大，只要发音一致也拉回稿本写法
+                if len(low) >= 5 and abs(len(key) - len(low)) <= max(4, max_diff + 1):
+                    ph_ratio = phoneme_similarity(low, key)
+                    if ph_ratio >= max(base_cut, 0.78) and (low[0] == key[0] or ph_ratio >= 0.92):
+                        ratio = max(ratio, ph_ratio * 0.97)
                 if ratio < base_cut:
                     continue
                 if best is None or ratio > best[2]:

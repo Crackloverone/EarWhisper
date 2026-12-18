@@ -1,7 +1,7 @@
-// 浏览器麦克风采集：任意采样率 -> 16k 单声道 PCM16，20ms 一块通过 WebSocket 发送。
-// 20ms 分块降低收音→识别链路的首包/分块延迟；耳机近场麦关闭降噪/AGC，避免吞字与增益抖动。
+// 浏览器麦克风采集：任意采样率 -> 16k 单声道 PCM16，40ms 一块通过 WebSocket 发送。
+// 40ms 合并音频块把 WebSocket 消息与线程切换减半；耳机近场麦关闭降噪/AGC，避免吞字与增益抖动。
 const TARGET_RATE = 16000
-const CHUNK_SAMPLES = 320 // 20ms @ 16k
+const CHUNK_SAMPLES = 640 // 40ms @ 16k
 
 const WORKLET_CODE = `
 class PCMCaptureProcessor extends AudioWorkletProcessor {

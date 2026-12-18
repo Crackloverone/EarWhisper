@@ -21,6 +21,16 @@
 - **英文提词与清理**：LLM 对英文句自动切换英文 system prompt（最多 12 个英文词、从第一个词原样复述），保留单词间空格、按 84 字符且尽量在空格处截断；严格前缀校验同样阻止漏掉开头单词；中文语义兜底（`bge-small-zh`）对英文/双语稿自动停用，避免中文语义模型误召回。
 - **接口与前端**：`/api/health` 的 `features` 新增 `bilingual_script / bilingual_auto_voice`；`/api/tts/cue`、`/api/tts/prewarm`、会话耳语均按句选音色；设置面板新增英文音色卡片，示例稿卡片显示「中文 / English / 中英双语」标签。
 
+### v1.1.0 优化（2026-12-18）
+
+- **英文改述 / 漏词语义兜底**：英文与双语稿接入本地 Ollama `bge-m3` 多语言向量（`/api/embed`，1024 维），仅在字面/音素匹配置信度低时异步召回；字面证据优先，英文只做当前位置附近 ≤280 字符的保守前向跳转，模型不可用时安全跳过。中文继续使用本地 `bge-small-zh-v1.5`。
+- **延迟统计看板与性能优化**：新增「音频采集→ASR」「识别→对齐/光标」「收音→对齐（端到端）」「触发提示→开始播放」「进程 CPU / 备路解码 / 音素推进」实时指标，`tick` 消息携带 `perf`，提词台右侧与设置面板均可见。前端麦克风分块由 20ms 改为 40ms（640 样本）减少 WebSocket 与线程切换；双引擎备路仅在英文/双语稿且主引擎低置信度时解码。
+- **英文声纹自适应**：英文/双语稿声纹阈值自动 ×0.86 自适应；擦边相似（≥阈值×0.78）按本半句不确定放行，不回滚已读进度；设置面板显示实时声纹状态/阈值/最近相似度，并提供「重新记住我的声音」快捷操作（WS `speaker_remember`）。
+- **英文词级音素匹配**：基于 Piper `lexicon.txt` 构建英文词音素表，新增局部词级音素 DP 兜底（前向 ≤300 字符、至少 3 词音近匹配），ASR 拼写走样时仍能推进；热词纠错同样加入音素相似度。
+- **热词偏置进入解码**：把稿本术语/高频词编码为 sherpa-onnx `create_stream(hotwords=...)` 文本，转流式 Zipformer 引擎改用 `modified_beam_search`（`max_active_paths=4`、`hotwords_score=1.2`），提升首遍识别命中率；失败自动回退 greedy。
+- **个性化提示策略**：新增 `next_words`（只提示接下来 N 词、不跨句）、`word_by_word`（卡顿逐词，每次 2 个单位，重复提醒自动后移）、`adaptive`（按最近语速 EMA 自适应提示长度，基准 ±40%）；与原有 `resume_stop`、`fixed` 共五种模式。
+- **句内中英混读**：TTS 对同一句内的中文/英文片段自动分段，中文用中文音色、英文用 Lessac 英文音色，片段间留 60ms 停顿并统一重采样到 24 kHz，缓存与试听链路保持不变。
+
 ### 双语版新增本地模型
 
 | 目录 | 文件 | 用途 |
@@ -290,11 +300,11 @@ ear/
 | POST | `/api/llm/refresh` | 重新探测 Ollama / API 状态 |
 | WS | `/ws/session?script_id=…` | 实时会话：二进制帧为 16 kHz 单声道 Int16 PCM（建议 640 样本/帧）；JSON 消息见下 |
 
-WebSocket 客户端 → 服务端：`ping`、`start`（可带 `config`：`threshold / llm_mode / voice / speed / whisper_enabled / repeat_limit / hint_mode / hint_chars`）、`pause`、`resume`、`stop`、`config`、`hold{on}`、`sim{text,final,settle}`、`settle`、`skip`、`restart`、`prev`、`next`、`seek{cue,offset}`、`control{action}`。
+WebSocket 客户端 → 服务端：`ping`、`start`（可带 `config`：`threshold / llm_mode / voice / speed / whisper_enabled / repeat_limit / hint_mode / hint_chars`）、`pause`、`resume`、`stop`、`config`、`hold{on}`、`sim{text,final,settle}`、`settle`、`skip`、`restart`、`prev`、`next`、`seek{cue,offset}`、`control{action}`、`speaker_remember`、`playback{whisper_id, client_ms}`。
 
-`hint_mode` 支持两种提示模式：`resume_stop`（默认，讲者重新开口即停止当前耳语）与 `fixed`（固定提示字数，每段从卡住位置按原稿顺序取 `hint_chars` 个字/英文词，中文按字、英文按词计数，即使讲者重新开口也会把这一段读完；范围 4–30，默认 16）。固定模式直接从原稿截取并合成，不等待大模型，出声更快且字数准确。
+`hint_mode` 支持五种提示模式：`resume_stop`（默认，讲者重新开口即停止当前耳语）、`fixed`（固定提示字数，每段从卡住位置按原稿顺序取 `hint_chars` 个字/英文词，即使讲者重新开口也会把这一段读完）、`next_words`（只提示接下来 N 个词，不跨句）、`word_by_word`（卡顿逐词提示，每次 2 个单位，重复提醒自动后移）、`adaptive`（按最近语速自适应提示长度，`hint_chars` 为基准值）。`hint_chars` 范围 4–30，默认 16；除 `resume_stop` 外的四种模式都直接从原稿截取并合成，不等待大模型。
 
-服务端 → 客户端：`session_state`、`tick`、`asr`、`align`、`whisper`（含 `event` 与 `stats`、`decision_ms`、`compute_ms`、`llm_ms`、`is_repeat`、`audio_url` 等）、`whisper_cancel`、`resume`、`jump`、`command`、`error`、`pong`。
+服务端 → 客户端：`session_state`、`tick`（含 `perf` 延迟指标）、`asr`、`align`、`whisper`（含 `event`、`stats`、`decision_ms`、`compute_ms`、`llm_ms`、`hint_mode`、`hint_units`、`is_repeat`、`audio_url` 等）、`whisper_cancel`、`resume`、`jump`、`command`、`error`、`pong`。
 
 ---
 
@@ -305,7 +315,7 @@ cd D:\Xuzj\ky\Project\ear
 C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-当前结果：**67 passed**，覆盖：
+当前结果：**80 passed**（含 v1.1.0 新增 `tests/test_v110.py` 7 项），覆盖：
 
 - `tests/test_aligner.py`：逐句精确对齐、同音错字、改口、整段跳过、句内回退重来、噪声忽略、手动定位/跳过/重来/到稿末、全文覆盖。
 - `tests/test_session.py`：语音指令解析、配置边界、卡顿触发时机与阈值、触发后恢复讲述、未到阈值不早触发、hold 抑制与自动解除、暂停/恢复重置计时、结束会话不再提词、同一轮停顿重复提醒与指标口径、自动跳稿清空旧耳语并给出新提示、手动跳过/重来清空耳语、慢模型不拖住耳语。
@@ -345,7 +355,7 @@ C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pyt
 - **partial 稳定性确认**：流式 ASR 单调增长立即更新高亮（0 额外延迟）；只有出现回退/改写时，同一规范化结果连续稳定 2 帧才应用，减少字幕与光标抖动；端点结果始终以最终复核为准。
 - **本地语义向量兜底**：`backend/semantic.py` 懒加载 `models/bge-small-zh-v1.5`（transformers + torch CPU，后台线程加载，不阻塞服务启动），稿本 cue 向量缓存；当字面+拼音对齐完全没进展时，异步用最近 48 字语义召回候选（阈值 0.62，跳过「第 X 页｜…」幻灯片标题 cue），命中则重新定位。
 - **声纹门控**：`backend/speaker.py` 使用 3D-Speaker ERes2Net-base（sherpa-onnx 512 维声纹向量，CPU）。开始演讲后的前约 2 秒讲者语音会在后台静默注册声纹；之后每 0.7 秒用余弦相似度校验（默认阈值 0.36）。其他人的声音不会送入流式 ASR，也不会推进对齐进度；如果非讲者声音在判定前短暂进入识别，会回滚到上一个已确认的讲者进度，讲者回来后自动恢复并补送这一小段音频。可通过 `EAR_SPEAKER_ENABLED / EAR_SPEAKER_THRESHOLD / EAR_SPEAKER_ENROLL_SECONDS / EAR_SPEAKER_PROBE_SECONDS` 调整。
-- **两种提示模式（设置 → 耳语触发 → 提示模式）**：`随讲停止` 保持原方案，讲者重新开口立刻收起当前耳语；`固定字数` 每次提示从卡住的位置起按原稿顺序固定取 N 个字（中文按字、英文按词，4–30 可调），直接由原稿截取合成、不经过大模型，并且即使讲者重新开口，也会先把这一小段完整读完再停。固定模式下的自动重对齐同样不会打断正在播放的提示；手动暂停、跳过、重来或结束仍会立刻停止。
+- **五种提示模式（设置 → 耳语触发 → 提示模式）**：`随讲停止` 保持原方案，讲者重新开口立刻收起当前耳语；`固定字数` 每次提示从卡住的位置起按原稿顺序固定取 N 个字（中文按字、英文按词，4–30 可调），直接由原稿截取合成、不经过大模型，并且即使讲者重新开口，也会先把这一小段完整读完再停；`接下来 N 词` 只提示接下来 N 个单位、不跨句；`卡顿逐词` 每次停顿只提示 2 个单位、重复提醒自动往后推进；`语速自适应` 按最近语速 EMA 在基准 ±40% 内调整提示长度。直接截取类模式下的自动重对齐不会打断正在播放的提示；手动暂停、跳过、重来或结束仍会立刻停止。
 - **LLM 与保底 TTS 并行**：`backend/tts.py` 为 Piper 克隆第二份引擎（约 60MB）与独立 `tts-spec-worker` 声道。卡顿时 ① 立即在保底声道合成原句；② 同时给 Ollama 260ms 预算尝试改写；③ 改写返回且不同则在主声道合成，超时则直接播已就绪原句。服务启动时主/备声道各预热一条，避免首句冷启动；实测并行会话生成 0.32s（LLM 50ms + 改写 TTS 255ms），预热后的 qwen2.5:3b 约 0.12s 返回。
 - **推理与事件循环解耦**：VAD + 流式 ASR 通过 `asyncio.to_thread` 在后台线程执行，音频 WebSocket 事件循环不再被 ONNX 推理卡住；语义匹配同样在工作线程运行。
 - **前端声学优化**：麦克风 16k PCM 分块 40ms → **20ms**（首包/分块延迟减半）；关闭 `noiseSuppression` / `autoGainControl` 避免耳机近场麦吞字与增益抖动，保留 `echoCancellation`。重新构建 `frontend/dist` 即生效。

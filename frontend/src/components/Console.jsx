@@ -29,6 +29,11 @@ const DEFAULT_CONFIG = {
 
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
 const LEGACY_VOICES = new Set(['huihui', 'kangkang', 'yaoyao'])
+const HINT_MODES = ['resume_stop', 'fixed', 'next_words', 'word_by_word', 'adaptive']
+
+function normalizeHintMode(mode) {
+  return HINT_MODES.includes(mode) ? mode : 'resume_stop'
+}
 
 function pickServerConfig(c) {
   return {
@@ -38,7 +43,7 @@ function pickServerConfig(c) {
     speed: Number(c.speed) || 0,
     whisper_enabled: !!c.whisper_enabled,
     repeat_limit: Number(c.repeat_limit) || 2,
-    hint_mode: c.hint_mode === 'fixed' ? 'fixed' : 'resume_stop',
+    hint_mode: normalizeHintMode(c.hint_mode),
     hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 4, 30),
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
@@ -55,7 +60,7 @@ function loadConfig() {
       threshold: clamp(Number(obj.threshold) || DEFAULT_CONFIG.threshold, 1.0, 2.5),
       speed: [1, 0, -1].includes(Number(obj.speed)) ? Number(obj.speed) : 0,
       voice: !obj.voice || LEGACY_VOICES.has(obj.voice) ? DEFAULT_CONFIG.voice : obj.voice,
-      hint_mode: obj.hint_mode === 'fixed' ? 'fixed' : 'resume_stop',
+      hint_mode: normalizeHintMode(obj.hint_mode),
       hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 4, 30),
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
@@ -98,6 +103,10 @@ function emptyStats(totalCues) {
     total_stalled_seconds: 0, last_response_ms: null, avg_response_ms: null,
     last_lead_ms: null, avg_lead_ms: null, last_resume_ms: null,
     fastest_resume_ms: null, avg_resume_ms: null,
+    // 延迟看板
+    last_asr_ms: null, avg_asr_ms: null, last_align_ms: null, avg_align_ms: null,
+    last_e2e_ms: null, avg_e2e_ms: null, last_play_ms: null, avg_play_ms: null,
+    cpu_percent: null, alt_decodes: 0, phonetic_matches: 0, speaker_borderline: 0,
   }
 }
 
@@ -158,7 +167,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const [session, setSession] = useState(() => buildInitialSession(script))
   const [tick, setTick] = useState({
     status: 'idle', stall_seconds: 0, vad: false, elapsed_seconds: 0,
-    hold_seconds: 0, whisper_pending: false, ready_for_prompt: false,
+    hold_seconds: 0, whisper_pending: false, ready_for_prompt: false, perf: {},
   })
   const [resumeInfo, setResumeInfo] = useState(null)
   const [requesting, setRequesting] = useState(false)
@@ -181,6 +190,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const holdingRef = useRef(false)
   const sessionRef = useRef(session)
   const onMessageRef = useRef(null)
+  const whisperRecvRef = useRef({ id: null, at: 0 })
 
   useEffect(() => { configRef.current = config }, [config])
   useEffect(() => {
@@ -203,6 +213,14 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       return false
     }
   }, [])
+
+  // 提示音频真正开始播放时上报，用于“触发提示→开始播放”延迟统计
+  useEffect(() => whisperPlayer.subscribe((st) => {
+    if (!st || st.event !== 'start' || !st.id) return
+    const rec = whisperRecvRef.current
+    const clientMs = rec && rec.id === st.id ? Math.max(0, Math.round((st.at || performance.now()) - rec.at)) : null
+    sendWs({ type: 'playback', whisper_id: st.id, client_ms: clientMs })
+  }), [sendWs])
 
   const stopCapture = useCallback(() => {
     if (captureRef.current) {
@@ -274,6 +292,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           whisper_pending: !!msg.whisper_pending,
           ready_for_prompt: !!msg.ready_for_prompt,
           threshold: msg.threshold,
+          perf: msg.perf || {},
         })
         if (msg.status === 'thinking' || msg.whisper_pending) {
           setSession((prev) => (prev.whisper_pending ? prev : { ...prev, whisper_pending: true }))
@@ -343,6 +362,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           created_at: msg.created_at,
           emitted_at: msg.emitted_at,
         }
+        whisperRecvRef.current = { id: msg.id, at: performance.now() }
         setResumeInfo(null)
         setSession((prev) => ({
           ...prev,
@@ -777,7 +797,29 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     sendWs({ type: 'speaker_reset', use_saved_profile: useSavedProfile })
   }, [sendWs])
 
+  const rememberSpeaker = useCallback(() => {
+    if (sendWs({ type: 'speaker_remember' })) {
+      notify('正在重新记住你的声音，继续读约 2 秒即可', 'ok')
+    } else {
+      notify('本地服务未连接，暂时无法重新记住声音', 'error')
+    }
+  }, [sendWs, notify])
+
   // ---------- 派生状态 ----------
+  const perfStats = useMemo(() => {
+    const p = tick.perf || {}
+    const s = session.stats || {}
+    const pick = (key) => (p[key] !== undefined && p[key] !== null ? p[key] : s[key])
+    return {
+      ...s,
+      last_asr_ms: pick('last_asr_ms'),
+      last_align_ms: pick('last_align_ms'),
+      last_play_ms: pick('last_play_ms'),
+      cpu_percent: pick('cpu_percent'),
+      alt_decodes: pick('alt_decodes') || 0,
+      phonetic_matches: pick('phonetic_matches') || 0,
+    }
+  }, [session.stats, tick.perf])
   const align = session.align || { pos: 0, cue_index: 0, cue_offset: 0, overall_progress: 0 }
   const cueIndex = clamp(align.cue_index || 0, 0, Math.max(0, totalCues - 1))
   const cue = cues[cueIndex] || { index: 0, text: '', norm: '', char_start: 0, char_end: 1 }
@@ -853,6 +895,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <b className={cx((session.stats.whisper_count || 0) > 0 && 'is-fire')}>{session.stats.whisper_count || 0}<em>次</em></b>
         </div>
       </div>
+
+      <PerfCard stats={perfStats} />
 
       <HeardCard
         heard={session.heard}
@@ -999,6 +1043,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           onRefreshLlm={refreshLlm}
           onRefreshHealth={refreshHealth}
           onResetSpeaker={resetSpeaker}
+          onRememberSpeaker={rememberSpeaker}
+          perfStats={perfStats}
           notify={notify}
           onClose={() => setSettingsOpen(false)}
         />
@@ -1028,6 +1074,40 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         />
       ) : null}
     </div>
+  )
+}
+
+// ------------------------------------------------------------------ 延迟与性能看板
+function PerfCard({ stats }) {
+  const ms = (v) => (v == null ? '—' : `${Math.round(Number(v))} ms`)
+  const cpu = stats.cpu_percent == null ? '—' : `${Number(stats.cpu_percent).toFixed(0)}%`
+  const rows = [
+    { label: '音频采集 → ASR', value: ms(stats.last_asr_ms), avg: stats.avg_asr_ms != null ? `均 ${Math.round(stats.avg_asr_ms)}` : '' },
+    { label: '识别 → 对齐/光标', value: ms(stats.last_align_ms), avg: stats.avg_align_ms != null ? `均 ${Math.round(stats.avg_align_ms)}` : '' },
+    { label: '收音 → 对齐（端到端）', value: ms(stats.last_e2e_ms), avg: stats.avg_e2e_ms != null ? `均 ${Math.round(stats.avg_e2e_ms)}` : '' },
+    { label: '触发提示 → 开始播放', value: ms(stats.last_play_ms), avg: stats.avg_play_ms != null ? `均 ${Math.round(stats.avg_play_ms)}` : '' },
+  ]
+  return (
+    <section className="perf-card">
+      <header className="perf-head">
+        <span><Cpu size={14} /> 延迟看板</span>
+        <span className="perf-cpu">进程 CPU <b>{cpu}</b></span>
+      </header>
+      <div className="perf-list">
+        {rows.map((r) => (
+          <div className="perf-row" key={r.label}>
+            <span>{r.label}</span>
+            <b>{r.value}</b>
+            <em>{r.avg}</em>
+          </div>
+        ))}
+      </div>
+      <footer className="perf-foot">
+        <span>双引擎备路解码 {stats.alt_decodes || 0} 次</span>
+        <span>音素推进 {stats.phonetic_matches || 0} 次</span>
+        {stats.speaker_borderline ? <span>声纹擦边放行 {stats.speaker_borderline} 次</span> : null}
+      </footer>
+    </section>
   )
 }
 
@@ -1276,6 +1356,9 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
   let sourceLabel = '原稿原句直提'
   if (last) {
     if (last.hint_mode === 'fixed') sourceLabel = `固定 ${last.hint_chars || 16} 字提示`
+    else if (last.hint_mode === 'next_words') sourceLabel = `接下来 ${last.hint_units || last.hint_chars || 16} 词提示`
+    else if (last.hint_mode === 'word_by_word') sourceLabel = `逐词提示 · 每次 ${last.hint_units || 2} 词`
+    else if (last.hint_mode === 'adaptive') sourceLabel = `语速自适应 · ${last.hint_units || last.hint_chars || 16} 词`
     else if (last.provider === 'llm') sourceLabel = `Qwen 智能提句${last.model ? ` · ${last.model}` : ''}`
     else if (last.provider === 'script-fallback') sourceLabel = '原句兜底'
     else if (last.provider === 'script') sourceLabel = '原稿原句直提'

@@ -27,6 +27,19 @@ const PANS = [
   { v: 'right', label: '仅右耳' },
 ]
 
+const HINT_MODE_LIST = [
+  { id: 'resume_stop', label: '随讲停止', short: '随讲停止', desc: '随讲停止：重新开口后立刻停止当前提示（当前方案）', slider: null },
+  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '固定提示字数：你已经重新开口，也会把这一小段读完', sliderTitle: '固定提示字数', sliderHint: '每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词计算。即使你重新开口，也会先把这一段读完再停。' },
+  { id: 'next_words', label: '接下来 N 词', short: 'N 词', desc: '只提示接下来 N 个词：不跨句，重新开口即停止', sliderTitle: '每次提示词数', sliderHint: '只从当前卡住的位置念接下来 N 个单位（中文按字、英文按词），不会跨到下一句，也不会一直重复念同一段。' },
+  { id: 'word_by_word', label: '卡顿逐词', short: '逐词', desc: '卡顿逐词提示：每次停顿只提示 2 个单位，再次提醒会往后推进', slider: null },
+  { id: 'adaptive', label: '语速自适应', short: '自适应', desc: '语速自适应提示长度：讲得快多提示一点，讲得慢少提示一点', sliderTitle: '基准提示词数', sliderHint: '按你最近的语速自动调整每次提示的长度（基准 ±40%，限制在 4–30 个单位），避免快语速跟不上、慢语速太啰嗦。' },
+]
+const HINT_MODE_IDS = HINT_MODE_LIST.map((m) => m.id)
+
+function normalizeHintMode(mode) {
+  return HINT_MODE_IDS.includes(mode) ? mode : 'resume_stop'
+}
+
 function Switch({ checked, onChange, disabled }) {
   return (
     <button
@@ -44,7 +57,8 @@ function Switch({ checked, onChange, disabled }) {
 
 export default function SettingsSheet({
   config, updateConfig, uiPrefs, updateUiPrefs, health, speakerState,
-  sessionStarted, onRefreshLlm, onRefreshHealth, onResetSpeaker, notify, onClose,
+  sessionStarted, onRefreshLlm, onRefreshHealth, onResetSpeaker, onRememberSpeaker,
+  perfStats, notify, onClose,
 }) {
   const [previewing, setPreviewing] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -204,11 +218,23 @@ export default function SettingsSheet({
     : VOICES.map((v) => ({ id: v.id, name: v.name, style: v.style }))
 
   const threshold = Number(config.threshold) || 2
-  const hintMode = config.hint_mode === 'fixed' ? 'fixed' : 'resume_stop'
+  const hintMode = normalizeHintMode(config.hint_mode)
+  const hintModeMeta = HINT_MODE_LIST.find((m) => m.id === hintMode) || HINT_MODE_LIST[0]
   const hintChars = Math.max(4, Math.min(30, Math.round(Number(config.hint_chars) || 16)))
   const speakerThreshold = Number(config.speaker_threshold) || 0.36
+  const speakerLangAdaptive = !!(speakerState && speakerState.adaptive)
   const volumePct = Math.round((Number(uiPrefs.whisperVolume) || 0.85) * 100)
   const llmPrewarmed = ollama.prewarmed && !ollama.warming
+
+  const speakerEffectiveThreshold = speakerState && speakerState.threshold != null
+    ? Number(speakerState.threshold)
+    : (speakerLangAdaptive ? speakerThreshold * 0.86 : speakerThreshold)
+  const speakerStatusLabel = speakerState && speakerState.status
+    ? ({ enrolling: '采集中', verifying: '校验中', verified: '已锁定本人', rejected: '疑似非本人' }[speakerState.status] || speakerState.status)
+    : ''
+  const speakerSim = speakerState && speakerState.last_similarity != null
+    ? Number(speakerState.last_similarity).toFixed(2)
+    : null
 
   const speakerStatusText = !speakerAvailable
     ? (speakerModel.error || '声纹模型未就绪')
@@ -260,35 +286,27 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>提示模式</b>
-                <span>
-                  {hintMode === 'fixed'
-                    ? '固定提示字数：你已经重新开口，也会把这一小段读完'
-                    : '随讲停止：重新开口后立刻停止当前提示（当前方案）'}
-                </span>
-              </div>
-              <div className="seg-control">
-                <button
-                  type="button"
-                  className={cx(hintMode === 'resume_stop' && 'is-on')}
-                  onClick={() => updateConfig({ hint_mode: 'resume_stop' })}
-                >
-                  随讲停止
-                </button>
-                <button
-                  type="button"
-                  className={cx(hintMode === 'fixed' && 'is-on')}
-                  onClick={() => updateConfig({ hint_mode: 'fixed' })}
-                >
-                  固定字数
-                </button>
+                <span>{hintModeMeta.desc}</span>
               </div>
             </div>
+            <div className="hint-mode-grid">
+              {HINT_MODE_LIST.map((m) => (
+                <button
+                  type="button"
+                  key={m.id}
+                  className={cx('hint-mode-btn', hintMode === m.id && 'is-on')}
+                  onClick={() => updateConfig({ hint_mode: m.id })}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
 
-            {hintMode === 'fixed' ? (
+            {hintModeMeta.slider ? (
               <div className="sheet-slider-block">
                 <div className="sheet-slider-head">
-                  <b>固定提示字数</b>
-                  <span>{hintChars} 字</span>
+                  <b>{hintModeMeta.sliderTitle}</b>
+                  <span>{hintChars} {hintMode === 'fixed' ? '字' : '词'}</span>
                 </div>
                 <input
                   type="range"
@@ -298,15 +316,18 @@ export default function SettingsSheet({
                   step="1"
                   value={hintChars}
                   onChange={(e) => updateConfig({ hint_chars: Number(e.target.value) })}
-                  aria-label="固定提示字数"
+                  aria-label={hintModeMeta.sliderTitle}
                 />
                 <div className="range-ticks">
-                  <span>4 字 极简</span>
-                  <span>16 字 推荐</span>
-                  <span>30 字 完整</span>
+                  <span>4 极简</span>
+                  <span>16 推荐</span>
+                  <span>30 完整</span>
                 </div>
-                <p className="sheet-hint">每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词计算。即使你重新开口，也会先把这一段读完再停。</p>
+                <p className="sheet-hint">{hintModeMeta.sliderHint}</p>
               </div>
+            ) : null}
+            {hintMode === 'word_by_word' ? (
+              <p className="sheet-hint">每次停顿只提示接下来 2 个单位（中文 2 字 / 英文 2 词）；如果还没接上，下一次提醒会自动往后推进 2 个单位，不会反复念同一个词。重新开口即停止。</p>
             ) : null}
 
             <div className="sheet-row">
@@ -482,9 +503,19 @@ export default function SettingsSheet({
             <div className="sheet-section-title">
               <ShieldCheck size={15} />
               <span>声纹门控</span>
-              <b>{speakerAvailable ? (config.speaker_enabled ? `${speakerThreshold.toFixed(2)}` : '已关闭') : '未就绪'}</b>
+              <b>{speakerAvailable ? (config.speaker_enabled ? `${speakerEffectiveThreshold.toFixed(2)}${speakerLangAdaptive ? ' 自适应' : ''}` : '已关闭') : '未就绪'}</b>
             </div>
             <p className="sheet-hint">{speakerStatusText}</p>
+            {speakerAvailable && config.speaker_enabled && speakerState ? (
+              <div className="speaker-live-status">
+                <span className={cx('speaker-status-pill', speakerState.status === 'verified' && 'is-ok', speakerState.status === 'rejected' && 'is-bad')}>
+                  {speakerStatusLabel || '待机'}
+                </span>
+                <span>当前阈值 <b>{speakerEffectiveThreshold.toFixed(2)}</b>{speakerLangAdaptive ? `（英文自适应 ×0.86，基础 ${speakerThreshold.toFixed(2)}）` : ''}</span>
+                {speakerSim ? <span>最近相似度 <b>{speakerSim}</b></span> : null}
+                {speakerLangAdaptive ? <span className="speaker-adapt-note">擦边相似只视为本半句不确定，不回滚已读进度</span> : null}
+              </div>
+            ) : null}
 
             <div className="sheet-row">
               <div>
@@ -561,6 +592,17 @@ export default function SettingsSheet({
                         disabled={clearingProfile || enrolling}
                       >
                         <Trash2 size={13} /> 清除档案
+                      </button>
+                    ) : null}
+                    {sessionStarted && onRememberSpeaker ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => onRememberSpeaker()}
+                        disabled={enrolling}
+                        title="讲稿语言切换、换麦或嗓音变化导致声纹误拒时，点这里重新采集本场声纹"
+                      >
+                        <ShieldCheck size={13} /> 重新记住我的声音
                       </button>
                     ) : null}
                     {sessionStarted && onResetSpeaker ? (
@@ -687,10 +729,28 @@ export default function SettingsSheet({
                 <div><b>声纹门控</b><span>{speakerAvailable ? (speakerProfile.has_profile ? '预录声纹已就绪' : '3D-Speaker 自动防误录') : '未启用'}</span></div>
               </div>
               <div className="model-cell">
-                <i className={cx('model-dot', semanticModel.available && 'is-ready')} />
-                <div><b>语义兜底</b><span>{semanticModel.available ? 'bge-small-zh 已就绪' : (semanticModel.loading ? '后台加载中…' : '按需启用')}</span></div>
+                <i className={cx('model-dot', (semanticModel.available || semanticModel.multilingual_available) && 'is-ready')} />
+                <div>
+                  <b>语义兜底</b>
+                  <span>
+                    中文 {semanticModel.available ? 'bge-small-zh 就绪' : (semanticModel.loading ? '加载中…' : '按需')}
+                    {' · '}
+                    英文/多语 {semanticModel.multilingual_available ? `${semanticModel.multilingual_model || 'bge-m3'} 就绪` : (semanticModel.multilingual_error ? '暂不可用（字面匹配兜底）' : '按需加载')}
+                  </span>
+                </div>
               </div>
             </div>
+
+            {perfStats ? (
+              <div className="perf-sheet-grid">
+                <div><span>音频→ASR</span><b>{perfStats.last_asr_ms != null ? `${Math.round(perfStats.last_asr_ms)} ms` : '—'}</b></div>
+                <div><span>识别→对齐</span><b>{perfStats.last_align_ms != null ? `${Math.round(perfStats.last_align_ms)} ms` : '—'}</b></div>
+                <div><span>收音→对齐</span><b>{perfStats.last_e2e_ms != null ? `${Math.round(perfStats.last_e2e_ms)} ms` : '—'}</b></div>
+                <div><span>提示→播放</span><b>{perfStats.last_play_ms != null ? `${Math.round(perfStats.last_play_ms)} ms` : '—'}</b></div>
+                <div><span>进程 CPU</span><b>{perfStats.cpu_percent != null ? `${Number(perfStats.cpu_percent).toFixed(0)}%` : '—'}</b></div>
+                <div><span>备路解码 / 音素推进</span><b>{perfStats.alt_decodes || 0} / {perfStats.phonetic_matches || 0}</b></div>
+              </div>
+            ) : null}
 
             <div className="cache-bar">
               <div className="cache-bar-copy">

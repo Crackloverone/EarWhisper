@@ -228,7 +228,12 @@ class SpeakerGate:
         self.verifier = verifier if (verifier is not None and getattr(verifier, "available", False)) else None
         self.available = self.verifier is not None
         self.enabled = bool(enabled and self.available)
-        self.threshold = max(0.15, min(0.75, float(threshold if threshold is not None else settings.speaker_threshold)))
+        self.base_threshold = max(0.15, min(0.75, float(threshold if threshold is not None else settings.speaker_threshold)))
+        self.lang_factor = 1.0
+        self.language = "zh"
+        self.adaptive = False
+        self.soft_ratio = max(0.5, min(0.98, float(getattr(settings, "speaker_soft_ratio", 0.78))))
+        self.threshold = self._compute_threshold()
         self.enroll_seconds = float(enroll_seconds if enroll_seconds is not None else settings.speaker_enroll_seconds)
         self.probe_seconds = float(probe_seconds if probe_seconds is not None else settings.speaker_probe_seconds)
         self.require_script_match = bool(require_script_match)
@@ -252,11 +257,36 @@ class SpeakerGate:
             else:
                 self.status = "waiting_script" if self.require_script_match and not self.script_matched else "enrolling"
 
+    def _compute_threshold(self) -> float:
+        return max(0.15, min(0.75, round(float(self.base_threshold) * float(self.lang_factor), 3)))
+
     def set_threshold(self, threshold: float) -> None:
         try:
-            self.threshold = max(0.15, min(0.75, round(float(threshold), 3)))
+            self.base_threshold = max(0.15, min(0.75, round(float(threshold), 3)))
+            self.threshold = self._compute_threshold()
         except (TypeError, ValueError):
             pass
+
+    def set_language(self, lang: str) -> None:
+        """按稿本语言自适应调整阈值：英文/双语稿用中文声纹模型时适当放宽，减轻口音/语调波动误拒。"""
+        self.language = lang or "zh"
+        if self.language == "zh":
+            self.lang_factor = 1.0
+            self.adaptive = False
+        else:
+            self.lang_factor = max(0.6, min(1.0, float(getattr(settings, "speaker_lang_factor_en", 0.86))))
+            self.adaptive = True
+        self.threshold = self._compute_threshold()
+
+    def remember(self) -> None:
+        """重新记住当前讲者的声音：丢弃旧档案引用，立即从接下来的语音重新自动注册。"""
+        self.reset(use_saved_profile=False)
+        self.script_matched = True
+        self.enroll_buf = []
+        self.enroll_len = 0
+        self.enroll_source = None
+        if self.enabled:
+            self.status = "enrolling"
 
     def mark_script_matched(self) -> None:
         """由会话对齐器通知：已识别到讲者正在读稿本，允许完成自动声纹锁定。"""
@@ -399,6 +429,12 @@ class SpeakerGate:
             self.status = "verified"
             return {"action": "pass", "samples": x, "event": "window_ok", "similarity": self.last_similarity}
 
+        # 擦边相似（阈值*soft_ratio 以上但未达阈值）：不判成别人、不回滚已读进度，只当当前半句不确定
+        soft_cut = self.threshold * self.soft_ratio
+        if sim >= soft_cut and self.status != "rejected":
+            self.status = "verified"
+            return {"action": "pass", "samples": x, "event": "uncertain", "similarity": self.last_similarity}
+
         if self.status == "rejected":
             return {"action": "drop", "samples": np.zeros(0, dtype=np.float32), "event": None, "similarity": self.last_similarity}
         self.status = "rejected"
@@ -423,6 +459,10 @@ class SpeakerGate:
             "script_matched": bool(self.script_matched),
             "has_saved_profile": has_saved,
             "threshold": round(self.threshold, 3),
+            "base_threshold": round(self.base_threshold, 3),
+            "lang_factor": round(self.lang_factor, 3),
+            "adaptive": bool(self.adaptive),
+            "language": self.language,
             "last_similarity": self.last_similarity,
             "rejected_count": int(self.rejected_count),
             "enroll_seconds": round(self.enroll_seconds, 2),

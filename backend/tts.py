@@ -200,6 +200,103 @@ def _apply_whisper_tone(raw: Path, out: Path) -> bool:
         return False
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_ZH_PUNCT = "，。！？；：、（）【】《》“”‘’"
+
+
+def split_bilingual_segments(text: str) -> Optional[list[tuple[str, str]]]:
+    """把句内中英混合文本切成 (语言, 片段) 列表（如“我的课题是 MediaPipe 系统。”），
+    句内只含单一语言时返回 None，走原来的整句合成路径。"""
+    raw = (text or "").strip()
+    if not raw or not _CJK_CHAR_RE.search(raw) or not re.search(r"[A-Za-z]", raw):
+        return None
+    runs: list[tuple[str, str]] = []
+    cur = ""
+    cur_lang: Optional[str] = None
+
+    def flush() -> None:
+        nonlocal cur, cur_lang
+        if cur.strip() and cur_lang is not None:
+            runs.append((cur_lang, cur))
+        cur = ""
+        cur_lang = None
+
+    for ch in raw:
+        if "\u4e00" <= ch <= "\u9fff":
+            lang = "zh"
+        elif ch in _ZH_PUNCT:
+            lang = cur_lang or "zh"
+        elif ch.isascii():
+            if cur_lang is None:
+                lang = "en" if (ch.isalpha() or ch.isdigit()) else None
+            elif cur_lang == "zh":
+                lang = "en" if (ch.isalpha() or ch.isdigit()) else None
+            else:
+                lang = "en"
+        else:
+            lang = None
+        if lang is None:
+            # 空格/中性符号：优先并入当前片段，避免把“用 AI 辅助”切得太碎
+            if cur:
+                cur += ch
+            continue
+        if cur_lang is None:
+            cur_lang = lang
+            cur = ch
+        elif lang == cur_lang:
+            cur += ch
+        else:
+            flush()
+            cur_lang = lang
+            cur = ch
+    flush()
+    merged: list[tuple[str, str]] = []
+    for _lang, seg in runs:
+        seg_s = seg.strip()
+        if not seg_s:
+            continue
+        if not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", seg_s):
+            if merged:
+                merged[-1] = (merged[-1][0], merged[-1][1] + seg_s)
+            continue
+        lang = "zh" if _CJK_CHAR_RE.search(seg_s) else "en"
+        if merged and merged[-1][0] == lang:
+            merged[-1] = (lang, merged[-1][1] + seg_s)
+        else:
+            merged.append((lang, seg_s))
+    if len(merged) < 2:
+        return None
+    out: list[tuple[str, str]] = []
+    for lang, seg in merged:
+        if lang == "zh":
+            s = seg.strip()
+        else:
+            s = seg.strip(" " + _ZH_PUNCT)
+            s = re.sub(r"[\u4e00-\u9fff" + re.escape(_ZH_PUNCT) + r"]", " ", s)
+            s = re.sub(r"\s+", " ", s).strip()
+        if re.search(r"[A-Za-z0-9\u4e00-\u9fff]", s):
+            out.append((lang, s))
+    if len(out) < 2 or not any(l == "zh" for l, _ in out) or not any(l == "en" for l, _ in out):
+        return None
+    return out
+
+
+def _resample_pcm(samples: np.ndarray, sr: int, target_sr: int) -> np.ndarray:
+    if sr == target_sr or samples.size == 0:
+        return samples.astype(np.float32, copy=False)
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+        g = gcd(int(sr), int(target_sr))
+        out = resample_poly(samples, target_sr // g, sr // g)
+        return np.asarray(out, dtype=np.float32)
+    except Exception:
+        n_out = max(1, int(round(samples.size * target_sr / float(sr))))
+        x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
 @dataclass
 class _Job:
     key: str
@@ -679,11 +776,104 @@ class TTSService:
                 except Exception:
                     pass
 
+    # ---------- 句内中英混读：按片段选择中/英音色再拼接为一条耳语音频 ----------
+    def _segment_profile(self, lang: str, base_prof: dict) -> Optional[dict]:
+        if lang == "zh":
+            if base_prof.get("engine") in ("piper", "melo") and base_prof.get("engine") in self._engines:
+                return base_prof
+            for cand in (DEFAULT_VOICE, "xiaoya", "xiaoyu"):
+                p = VOICE_PROFILES.get(cand)
+                if p and p["engine"] in self._engines:
+                    return p
+            for p in VOICE_PROFILES.values():
+                if p["engine"] in ("piper", "melo") and p["engine"] in self._engines:
+                    return p
+            return None
+        # 英文片段：优先英文 Piper（lessac），其次自带英文能力的 MeloTTS
+        if base_prof.get("engine") in ("piper_en", "melo") and base_prof.get("engine") in self._engines:
+            return base_prof
+        for p in VOICE_PROFILES.values():
+            if p["engine"] == "piper_en" and p["engine"] in self._engines:
+                return p
+        for p in VOICE_PROFILES.values():
+            if p["engine"] == "melo" and p["engine"] in self._engines:
+                return p
+        return None
+
+    def _generate_mixed(self, job: _Job, base_prof: dict,
+                        segments: list[tuple[str, str]]) -> Optional[bool]:
+        parts: list[np.ndarray] = []
+        target_sr = 24000
+        for lang, seg_text in segments:
+            prof = self._segment_profile(lang, base_prof)
+            if prof is None:
+                return None
+            eng = self._engines.get(prof["engine"])
+            if eng is None:
+                return None
+            tts_text = sanitize_tts_text(seg_text)
+            if prof["engine"] == "piper_en":
+                try:
+                    tts_text = prepare_english_tts_text(tts_text)
+                except Exception:
+                    pass
+            if not tts_text.strip():
+                continue
+            sid = int(prof.get("speaker_id", 0))
+            factor = self._speed_factor(prof, job.speed)
+            generator = eng.get("tts_spec") if (job.lane == "spec" and eng.get("tts_spec") is not None) else eng["tts"]
+            audio = generator.generate(tts_text, sid=sid, speed=factor)
+            s = np.asarray(audio.samples, dtype=np.float32)
+            sr = int(audio.sample_rate or eng.get("sample_rate") or self._sample_rate or 44100)
+            if s.size == 0:
+                continue
+            if parts:
+                # 片段之间留 60ms 自然停顿，避免中英音色切换处发黏
+                parts.append(np.zeros(int(target_sr * 0.06), dtype=np.float32))
+            parts.append(_resample_pcm(s, sr, target_sr))
+        if not parts:
+            return False
+        samples = np.concatenate(parts).astype(np.float32)
+        peak = float(np.max(np.abs(samples))) or 1.0
+        if peak > 0.999:
+            samples = samples / peak
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+        raw_tmp = job.path.with_name(f"{job.path.stem}.raw.{job.seq}.wav")
+        out_tmp = job.path.with_name(f"{job.path.stem}.out.{job.seq}.wav")
+        try:
+            with wave.open(str(raw_tmp), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(target_sr)
+                wf.writeframes(pcm.tobytes())
+            if _apply_whisper_tone(raw_tmp, out_tmp):
+                os.replace(out_tmp, job.path)
+                return True
+            os.replace(raw_tmp, job.path)
+            raw_tmp = None
+            return True
+        finally:
+            for p in (raw_tmp, out_tmp):
+                if p is None:
+                    continue
+                for f in (p, p.with_suffix(".mix.wav")):
+                    try:
+                        if f.exists():
+                            f.unlink()
+                    except Exception:
+                        pass
+
     def _generate(self, job: _Job) -> bool:
         prof = self._profile(job.voice)
         engine = self._engines.get(prof["engine"])
         if engine is None:
             raise RuntimeError("语音引擎不可用")
+        # 句内中英混读：按片段分别用中文/英文音色合成，再拼成同一条耳语音频
+        segments = split_bilingual_segments(job.text)
+        if segments:
+            mixed = self._generate_mixed(job, prof, segments)
+            if mixed is not None:
+                return bool(mixed)
         sid = int(prof.get("speaker_id", 0))
         generator = engine.get("tts_spec") if (job.lane == "spec" and engine.get("tts_spec") is not None) else engine["tts"]
         tts_text = job.tts_text

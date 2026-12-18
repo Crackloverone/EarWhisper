@@ -47,9 +47,10 @@ class WhisperPlayer {
     return { ...this._options }
   }
 
-  _notify() {
+  _notify(extra = null) {
+    const payload = { id: this.currentId, playing: this._playing, ...(extra || {}) }
     for (const fn of this._listeners) {
-      try { fn({ id: this.currentId, playing: this._playing }) } catch (e) { /* ignore */ }
+      try { fn(payload) } catch (e) { /* ignore */ }
     }
   }
 
@@ -204,6 +205,8 @@ class WhisperPlayer {
         this._notify()
       }
       src.start(0)
+      // 真正的出声时刻（用于统计“触发提示→开始播放”的延迟）
+      this._notify({ event: 'start', at: performance.now() })
       return true
     } catch (e) {
       return false
@@ -236,6 +239,11 @@ class WhisperPlayer {
             this._playing = false
             this._notify()
           }
+        }
+      }
+      audio.onplaying = () => {
+        if (this.audio === audio && token === this._playToken) {
+          this._notify({ event: 'start', at: performance.now() })
         }
       }
       await audio.play()
@@ -300,6 +308,11 @@ class WhisperPlayer {
           this._playing = false
           this._utter = null
           this._notify()
+        }
+      }
+      utter.onstart = () => {
+        if (this._utter === utter) {
+          this._notify({ event: 'start', at: performance.now() })
         }
       }
       this._utter = utter

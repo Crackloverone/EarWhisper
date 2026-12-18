@@ -14,6 +14,111 @@ import numpy as np
 from .config import Settings, settings
 
 
+_VOCAB_CACHE: dict[str, tuple[set[str], set[str]]] = {}
+
+
+def _load_token_vocab(tokens_path: str) -> tuple[set[str], set[str]]:
+    """读取模型 tokens.txt，返回 (全部 token 集合, 可用于热词串的 ASCII 子词集合)。
+
+    热词串里 ASCII 词必须用 tokens.txt 中不带 ▁ 前缀的子词拼出来（sherpa-onnx 的
+    EncodeBase 会把 ▁ 当分隔符处理）；中文按单字（modeling unit）用空格分隔。
+    """
+    cached = _VOCAB_CACHE.get(tokens_path)
+    if cached is not None:
+        return cached
+    all_tokens: set[str] = set()
+    plain_ascii: set[str] = set()
+    try:
+        p = Path(tokens_path)
+        if p.exists():
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                tok = line.rsplit(" ", 1)[0]
+                if not tok:
+                    continue
+                all_tokens.add(tok)
+                if not tok.startswith("▁") and tok and tok.isascii() and tok.isalnum() and len(tok) <= 10:
+                    plain_ascii.add(tok)
+    except Exception:
+        pass
+    _VOCAB_CACHE[tokens_path] = (all_tokens, plain_ascii)
+    return all_tokens, plain_ascii
+
+
+def _tokenize_ascii_word(word: str, plain_ascii: set[str]) -> Optional[list[str]]:
+    s = "".join(ch for ch in word.upper() if ch.isalnum())
+    if not s or not plain_ascii:
+        return None
+    n = len(s)
+    memo: dict[int, Optional[list[str]]] = {}
+
+    def solve(i: int) -> Optional[list[str]]:
+        if i >= n:
+            return []
+        if i in memo:
+            return memo[i]
+        best: Optional[list[str]] = None
+        for j in range(min(n, i + 10), i, -1):
+            piece = s[i:j]
+            if piece in plain_ascii:
+                rest = solve(j)
+                if rest is not None and (best is None or len(rest) + 1 < len(best)):
+                    best = [piece] + rest
+        memo[i] = best
+        return best
+
+    res = solve(0)
+    if res is None and all(ch in plain_ascii for ch in s):
+        res = list(s)
+    return res
+
+
+def encode_hotwords(phrases: list[str], tokens_path: str, max_phrases: int = 48) -> str:
+    """把原词表编码为 sherpa-onnx create_stream(hotwords=...) 字符串。"""
+    all_tokens, plain_ascii = _load_token_vocab(tokens_path)
+    if not all_tokens:
+        return ""
+    out: list[str] = []
+    used: set[str] = set()
+    for raw in phrases or []:
+        term = (raw or "").strip()
+        if not term or len(term) > 16 or term.lower() in used:
+            continue
+        pieces: list[str] = []
+        ok = True
+        i = 0
+        while i < len(term):
+            ch = term[i]
+            if "\u4e00" <= ch <= "\u9fff":
+                if ch in all_tokens:
+                    pieces.append(ch)
+                else:
+                    ok = False
+                    break
+                i += 1
+            elif ch.isalnum() and ch.isascii():
+                j = i
+                while j < len(term) and term[j].isascii() and term[j].isalnum():
+                    j += 1
+                sub = _tokenize_ascii_word(term[i:j], plain_ascii)
+                if not sub:
+                    ok = False
+                    break
+                pieces.extend(sub)
+                i = j
+            else:
+                i += 1
+        if not ok or not pieces or len(pieces) > 18:
+            continue
+        used.add(term.lower())
+        out.append(" ".join(pieces))
+        if len(out) >= max_phrases:
+            break
+    return " / ".join(out)
+
+
 @dataclass
 class EngineInfo:
     asr_ready: bool = False
@@ -134,6 +239,9 @@ class SpeechEngine:
         self.online_bilingual_alt = None
         self._bilingual_checked = False
         self._bilingual_lock = __import__("threading").Lock()
+        self._tokens_paths: dict[str, str] = {}
+        self._tokens_kind: dict[str, str] = {}
+        self._hotword_encode_cache: dict[tuple, str] = {}
         self.offline = None
         self._offline_lock = None
         self.vad: Optional[SileroVAD] = None
@@ -164,20 +272,9 @@ class SpeechEngine:
             if files:
                 try:
                     enc, dec, joi, tok = files
-                    self.online_bilingual = sherpa_onnx.OnlineRecognizer.from_transducer(
-                        tokens=str(tok),
-                        encoder=str(enc),
-                        decoder=str(dec),
-                        joiner=str(joi),
-                        num_threads=max(1, int(self.cfg.asr_bilingual_threads)),
-                        sample_rate=16000,
-                        feature_dim=80,
-                        enable_endpoint_detection=True,
-                        rule1_min_trailing_silence=self.cfg.asr_rule1_silence,
-                        rule2_min_trailing_silence=self.cfg.asr_rule2_silence,
-                        rule3_min_utterance_length=9.0,
-                        provider="cpu",
-                    )
+                    self.online_bilingual = self._from_transducer(enc, dec, joi, tok, int(self.cfg.asr_bilingual_threads))
+                    self._tokens_paths["bilingual"] = str(tok)
+                    self._tokens_kind["bilingual"] = "transducer"
                     self.info.bilingual_ready = True
                     self.info.bilingual_model = "zipformer-bilingual-zh-en-int8"
                     self.info.bilingual_type = "transducer"
@@ -220,6 +317,34 @@ class SpeechEngine:
             if not self.info.bilingual_ready:
                 self.info.error = (self.info.error + "；" if self.info.error else "") + "双语模型均未加载成功"
             return bool(self.online_bilingual is not None)
+
+    def _from_transducer(self, enc, dec, joi, tok, num_threads: int):
+        """主引擎统一用 modified_beam_search + 热词分数（支持 per-stream hotwords 偏置）。"""
+        kw = dict(
+            tokens=str(tok),
+            encoder=str(enc),
+            decoder=str(dec),
+            joiner=str(joi),
+            num_threads=max(1, int(num_threads)),
+            sample_rate=16000,
+            feature_dim=80,
+            enable_endpoint_detection=True,
+            rule1_min_trailing_silence=self.cfg.asr_rule1_silence,
+            rule2_min_trailing_silence=self.cfg.asr_rule2_silence,
+            rule3_min_utterance_length=9.0,
+            provider="cpu",
+        )
+        if getattr(self.cfg, "asr_hotwords_decode", True):
+            try:
+                return self._sherpa.OnlineRecognizer.from_transducer(
+                    decoding_method="modified_beam_search",
+                    max_active_paths=max(1, int(getattr(self.cfg, "asr_beam_size", 4))),
+                    hotwords_score=float(getattr(self.cfg, "asr_hotwords_score", 1.2)),
+                    **kw,
+                )
+            except Exception:
+                pass
+        return self._sherpa.OnlineRecognizer.from_transducer(**kw)
 
     def _load_final_recognizer(self) -> None:
         """加载第二遍离线复核模型（Paraformer-small）。模型缺失时静默跳过。"""
@@ -281,20 +406,9 @@ class SpeechEngine:
                     if not all(p.exists() for p in (enc, dec, joi, tok)):
                         last_err = f"{name} 模型文件不完整"
                         continue
-                    self.online = sherpa_onnx.OnlineRecognizer.from_transducer(
-                        tokens=str(tok),
-                        encoder=str(enc),
-                        decoder=str(dec),
-                        joiner=str(joi),
-                        num_threads=self.cfg.asr_num_threads,
-                        sample_rate=16000,
-                        feature_dim=80,
-                        enable_endpoint_detection=True,
-                        rule1_min_trailing_silence=self.cfg.asr_rule1_silence,
-                        rule2_min_trailing_silence=self.cfg.asr_rule2_silence,
-                        rule3_min_utterance_length=9.0,
-                        provider="cpu",
-                    )
+                    self.online = self._from_transducer(enc, dec, joi, tok, self.cfg.asr_num_threads)
+                    self._tokens_paths["zh"] = str(tok)
+                    self._tokens_kind["zh"] = "transducer"
                     self.info.asr_model = name
                     self.info.asr_type = kind
                     loaded = True
@@ -326,6 +440,7 @@ class SpeechEngine:
                         )
                         self.info.asr_model = "streaming-paraformer-bilingual"
                         self.info.asr_type = "paraformer"
+                        self._tokens_kind["zh"] = "paraformer"
                         loaded = True
             except Exception as exc:
                 last_err = f"paraformer 加载失败：{exc}"
@@ -359,12 +474,36 @@ class SpeechEngine:
                 return self.online_bilingual
         return self.online
 
+    def encode_hotwords(self, phrases: list[str], lang: str = "zh") -> str:
+        """把稿本热词原词表编码成模型可直接使用的 hotwords 字符串（缓存）。"""
+        if not phrases or not getattr(self.cfg, "asr_hotwords_decode", True):
+            return ""
+        key_lang = "bilingual" if lang == "bilingual" else "zh"
+        tok_path = self._tokens_paths.get(key_lang, "")
+        if not tok_path or self._tokens_kind.get(key_lang) != "transducer":
+            return ""
+        cache_key = (tok_path, tuple(phrases))
+        cached = self._hotword_encode_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        encoded = encode_hotwords(phrases, tok_path)
+        if len(self._hotword_encode_cache) > 24:
+            self._hotword_encode_cache.clear()
+        self._hotword_encode_cache[cache_key] = encoded
+        return encoded
+
     def new_stream(self, hotwords: Optional[str] = None, lang: str = "zh"):
         rec = self._rec_for(lang)
         if rec is None:
             return None
-        # 注：贪心解码的流式模型对 hotwords 参数要求 modified_beam_search，容易报错；
-        # 会话级热词由 backend/hotwords.py 在转写后按稿本纠错，效果等价且零额外延迟。
+        if hotwords and getattr(self.cfg, "asr_hotwords_decode", True):
+            # 仅主引擎（transducer + modified_beam_search）支持解码期热词偏置
+            kind = "bilingual" if lang == "bilingual" else "zh"
+            if self._tokens_kind.get(kind) == "transducer" and rec is self._rec_for(lang):
+                try:
+                    return rec.create_stream(hotwords=hotwords)
+                except Exception:
+                    pass
         return rec.create_stream()
 
     def new_alt_stream(self):
@@ -373,17 +512,29 @@ class SpeechEngine:
             return None
         return self.online_bilingual_alt.create_stream()
 
-    def accept_and_decode_alt(self, stream, samples: np.ndarray) -> Optional[str]:
+    def accept_alt_waveform(self, stream, samples: np.ndarray) -> None:
+        """只把音频塞进备路缓冲，不解码（双引擎按需解码，省 CPU）。"""
         if self.online_bilingual_alt is None or stream is None:
-            return None
+            return
         if len(samples) > 0:
             stream.accept_waveform(16000, samples.astype(np.float32, copy=False))
-        while self.online_bilingual_alt.is_ready(stream):
-            self.online_bilingual_alt.decode_stream(stream)
+
+    def decode_alt_stream(self, stream) -> Optional[str]:
+        """把备路已缓冲但未解码的帧解码完并返回当前结果。"""
+        if self.online_bilingual_alt is None or stream is None:
+            return None
         try:
+            while self.online_bilingual_alt.is_ready(stream):
+                self.online_bilingual_alt.decode_stream(stream)
             return self.online_bilingual_alt.get_result(stream) or ""
         except Exception:
             return ""
+
+    def accept_and_decode_alt(self, stream, samples: np.ndarray) -> Optional[str]:
+        if self.online_bilingual_alt is None or stream is None:
+            return None
+        self.accept_alt_waveform(stream, samples)
+        return self.decode_alt_stream(stream)
 
     def reset_stream_alt(self, stream) -> None:
         if self.online_bilingual_alt is None or stream is None:
