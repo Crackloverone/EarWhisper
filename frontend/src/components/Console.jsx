@@ -1086,11 +1086,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <button type="button" className="icon-btn top-mobile-btn top-mobile-ear" onClick={() => setDrawer('ear')} aria-label="打开耳返提示">
             <Headphones size={18} />
           </button>
-          <button type="button" className="icon-btn top-shortcut-btn" onClick={() => setShortcutsOpen(true)} title="快捷键（按 ? 查看）" aria-label="快捷键">
+          <button type="button" className="icon-btn top-shortcut-btn has-kbd" onClick={() => setShortcutsOpen(true)} title="快捷键（按 ? 查看）" aria-label="快捷键">
             <Keyboard size={18} />
+            <kbd className="icon-kbd">?</kbd>
           </button>
-          <button type="button" className="icon-btn" onClick={() => setSettingsOpen(true)} title="设置（Ctrl/⌘ + ,）" aria-label="设置">
+          <button type="button" className="icon-btn has-kbd" onClick={() => setSettingsOpen(true)} title="设置（Ctrl/⌘ + ,）" aria-label="设置">
             <Settings size={18} />
+            <kbd className="icon-kbd icon-kbd-wide">Ctrl,</kbd>
           </button>
           <button type="button" className="btn btn-sm btn-ghost top-library" onClick={onBackToLibrary} title="返回稿本库">
             <Library size={15} /> 稿本库
@@ -1639,6 +1641,7 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
             <button type="button" className={cx('whisper-replay', playing && 'is-playing')} onClick={onReplay}>
               {playing ? <AudioLines size={14} /> : <Play size={14} />}
               {playing ? '正在播放…' : '重播这一句'}
+              <kbd className="btn-kbd btn-kbd-inline">P</kbd>
             </button>
             <span className="whisper-timing">
               {last.compute_ms != null ? `生成+合成 ${last.compute_ms} ms` : ''}
@@ -1792,12 +1795,14 @@ function ControlDock({
   return (
     <section className="control-dock">
       <div className="dock-primary">
-        <button type="button" className={cx('btn btn-lg dock-main', primary.cls)} onClick={primary.onClick} disabled={primaryDisabled}>
+        <button type="button" className={cx('btn btn-lg dock-main', primary.cls)} onClick={primary.onClick} disabled={primaryDisabled} title="快捷键：空格">
           {primary.icon} {primary.label}
+          <kbd className="btn-kbd btn-kbd-inline">空格</kbd>
         </button>
         {(active || paused) ? (
-          <button type="button" className="btn btn-ghost dock-end" onClick={onStop} title="结束本次提词并查看总结">
+          <button type="button" className="btn btn-ghost dock-end" onClick={onStop} title="结束本次提词并查看总结（Ctrl/⌘ + Enter）">
             <Square size={13} /> 结束
+            <kbd className="btn-kbd btn-kbd-inline">Ctrl↵</kbd>
           </button>
         ) : null}
       </div>
@@ -1840,14 +1845,17 @@ function ControlDock({
         >
           <Hand size={16} />
           <span>{session.holding ? '已停一下' : '我自己停一下'}</span>
+          <kbd className="btn-kbd btn-kbd-corner">H</kbd>
         </button>
         <button type="button" className="dock-tool" onClick={onSkip} disabled={!active} title="跳到下一句（也可以直接说「跳过」，快捷键 S）">
           <SkipForward size={16} />
           <span>跳过</span>
+          <kbd className="btn-kbd btn-kbd-corner">S</kbd>
         </button>
         <button type="button" className="dock-tool" onClick={onRestart} disabled={!active} title="回到当前句开头重讲（也可以直接说「重来」，快捷键 R）">
           <RotateCcw size={16} />
           <span>重来</span>
+          <kbd className="btn-kbd btn-kbd-corner">R</kbd>
         </button>
       </div>
     </section>

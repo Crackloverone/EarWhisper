@@ -3757,3 +3757,74 @@
   .shortcut-foot { padding: 10px 18px 14px; flex-direction: column; align-items: stretch; }
   .shortcut-foot .btn { width: 100%; }
 }
+
+/* ===== 按钮内快捷键标识 ===== */
+.btn-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid rgba(23, 22, 18, 0.18);
+  background: rgba(23, 22, 18, 0.06);
+  color: inherit;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: nowrap;
+  opacity: 0.78;
+  pointer-events: none;
+  vertical-align: middle;
+}
+.btn-kbd-inline { margin-left: 6px; flex: none; }
+.dock-main .btn-kbd {
+  border-color: rgba(255, 255, 255, 0.4);
+  background: rgba(255, 255, 255, 0.18);
+  opacity: 0.92;
+}
+.dock-end .btn-kbd { height: 16px; font-size: 9.5px; padding: 0 4px; margin-left: 4px; }
+.dock-tool { position: relative; }
+.btn-kbd-corner {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  height: 15px;
+  min-width: 15px;
+  padding: 0 3px;
+  font-size: 9px;
+  opacity: 0.65;
+}
+.icon-btn.has-kbd { position: relative; overflow: visible; }
+.icon-kbd {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+  min-width: 14px;
+  padding: 0 3px;
+  border-radius: 5px;
+  border: 1px solid rgba(23, 22, 18, 0.16);
+  background: #fffdf9;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 2;
+}
+.icon-kbd-wide { font-size: 8px; }
+@media (max-width: 640px) {
+  .icon-kbd { display: none; }
+  .btn-kbd-corner { top: 2px; right: 3px; height: 13px; min-width: 13px; font-size: 8px; }
+  .dock-main .btn-kbd { height: 16px; font-size: 9.5px; padding: 0 4px; }
+}
