@@ -368,6 +368,90 @@ class LLMService:
             target_cue=target_cue.index,
         )
 
+    async def judge_cue_completion(self, current_sentence: str, spoken_text: str, provider: str = "auto",
+                                   timeout_ms: int = 5000) -> dict:
+        """Ask the configured chat model whether the spoken text expresses the current cue's meaning."""
+        use_api = provider == "api" or (provider == "auto" and not self.ollama_ok and self.api_ok)
+        if provider == "ollama" and not self.ollama_ok:
+            raise RuntimeError("Ollama 当前不可用")
+        if provider == "api" and not self.api_ok:
+            raise RuntimeError("兼容 API 尚未配置")
+        if not self.ollama_ok and not self.api_ok:
+            raise RuntimeError("没有可用的 LLM，请检查 Ollama 或 API 配置")
+        if provider not in ("auto", "ollama", "api"):
+            raise ValueError("未知的模型提供方")
+
+        system_prompt = (
+            "你负责判断演讲者是否已经表达完稿件当前句的核心意思。"
+            "比较两句话实际表达的命题、对象、关键细节和结果；按文本内容判断，不预设任何题材类别的专用规则。"
+            "只有口语覆盖当前句的核心意思，且没有遗漏或改变会影响意思的关键信息时才 completed=true。"
+            "仅主题相近、信息不足、只讲了一部分，或关键细节/结果不同，一律 completed=false。"
+            "reason 必须指出两句具体意思是否一致；若有差异，要明确指出差异。"
+            "只返回 JSON：{\"completed\":true或false,\"reason\":\"简短中文理由\"}。"
+        )
+        user_prompt = f"稿件当前句：{current_sentence.strip()}\n讲者实际说法：{spoken_text.strip()}"
+        t0 = time.perf_counter()
+        timeout_s = max(0.5, min(30.0, timeout_ms / 1000.0))
+        call = self._call_judge_api(system_prompt, user_prompt) if use_api else self._call_judge_ollama(system_prompt, user_prompt)
+        raw, model_name, used_provider = await _await_with_timeout(call, timeout_s)
+        match = re.search(r"\{[\s\S]*?\}", raw)
+        if not match:
+            raise RuntimeError("模型没有返回可解析的 JSON 判定")
+        import json
+        try:
+            parsed = json.loads(match.group(0))
+        except Exception as exc:
+            raise RuntimeError("模型返回的 JSON 格式无效") from exc
+        decision = parsed.get("completed")
+        if not isinstance(decision, bool):
+            raise RuntimeError("模型没有返回 completed 布尔值")
+        reason = str(parsed.get("reason") or "").strip()[:240]
+        return {
+            "completed": decision,
+            "reason": reason,
+            "provider": used_provider,
+            "model": model_name,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+        }
+
+    async def _call_judge_ollama(self, system_prompt: str, user_prompt: str) -> tuple[str, str, str]:
+        client = self._get_client()
+        payload = {
+            "model": self.ollama_model,
+            "stream": False,
+            "keep_alive": "30m",
+            "format": "json",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {"temperature": 0.0, "num_predict": 120, "num_ctx": 1024},
+        }
+        response = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
+        response.raise_for_status()
+        data = response.json()
+        return (data.get("message") or {}).get("content", ""), self.ollama_model, "ollama"
+
+    async def _call_judge_api(self, system_prompt: str, user_prompt: str) -> tuple[str, str, str]:
+        client = self._get_client()
+        base = settings.openai_base_url.rstrip("/")
+        url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        payload = {
+            "model": settings.openai_model,
+            "temperature": 0.0,
+            "max_tokens": 160,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        response = await client.post(url, json=payload, headers={"Authorization": f"Bearer {settings.openai_api_key}"})
+        response.raise_for_status()
+        data = response.json()
+        content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        return content, settings.openai_model, "api"
+
     async def _call_ollama(self, user_prompt: str, english: bool = False) -> tuple[str, str, str]:
         client = self._get_client()
         prompt = SYSTEM_PROMPT_EN if english else SYSTEM_PROMPT

@@ -492,6 +492,10 @@ def test_semantic_rephrase_completes_current_cue():
             allowed = set(cue_indices)
             return [(idx, score) for idx, score in self.cue_scores if idx in allowed]
 
+    class FakeNli:
+        def score_pair(self, premise, hypothesis):
+            return {"probabilities": {"entailment": 0.95, "neutral": 0.03, "contradiction": 0.02}}
+
     async def scene():
         script = sample_script()
         fake = FakeSemantic()
@@ -499,12 +503,12 @@ def test_semantic_rephrase_completes_current_cue():
         async def send(message):
             events.append(message)
         session = CoachSession(script, send, DummyEngine(), DummyTTS(), DummyLLM(),
-                               {"voice": "xiaoyu", "llm_mode": "script"}, semantic=fake)
+                               {"voice": "xiaoyu", "llm_mode": "script"}, semantic=fake, nli=FakeNli())
         session.started = True
         session.started_at = session._now()
         session.last_progress_at = session._now()
         session.aligner.seek_cue(2, 6)
-        fake.cue_scores = [(2, 0.70), (3, 0.55), (4, 0.40)]
+        fake.cue_scores = [(2, 0.80), (3, 0.55), (4, 0.40)]
         old_pos = session.aligner.pos
         try:
             await session._run_semantic_fallback(
@@ -514,7 +518,7 @@ def test_semantic_rephrase_completes_current_cue():
             assert session.stats["semantic_jumps"] == 1
             aligned = [m for m in events if m.get("type") == "align"][-1]
             assert aligned["source"] == "asr-semantic-complete"
-            assert aligned["confidence"] == 0.70
+            assert aligned["confidence"] == 0.80
         finally:
             session.close()
 
@@ -539,14 +543,18 @@ def test_semantic_rephrase_completion_respects_confidence_and_progress(monkeypat
             allowed = set(cue_indices)
             return [(idx, score) for idx, score in self.cue_scores if idx in allowed]
 
-    async def check_case(cue_index, offset, cue_scores, semantic_enabled=True):
+    async def check_case(cue_index, offset, cue_scores, nli_score=0.95, semantic_enabled=True, config=None):
         script = sample_script()
         events = []
         async def send(message):
             events.append(message)
         matcher = FakeSemantic(cue_scores)
+        class FakeNli:
+            def score_pair(self, premise, hypothesis):
+                return {"probabilities": {"entailment": nli_score, "neutral": 1 - nli_score, "contradiction": 0.0}}
+        merged_config = {"voice": "xiaoyu", "llm_mode": "script", **(config or {})}
         session = CoachSession(script, send, DummyEngine(), DummyTTS(), DummyLLM(),
-                               {"voice": "xiaoyu", "llm_mode": "script"}, semantic=matcher)
+                               merged_config, semantic=matcher, nli=FakeNli())
         session.started = True
         session.started_at = session._now()
         session.last_progress_at = session._now()
@@ -562,10 +570,13 @@ def test_semantic_rephrase_completion_respects_confidence_and_progress(monkeypat
             session.close()
 
     async def scene():
-        assert await check_case(2, 6, [(2, 0.61), (3, 0.50)]) == (2, 0)
-        assert await check_case(2, 6, [(2, 0.70), (3, 0.65)]) == (2, 0)
+        assert await check_case(2, 6, [(2, 0.71), (3, 0.50)]) == (2, 0)
+        assert await check_case(2, 6, [(2, 0.80), (3, 0.75)]) == (2, 0)
         assert await check_case(2, 5, [(2, 0.90), (3, 0.50)]) == (2, 0)
         assert await check_case(2, 6, [(2, 0.90), (3, 0.50)], semantic_enabled=False) == (2, 0)
+        assert await check_case(2, 6, [(2, 0.90), (3, 0.50)], nli_score=0.89) == (2, 0)
+        assert await check_case(2, 6, [(2, 0.71), (3, 0.50)], nli_score=0.99,
+                                config={"semantic_bge_threshold": 0.70, "semantic_nli_threshold": 0.98}) == (3, 1)
         assert await check_case(9, 6, [(9, 0.90)]) == (9, 0)
 
     run(scene())

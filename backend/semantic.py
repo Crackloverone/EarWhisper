@@ -153,6 +153,17 @@ class SemanticMatcher:
                 scored.append((idx, float(vecs[idx] @ q)))
         return scored
 
+    def score_texts(self, query: str, candidates: list[str]) -> list[float]:
+        """Score arbitrary candidate texts against one query using the loaded embedding model."""
+        query = (query or "").strip()
+        candidates = [(text or "").strip() for text in candidates]
+        if len(query) < 2 or not candidates or any(len(text) < 2 for text in candidates):
+            return []
+        vectors = self._encode([query, *candidates])
+        if vectors is None:
+            return []
+        return [float(vectors[index + 1] @ vectors[0]) for index in range(len(candidates))]
+
 
 _semantic_singleton: Optional[SemanticMatcher] = None
 _semantic_lock = threading.Lock()

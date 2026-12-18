@@ -207,6 +207,8 @@ export default function SettingsSheet({
   const hintMode = config.hint_mode === 'fixed' ? 'fixed' : 'resume_stop'
   const hintChars = Math.max(4, Math.min(30, Math.round(Number(config.hint_chars) || 16)))
   const speakerThreshold = Number(config.speaker_threshold) || 0.36
+  const semanticBgeThreshold = Number(config.semantic_bge_threshold ?? 0.72)
+  const semanticNliThreshold = Number(config.semantic_nli_threshold ?? 0.90)
   const volumePct = Math.round((Number(uiPrefs.whisperVolume) || 0.85) * 100)
   const llmPrewarmed = ollama.prewarmed && !ollama.warming
 
@@ -475,6 +477,24 @@ export default function SettingsSheet({
                   ))}
                 </select>
               </label>
+            </div>
+          </section>
+
+          <section className="sheet-section">
+            <div className="sheet-section-title">
+              <Sparkles size={15} />
+              <span>当前句完成判断</span>
+            </div>
+            <p className="sheet-hint">仅当字面对齐停滞、当前句已有进度时，BGE 相似度与 NLI 蕴含分数都达到门槛才自动接到下一句。较高门槛更谨慎，也会漏掉部分改述。</p>
+            <div className="sheet-slider-block">
+              <div className="sheet-slider-head"><b>BGE 相似度门槛</b><span>{semanticBgeThreshold.toFixed(2)}</span></div>
+              <input type="range" className="range range-orange" min="0.50" max="0.99" step="0.01" value={semanticBgeThreshold} onChange={(e) => updateConfig({ semantic_bge_threshold: Number(e.target.value) })} aria-label="当前句完成 BGE 相似度门槛" />
+              <div className="range-ticks"><span>0.50 宽松</span><span>0.72 默认</span><span>0.99 严格</span></div>
+            </div>
+            <div className="sheet-slider-block">
+              <div className="sheet-slider-head"><b>NLI 蕴含门槛</b><span>{semanticNliThreshold.toFixed(2)}</span></div>
+              <input type="range" className="range range-orange" min="0.50" max="0.99" step="0.01" value={semanticNliThreshold} onChange={(e) => updateConfig({ semantic_nli_threshold: Number(e.target.value) })} aria-label="当前句完成 NLI 蕴含门槛" />
+              <div className="range-ticks"><span>0.50 宽松</span><span>0.90 默认</span><span>0.99 严格</span></div>
             </div>
           </section>
 

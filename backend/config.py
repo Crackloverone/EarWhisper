@@ -134,6 +134,8 @@ class Settings:
         str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "bge-small-zh-v1.5"),
     )))
     semantic_threshold: float = field(default_factory=lambda: _env_float("EAR_SEMANTIC_THRESHOLD", 0.62))
+    semantic_completion_bge_threshold: float = field(default_factory=lambda: _env_float("EAR_SEMANTIC_COMPLETION_BGE_THRESHOLD", 0.72))
+    semantic_completion_nli_threshold: float = field(default_factory=lambda: _env_float("EAR_SEMANTIC_COMPLETION_NLI_THRESHOLD", 0.90))
     # 声纹门控：开局自动记录讲者声纹，非讲者声音不进入 ASR/对齐
     speaker_enabled: bool = field(default_factory=lambda: os.getenv("EAR_SPEAKER_ENABLED", "1") not in ("0", "false", "False"))
     speaker_model: Path = field(default_factory=lambda: Path(os.getenv(

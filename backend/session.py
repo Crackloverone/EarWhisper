@@ -19,6 +19,7 @@ from .asr import SileroVAD, SpeechEngine
 from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
 from .hotwords import build_hotword_bias
 from .llm import Hint, LLMService
+from .nli import NliMatcher
 from .script_model import ScriptModel, normalize_for_script, normalize_text
 from .lang import detect_script_language, detect_text_language, is_english_dominant
 from .semantic import SemanticMatcher
@@ -125,6 +126,7 @@ class CoachSession:
         llm: LLMService,
         config: Optional[dict] = None,
         semantic: Optional[SemanticMatcher] = None,
+        nli: Optional[NliMatcher] = None,
         speaker: Optional[SpeakerVerifier] = None,
     ):
         self.id = uuid.uuid4().hex[:12]
@@ -137,6 +139,7 @@ class CoachSession:
         self.tts = tts
         self.llm = llm
         self.semantic = semantic
+        self.nli = nli
         self.speaker = speaker
         self._speaker_snapshot: Optional[dict] = None
         self.closed = False
@@ -158,6 +161,8 @@ class CoachSession:
             "hint_chars": max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, int(settings.default_hint_chars))),
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
+            "semantic_bge_threshold": float(settings.semantic_completion_bge_threshold),
+            "semantic_nli_threshold": float(settings.semantic_completion_nli_threshold),
         }
         self.speaker_gate: Optional[SpeakerGate] = (
             SpeakerGate(
@@ -283,6 +288,12 @@ class CoachSession:
                     self.speaker_gate.set_threshold(th)
             except (TypeError, ValueError):
                 pass
+        for key in ("semantic_bge_threshold", "semantic_nli_threshold"):
+            if key in data:
+                try:
+                    cfg[key] = max(0.50, min(0.99, round(float(data[key]), 2)))
+                except (TypeError, ValueError):
+                    pass
 
     async def set_config(self, data: dict) -> None:
         prev_voice = self.config.get("voice")
@@ -1161,7 +1172,24 @@ class CoachSession:
                     selected = {int(idx): float(score) for idx, score in cue_scores}
                     current_score = selected.get(old_cue, 0.0)
                     next_score = max((selected.get(idx, 0.0) for idx in nearby if idx > old_cue), default=0.0)
-                    if current_score >= threshold and current_score - next_score >= 0.08:
+                    bge_completion_threshold = float(self.config.get("semantic_bge_threshold", 0.72))
+                    nli_completion_threshold = float(self.config.get("semantic_nli_threshold", 0.90))
+                    if (self.nli is not None and current_score >= bge_completion_threshold
+                            and current_score - next_score >= 0.08):
+                        try:
+                            nli_result = await asyncio.to_thread(
+                                self.nli.score_pair, self.script.cues[old_cue].text, query
+                            )
+                            nli_entailment = float(nli_result.get("probabilities", {}).get("entailment", 0.0))
+                        except Exception:
+                            nli_entailment = 0.0
+                        if nli_entailment < nli_completion_threshold:
+                            nli_entailment = 0.0
+                    else:
+                        nli_entailment = 0.0
+                    if (self.nli is not None and current_score >= bge_completion_threshold
+                            and current_score - next_score >= 0.08
+                            and nli_entailment >= nli_completion_threshold):
                         target_idx = old_cue + 1
                         res = self.aligner.seek_cue(target_idx, 0)
                         res.delta = res.pos - old_pos

@@ -33,7 +33,7 @@ function readFileAsText(file) {
   })
 }
 
-export default function Studio({ sampleId, onHome }) {
+export default function Studio({ sampleId, onHome, onSemanticLab }) {
   const [scripts, setScripts] = useState([])
   const [samples, setSamples] = useState([])
   const [booting, setBooting] = useState(true)
@@ -161,6 +161,7 @@ export default function Studio({ sampleId, onHome }) {
         <Brand onClick={onHome} />
         <div className="picker-nav-right">
           <span className="picker-nav-note">本地离线运行 · 不用注册</span>
+          {onSemanticLab && <button type="button" className="btn btn-quiet btn-sm" onClick={onSemanticLab}>语义实验室</button>}
           <button type="button" className="btn btn-quiet btn-sm" onClick={onHome}>
             <ArrowLeft size={15} /> 返回介绍
           </button>

@@ -25,6 +25,8 @@ const DEFAULT_CONFIG = {
   hint_chars: 16,
   speaker_enabled: true,
   speaker_threshold: 0.36,
+  semantic_bge_threshold: 0.72,
+  semantic_nli_threshold: 0.90,
 }
 
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
@@ -42,6 +44,8 @@ function pickServerConfig(c) {
     hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 4, 30),
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
+    semantic_bge_threshold: clamp(Number(c.semantic_bge_threshold ?? 0.72), 0.5, 0.99),
+    semantic_nli_threshold: clamp(Number(c.semantic_nli_threshold ?? 0.90), 0.5, 0.99),
   }
 }
 
@@ -59,6 +63,8 @@ function loadConfig() {
       hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 4, 30),
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
+      semantic_bge_threshold: clamp(Number(obj.semantic_bge_threshold ?? DEFAULT_CONFIG.semantic_bge_threshold), 0.5, 0.99),
+      semantic_nli_threshold: clamp(Number(obj.semantic_nli_threshold ?? DEFAULT_CONFIG.semantic_nli_threshold), 0.5, 0.99),
     }
   } catch (e) {
     return { ...DEFAULT_CONFIG }

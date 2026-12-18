@@ -281,7 +281,7 @@ function HeroVisual({ onTryWhisper, previewing }) {
   )
 }
 
-export default function Landing({ onOpenStudio, onTrySample }) {
+export default function Landing({ onOpenStudio, onTrySample, onOpenSemanticLab }) {
   const [previewing, setPreviewing] = useState(false)
   const audioRef = useRef(null)
 
@@ -328,6 +328,7 @@ export default function Landing({ onOpenStudio, onTrySample }) {
         </nav>
         <div className="site-actions">
           <span className="offline-chip"><i />本地离线可用</span>
+          <button type="button" className="nav-cta nav-cta-lab" onClick={onOpenSemanticLab}>语义实验室</button>
           <button type="button" className="nav-cta" onClick={openStudio}>
             打开提词台 <ArrowUpRight size={16} />
           </button>

@@ -51,6 +51,8 @@ export const api = {
     return parseResponse(res)
   },
   refreshLlm: () => request('/api/llm/refresh', { method: 'POST' }),
+  scoreSemanticLab: (payload) => request('/api/semantic-lab/score', { method: 'POST', body: JSON.stringify(payload) }),
+  judgeSemanticLab: (payload) => request('/api/semantic-lab/judge', { method: 'POST', body: JSON.stringify(payload) }),
 }
 
 export function wsUrl(scriptId) {

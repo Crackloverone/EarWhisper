@@ -22,6 +22,7 @@ from .config import VOICE_PROFILES, settings
 from .hotwords import build_hotword_bias
 from .lang import is_english_dominant
 from .llm import get_llm
+from .nli import get_nli
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
 from .speaker import get_speaker
@@ -50,6 +51,19 @@ class PrewarmBody(BaseModel):
     speed: int = 0
 
 
+class SemanticLabBody(BaseModel):
+    current_sentence: str = Field(min_length=2, max_length=500)
+    spoken_text: str = Field(min_length=2, max_length=500)
+    next_sentences: list[str] = Field(default_factory=list, max_length=3)
+
+
+class SemanticLabJudgeBody(BaseModel):
+    current_sentence: str = Field(min_length=2, max_length=500)
+    spoken_text: str = Field(min_length=2, max_length=500)
+    provider: str = Field(default="auto", pattern="^(auto|ollama|api)$")
+    timeout_ms: int = Field(default=5000, ge=500, le=30000)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.store = ScriptStore()
@@ -57,17 +71,25 @@ async def lifespan(app: FastAPI):
     app.state.tts = get_tts()
     app.state.llm = get_llm()
     app.state.semantic = get_semantic() if settings.semantic_enabled else None
+    app.state.nli = get_nli()
     app.state.speaker = get_speaker() if settings.speaker_enabled else None
     app.state.started_at = time.time()
     try:
         await app.state.llm.startup()
     except Exception:
         pass
-    if app.state.semantic is not None:
+    def _warm_text_models():
+        if app.state.semantic is not None:
+            try:
+                app.state.semantic.ensure_loaded()
+            except Exception:
+                pass
         try:
-            threading.Thread(target=app.state.semantic.ensure_loaded, daemon=True, name="semantic-load").start()
+            app.state.nli.ensure_loaded()
         except Exception:
             pass
+
+    threading.Thread(target=_warm_text_models, daemon=True, name="text-models-load").start()
 
     # 预热 TTS 工作进程（主声道 + 并行保底声道各自独立预热一条，不阻塞启动）
     def _warm_tts():
@@ -213,6 +235,7 @@ async def health():
             },
             "llm": llm.status(),
             "semantic": (app.state.semantic.status() if getattr(app.state, "semantic", None) is not None else {"enabled": False}),
+            "nli": (app.state.nli.status() if getattr(app.state, "nli", None) is not None else {"available": False}),
             "speaker": (app.state.speaker.status() if getattr(app.state, "speaker", None) is not None else {"enabled": False, "available": False}),
             "features": {
                 "second_pass_asr": bool(settings.asr_second_pass),
@@ -252,6 +275,57 @@ async def health():
 @app.get("/api/samples")
 async def samples():
     return {"samples": sample_list()}
+
+
+@app.post("/api/semantic-lab/score")
+async def semantic_lab_score(body: SemanticLabBody):
+    matcher = getattr(app.state, "semantic", None)
+    if matcher is None or not settings.semantic_enabled:
+        raise HTTPException(status_code=503, detail="语义判断功能未启用")
+    candidates = [body.current_sentence.strip(), *(text.strip() for text in body.next_sentences if text.strip())]
+    if any(len(text) < 2 for text in candidates):
+        raise HTTPException(status_code=400, detail="每个候选句至少需要 2 个字符")
+    started = time.perf_counter()
+    try:
+        scores = await asyncio.to_thread(matcher.score_texts, body.spoken_text.strip(), candidates)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"语义模型计算失败：{exc}") from exc
+    if len(scores) != len(candidates):
+        status = matcher.status() if hasattr(matcher, "status") else {}
+        raise HTTPException(status_code=503, detail=status.get("error") or "语义模型尚未就绪")
+    nli = getattr(app.state, "nli", None)
+    nli_result = None
+    nli_error = ""
+    if nli is not None:
+        try:
+            nli_result = await asyncio.to_thread(
+                nli.score_pair, body.current_sentence.strip(), body.spoken_text.strip()
+            )
+        except Exception as exc:
+            nli_error = str(exc)
+    return {
+        "scores": [{"role": "current" if index == 0 else "next", "text": text, "score": round(float(scores[index]), 4)}
+                   for index, text in enumerate(candidates)],
+        "nli": nli_result,
+        "nli_error": nli_error,
+        "latency_ms": round((time.perf_counter() - started) * 1000),
+        "model": matcher.status().get("model", "local semantic model") if hasattr(matcher, "status") else "local semantic model",
+    }
+
+
+@app.post("/api/semantic-lab/judge")
+async def semantic_lab_judge(body: SemanticLabJudgeBody):
+    llm = getattr(app.state, "llm", None)
+    if llm is None:
+        raise HTTPException(status_code=503, detail="LLM 服务不可用")
+    try:
+        return await llm.judge_cue_completion(
+            body.current_sentence, body.spoken_text, body.provider, body.timeout_ms
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="LLM 判断超时，请提高超时预算或使用更快的模型") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/llm/refresh")
@@ -457,6 +531,7 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         tts=app.state.tts,
         llm=app.state.llm,
         semantic=getattr(app.state, "semantic", None),
+        nli=getattr(app.state, "nli", None),
         speaker=getattr(app.state, "speaker", None),
     )
     session.start_ticker()

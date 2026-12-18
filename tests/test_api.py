@@ -44,6 +44,72 @@ def test_health_shape(client):
     assert data["commands"][0]["label"] == "跳过"
 
 
+def test_semantic_lab_scores_current_and_next_sentence(client):
+    class FakeSemantic:
+        def score_texts(self, query, candidates):
+            assert query == "突然卡壳"
+            assert candidates == ["突然大脑一片空白。", "接下来介绍系统设计。"]
+            return [0.73, 0.51]
+
+        def status(self):
+            return {"model": "fake-bge"}
+
+    class FakeNli:
+        def score_pair(self, premise, hypothesis):
+            assert premise == "突然大脑一片空白。"
+            assert hypothesis == "突然卡壳"
+            return {
+                "label": "entailment",
+                "probabilities": {"contradiction": 0.02, "neutral": 0.18, "entailment": 0.80},
+                "latency_ms": 14,
+                "model": "fake-nli",
+                "direction": "前提蕴含假设",
+            }
+
+    app.state.semantic = FakeSemantic()
+    app.state.nli = FakeNli()
+    response = client.post("/api/semantic-lab/score", json={
+        "current_sentence": "突然大脑一片空白。",
+        "spoken_text": "突然卡壳",
+        "next_sentences": ["接下来介绍系统设计。"],
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert [row["score"] for row in data["scores"]] == [0.73, 0.51]
+    assert [row["role"] for row in data["scores"]] == ["current", "next"]
+    assert data["model"] == "fake-bge"
+    assert data["nli"]["probabilities"]["entailment"] == 0.8
+    assert data["nli"]["label"] == "entailment"
+
+
+def test_semantic_lab_rejects_oversized_input(client):
+    response = client.post("/api/semantic-lab/score", json={
+        "current_sentence": "a" * 501,
+        "spoken_text": "suddenly blank",
+    })
+    assert response.status_code == 422
+
+
+def test_semantic_lab_llm_judgment(client):
+    class FakeLLM:
+        async def judge_cue_completion(self, current, spoken, provider, timeout_ms):
+            assert current == "祝你们长长久久，一生幸福。"
+            assert spoken == "祝你福如东海，寿比南山。"
+            assert provider == "ollama"
+            assert timeout_ms == 7000
+            return {"completed": True, "reason": "两句表达相同祝福", "provider": "ollama", "model": "fake", "latency_ms": 12}
+
+    app.state.llm = FakeLLM()
+    response = client.post("/api/semantic-lab/judge", json={
+        "current_sentence": "祝你们长长久久，一生幸福。",
+        "spoken_text": "祝你福如东海，寿比南山。",
+        "provider": "ollama",
+        "timeout_ms": 7000,
+    })
+    assert response.status_code == 200
+    assert response.json()["completed"] is True
+
+
 def test_script_crud_and_sample_protection(client):
     r = client.post("/api/scripts", json={"title": "我的答辩", "scene": "答辩", "text": "各位老师好，我是今天的汇报人。今天我将介绍一套全新的系统。"})
     assert r.status_code == 200

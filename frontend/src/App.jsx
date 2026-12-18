@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import Landing from './components/Landing'
 import Studio from './components/Studio'
+import SemanticLab from './components/SemanticLab'
 
 function parseHash() {
   const raw = window.location.hash.replace(/^#/, '') || '/'
@@ -27,8 +28,16 @@ export default function App() {
     window.location.hash = '#/'
   }, [])
 
-  if (route.path.startsWith('/studio')) {
-    return <Studio sampleId={route.sample} onHome={goHome} />
+  const goSemanticLab = useCallback(() => {
+    window.location.hash = '#/semantic-lab'
+  }, [])
+
+  if (route.path.startsWith('/semantic-lab')) {
+    return <SemanticLab onHome={goHome} />
   }
-  return <Landing onOpenStudio={goStudio} onOpenStudioHome={goStudio} />
+
+  if (route.path.startsWith('/studio')) {
+    return <Studio sampleId={route.sample} onHome={goHome} onSemanticLab={goSemanticLab} />
+  }
+  return <Landing onOpenStudio={goStudio} onOpenStudioHome={goStudio} onOpenSemanticLab={goSemanticLab} />
 }
