@@ -13,7 +13,7 @@ import httpx
 
 from .config import settings
 from .lang import is_english_dominant
-from .script_model import ScriptModel, normalize_text
+from .script_model import ScriptModel, normalize_for_script, normalize_text
 
 SYSTEM_PROMPT = (
     "你是耳返提词器。请把用户给出的「紧接其后的原稿」从第一个字开始原样念出来，最多22个字，"
@@ -263,7 +263,7 @@ class LLMService:
         next_cue = script.cues[ci + 1] if ci + 1 < len(script.cues) else None
         remaining = script.remaining_text(ci, pos)
         cue_progress = script.cue_progress_at(pos)
-        if next_cue and (cue_progress >= 0.86 or len(normalize_text(remaining)) <= 3):
+        if next_cue and (cue_progress >= 0.86 or len(normalize_for_script(remaining, script.language)) <= 3):
             return next_cue.index, (next_cue.text.strip() or next_cue.text)
         return cue.index, (remaining.strip() or cue.text.strip())
 
@@ -279,7 +279,7 @@ class LLMService:
         spoke = script.spoken_prefix(ci, pos)
         cue_progress = script.cue_progress_at(pos)
         # 当前句已经基本讲完（或卡在句尾）→ 直接提示下一句
-        if next_cue and (cue_progress >= 0.86 or len(normalize_text(remaining)) <= 3):
+        if next_cue and (cue_progress >= 0.86 or len(normalize_for_script(remaining, script.language)) <= 3):
             target_cue = next_cue
             target_text = next_cue.text
             target_remaining = next_cue.text

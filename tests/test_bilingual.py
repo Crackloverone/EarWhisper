@@ -146,6 +146,81 @@ def test_tts_sanitize_preserves_english_spacing_and_punctuation():
         "Today I will present real-time tele prompting."
     )
     assert prepare_english_tts_text("Our ASR pipeline.") == "Our A S R pipeline."
+    # 数字/货币/百分比/符号展开成口播词，TTS 与对齐器共用
+    assert prepare_english_tts_text("The project costs $500 and improves accuracy by 20%.") == (
+        "The project costs five hundred dollars and improves accuracy by twenty percent."
+    )
+    assert prepare_english_tts_text("The model uses C++ and runs at 30 FPS on a $200 GPU.") == (
+        "The model uses C plus plus and runs at thirty F P S on a two hundred dollars G P U."
+    )
+    assert prepare_english_tts_text("Profit rose from $1,200 to $3,500, up 15%.") == (
+        "Profit rose from one thousand two hundred dollars to three thousand five hundred dollars, up fifteen percent."
+    )
+
+
+def test_english_symbols_and_numbers_align_with_spoken_words():
+    text = (
+        "The project costs $500 and improves accuracy by 20%.\n\n"
+        "The model uses C++ and runs at 30 FPS on a $200 GPU.\n\n"
+        "Profit rose from $1,200 to $3,500, up 15%."
+    )
+    script = build_script(text, title="Numbers", scene="自定义")
+    assert script.language == "en"
+    assert "fivehundreddollars" in script.norm
+    assert "twentypercent" in script.norm
+    assert "cplusplus" in script.norm
+    assert "thirtyfps" in script.norm
+    # 符号展开后仍能把已讲进度映射回原文（剩余提示里还应包含 $500）
+    from backend.script_model import normalize_for_script
+    consumed = len(normalize_for_script("The project costs ", "en")) + 2
+    assert "$500" in script.remaining_text(0, consumed)
+    a = ScriptAligner(script)
+    r = a.update("The project costs five hundred dollars and improves accuracy by twenty percent")
+    assert r.cue_index == 1 and r.pos >= 45
+    r = a.update(
+        "The project costs five hundred dollars and improves accuracy by twenty percent "
+        "The model uses C plus plus and runs at thirty FPS on a two hundred dollars GPU"
+    )
+    assert r.cue_index == 2 and r.pos >= 100
+    r = a.update(
+        "The model uses C plus plus and runs at thirty FPS on a two hundred dollars GPU "
+        "Profit rose from one thousand two hundred dollars to three thousand five hundred dollars up fifteen percent"
+    )
+    assert r.pos >= 180
+
+
+def test_english_far_jump_blocked_when_local_and_far_sections_are_similar():
+    """20% 处内容与 70% 处相似时，实时连续 partial 不能把光标拉到 70%。"""
+    filler = " ".join(
+        f"Section {i} describes a unique implementation detail for module number {i}." for i in range(1, 18)
+    )
+    shared = "Our system listens to the speaker and only whispers the next sentence when they pause."
+    text = (
+        "Good morning everyone and welcome to the final project presentation.\n\n"
+        f"{shared}\n\n"
+        f"{filler}\n\n"
+        f"{shared}\n\n"
+        "Thank you for listening and I am happy to answer your questions."
+    )
+    s = build_script(text, title="Similar Sections", scene="自定义")
+    early_cues = [c for c in s.cues if "whispers the next sentence" in c.text]
+    assert len(early_cues) >= 2
+    early_idx, late_idx = early_cues[0].index, early_cues[-1].index
+    assert late_idx > early_idx + 4
+    a = ScriptAligner(s)
+    a.seek_cue(early_idx)
+    start_pos = a.pos
+    # 模拟演讲时 partial 逐词增长（包括 ASR 小误差）
+    words = shared.split()
+    partials = []
+    for i in range(3, len(words) + 1):
+        partials.append(" ".join(words[:i]))
+    partials += [shared, shared]  # 同一 partial 即使重复刷新也不能当作第二次远跳确认
+    for p in partials:
+        r = a.update(p)
+        assert r.cue_index <= early_idx + 1
+        assert r.pos < start_pos + 220
+    assert r.cue_index <= early_idx + 1
 
 
 class _LangEngine:

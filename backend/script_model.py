@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Iterable
 
-from .lang import detect_script_language, is_english_dominant
+from .lang import detect_script_language, expand_english_segments, expand_english_spoken, is_english_dominant
 
 
 SENTENCE_END = "。！？!?…"
@@ -333,6 +333,8 @@ class ScriptModel:
             return ""
         if consumed >= c.char_count:
             return c.text
+        if self.language in ("en", "mixed"):
+            return _raw_prefix_by_norm(c.text, consumed, self.language)
         count = 0
         out: list[str] = []
         for ch in c.text:
@@ -392,14 +394,35 @@ class ScriptModel:
         }
 
 
+def _raw_prefix_by_norm(text: str, consumed: int, script_language: str) -> str:
+    """按规范化字符数（可能因 $500→fivehundreddollars 变长）反推原文已讲前缀。"""
+    if consumed <= 0 or not text:
+        return ""
+    best = 0
+    for i in range(1, len(text) + 1):
+        if len(normalize_for_script(text[:i], script_language)) <= consumed:
+            best = i
+    return text[:best]
+
+
+def normalize_for_script(text: str, script_language: str) -> str:
+    """按稿本语言规范化：英文稿/双语稿把 $500、20%、C++ 等展开成口播词，与英文 ASR 输出对齐。"""
+    if script_language == "en":
+        return normalize_text(expand_english_spoken(text))
+    if script_language == "mixed":
+        return normalize_text(expand_english_segments(text))
+    return normalize_text(text)
+
+
 def build_script(raw_text: str, title: str | None = None, scene: str = "自定义",
                  source: str = "custom", script_id: str | None = None) -> ScriptModel:
     paragraphs = parse_paragraphs(raw_text)
+    script_lang = detect_script_language(raw_text)
     cues: list[Cue] = []
     cursor = 0
     for p_idx, para in enumerate(paragraphs):
         for text in para:
-            norm = normalize_text(text)
+            norm = normalize_for_script(text, script_lang)
             if not norm:
                 continue
             cue = Cue(
@@ -433,7 +456,7 @@ def build_script(raw_text: str, title: str | None = None, scene: str = "自定�
 
 def script_from_dict(data: dict) -> ScriptModel:
     cues = [Cue(**c) for c in data.get("cues", [])]
-    return ScriptModel(
+    model = ScriptModel(
         id=data["id"],
         title=data.get("title", "未命名稿件"),
         raw_text=data.get("raw_text", ""),
@@ -445,3 +468,15 @@ def script_from_dict(data: dict) -> ScriptModel:
         source=data.get("source", "custom"),
         paragraph_count=data.get("paragraph_count", 0),
     )
+    # 兼容旧版保存的英文/双语稿：重新按口播词展开规范化文本（中文稿保持原样）
+    lang = model.language
+    if lang in ("en", "mixed") and cues:
+        cursor = 0
+        for c in cues:
+            norm = normalize_for_script(c.text, lang)
+            c.norm = norm
+            c.char_start = cursor
+            c.char_end = cursor + len(norm)
+            cursor += len(norm)
+        model.norm = "".join(c.norm for c in cues)
+    return model

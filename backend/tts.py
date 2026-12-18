@@ -20,7 +20,7 @@ from typing import Optional
 import numpy as np
 
 from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
-from .lang import is_english_dominant
+from .lang import expand_english_spoken, is_english_dominant
 
 ENGINE_LABELS = {
     "piper": "Piper 神经语音",
@@ -123,8 +123,10 @@ def _split_oov_word(word: str, lexicon: set[str]) -> Optional[list[str]]:
 
 
 def prepare_english_tts_text(text: str) -> str:
-    """英文 Piper（sherpa-onnx 2.x 纯词典前端）遇到 OOV 会直接跳过该词：
-    这里在合成前把未收录的英文词拆成词典内的已知词根，或把短全大写缩写拆成字母，减少漏读。"""
+    """英文 Piper（sherpa-onnx 2.x 纯词典前端）遇到数字/符号/生词会直接跳过：
+    合成前先把 $500、20%、C++ 等展开为口播词（five hundred dollars / twenty percent / C plus plus），
+    再把未收录的英文词拆成词典内的已知词根，或把短全大写缩写拆成字母，减少漏读。"""
+    text = expand_english_spoken(text or "")
     lexicon = _english_lexicon()
     if not lexicon or not text:
         return text
@@ -369,7 +371,8 @@ class TTSService:
     def cache_key(self, text: str, voice: str = DEFAULT_VOICE, speed: int = 0) -> str:
         prof = self._profile(voice)
         factor = self._speed_factor(prof, speed)
-        raw = (f"whisper-neural-v2|{prof['engine']}|{prof['subdir']}|{prof.get('speaker_id', 0)}|"
+        ver = "whisper-neural-v3" if prof["engine"] == "piper_en" else "whisper-neural-v2"
+        raw = (f"{ver}|{prof['engine']}|{prof['subdir']}|{prof.get('speaker_id', 0)}|"
                f"{factor:.2f}|{prof['id']}|{text.strip()}")
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
 

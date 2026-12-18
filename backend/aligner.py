@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, asdict
 from typing import Optional
 
+from .lang import expand_english_segments, expand_english_spoken
 from .script_model import ScriptModel, normalize_text
 
 # 分值统一乘 10，使用整数 DP
@@ -242,9 +243,13 @@ def _align_suffix(t: str, s: str, offset: int,
 class ScriptAligner:
     def __init__(self, script: ScriptModel):
         self.script = script
+        self._lang = getattr(script, "language", "zh") or "zh"
+        self._strict_far = self._lang != "zh"
         self.pos: int = 0
         self.pending_target: Optional[int] = None
         self.pending_streak: int = 0
+        self.pending_signature: str = ""
+        self.pending_full_len: int = 0
         self._last_matched_key: tuple[int, int] = (0, -1)
         self.last_result: Optional[AlignResult] = None
         # 稿子全文的二元组倒排表：用于在整篇稿子里快速找到局部窗口之外的讲稿位置
@@ -260,6 +265,8 @@ class ScriptAligner:
         self.pos = self._clamp(pos)
         self.pending_target = None
         self.pending_streak = 0
+        self.pending_signature = ""
+        self.pending_full_len = 0
         self._last_matched_key = (self.pos, -1)
         self.last_result = self._snapshot(0, None, "", "", self.pos, self.pos, 0.0, 0)
         return self.last_result
@@ -304,6 +311,35 @@ class ScriptAligner:
         ci = max(0, min(len(cues) - 1, self.script.cue_index_at(self.pos) + delta))
         return self.seek_cue(ci)
 
+    def _normalize_transcript(self, transcript: str) -> str:
+        """与稿本使用同一套口播词规范化；英文数字/符号（$500、20%、C++）才能和 ASR 对上。"""
+        if self._lang == "en":
+            return normalize_text(expand_english_spoken(transcript or ""))
+        if self._lang == "mixed":
+            return normalize_text(expand_english_segments(transcript or ""))
+        return normalize_text(transcript)
+
+    def _local_duplicate_of_far(self, pos: int, matched_script: str, far_start: int) -> bool:
+        """判断远处候选匹配到的稿子片段，是否在当前位置附近也有相近副本。"""
+        norm = self.script.norm
+        snippet = matched_script or ""
+        if len(snippet) < 6:
+            return False
+        local_hi = min(len(norm), max(0, far_start), pos + 180)
+        if local_hi <= pos:
+            return False
+        local = norm[pos:local_hi]
+        if len(local) < 6:
+            return False
+        if snippet in local:
+            return True
+        grams = {local[i:i + 2] for i in range(max(0, len(local) - 1))}
+        if not grams:
+            return False
+        hit = sum(1 for i in range(len(snippet) - 1) if snippet[i:i + 2] in grams)
+        coverage = hit / max(1, len(snippet) - 1)
+        return coverage >= 0.55
+
     # ---------- 核心：喂入一段转写文本 ----------
     def update(self, transcript: str) -> AlignResult:
         script = self.script
@@ -311,7 +347,7 @@ class ScriptAligner:
         if total == 0 or not script.cues:
             return self.reset(0)
 
-        T_full = normalize_text(transcript)
+        T_full = self._normalize_transcript(transcript)
         if len(T_full) < 2:
             return self._no_change()
 
@@ -498,13 +534,30 @@ class ScriptAligner:
             )
             if far_jump:
                 # 稿子里存在前后相似/重复段落时，远处候选可能只因“说法像”而得分更高。
-                # 远跳必须同时满足：证据足够长（≥8 个匹配字）、匹配率与密度够高，
-                # 并且本地没有能对上的自然前进候选；短句相似绝不能把中间整段判成已读。
-                far_ok = (
-                    top_jump["matches"] >= 8
-                    and top_jump["fuzzy"] >= 0.66
-                    and top_jump.get("density", 0.0) >= 0.55
-                )
+                # 中文稿：需要证据足够长（≥8 匹配字）、匹配率与密度够高且本地无自然候选；
+                # 英文/双语稿更严格：数字/句子相似度高，必须连续读到较长且唯一的片段，
+                # 并且本地仍能自然对上、或远处片段在当前位置附近有相似副本时绝不自动远跳。
+                if self._strict_far:
+                    min_matches = 24 if self._lang == "en" else 12
+                    min_fuzzy = 0.78 if self._lang == "en" else 0.72
+                    min_density = 0.62 if self._lang == "en" else 0.58
+                    far_ok = (
+                        top_jump["matches"] >= min_matches
+                        and top_jump["fuzzy"] >= min_fuzzy
+                        and top_jump.get("density", 0.0) >= min_density
+                    )
+                    # 本地自然前进仍能对上当前句/下一句时，优先相信本地进度
+                    if far_ok and top_fwd is not None:
+                        if top_fwd["matches"] >= 3 and top_fwd["fuzzy"] >= 0.40:
+                            far_ok = False
+                    if far_ok and self._local_duplicate_of_far(pos, top_jump.get("aligned_script", ""), top_jump.get("start", total)):
+                        far_ok = False
+                else:
+                    far_ok = (
+                        top_jump["matches"] >= 8
+                        and top_jump["fuzzy"] >= 0.66
+                        and top_jump.get("density", 0.0) >= 0.55
+                    )
                 if not far_ok:
                     take_jump = False
                 elif top_fwd is not None and top_fwd["fuzzy"] >= 0.56 and top_fwd["matches"] >= 4:
@@ -526,20 +579,43 @@ class ScriptAligner:
             elif top_jump["adj"] > top_nat["adj"] + 8:
                 take_jump = True
         if take_jump:
-            # 英文/双语稿的远距离跳转：即使单次证据很强，也至少连续两帧指向同一目标才确认；
-            # 防止讲者念错/相似句只出现一瞬间，就把中间整段默认成已读过。
-            # 纯中文稿保留原行为（已有远跳长证据门槛与中文回归测试）。
-            need_confirm = far_jump and getattr(script, "language", "zh") != "zh"
+            # 英文/双语稿的远距离跳转：即使单次证据很强，也至少两次“包含新语音内容”的
+            # 连续更新都指向同一目标才确认；同一段 partial 重复刷屏不算第二次证据，
+            # 避免读到相似句时一眨眼就把中间整段默认成已读。
+            need_confirm = far_jump and self._strict_far
             if top_jump.get("instant") and not need_confirm:
                 chosen = top_jump
             else:
-                # 中等证据 / 英文远距离跳转需要连续两次指向同一目标才确认
                 target = top_jump["new_pos"]
-                if self.pending_target is not None and abs(target - self.pending_target) <= 20:
-                    self.pending_streak += 1
+                same_target = self.pending_target is not None and abs(target - self.pending_target) <= 20
+                if self._strict_far:
+                    sig = T_full[-40:]
+                    same_sig = sig == self.pending_signature
+                    grew = len(T_full) > self.pending_full_len + 8
+                    overlaps = bool(self.pending_signature and self.pending_signature[-16:] in sig)
+                    continued = bool(
+                        same_target
+                        and self.pending_signature
+                        and not same_sig
+                        and len(T_full) >= min(self.pending_full_len, 260)
+                        and (overlaps or grew)
+                    )
+                    if same_target and continued:
+                        self.pending_streak += 1
+                        self.pending_signature = sig
+                        self.pending_full_len = len(T_full)
+                    elif not same_target:
+                        self.pending_target = target
+                        self.pending_streak = 1
+                        self.pending_signature = sig
+                        self.pending_full_len = len(T_full)
+                    # 同一目标但内容没有继续增长：保持原状态等待下一次新语音，不加确认计数
                 else:
-                    self.pending_target = target
-                    self.pending_streak = 1
+                    if same_target:
+                        self.pending_streak += 1
+                    else:
+                        self.pending_target = target
+                        self.pending_streak = 1
                 if self.pending_streak >= 2:
                     chosen = top_jump
                 else:
@@ -551,6 +627,8 @@ class ScriptAligner:
 
         self.pending_target = None
         self.pending_streak = 0
+        self.pending_signature = ""
+        self.pending_full_len = 0
         if chosen is None:
             return self._no_change()
 
@@ -579,7 +657,7 @@ class ScriptAligner:
     def score_text(self, text: str, around: Optional[int] = None,
                    use_pinyin: bool = True, ahead: int = 220) -> tuple[int, float, int]:
         """返回 (匹配得分, 字符级匹配率, 结束位置)，用于比较两段候选转写谁更贴合稿本。"""
-        norm = normalize_text(text)[-60:]
+        norm = self._normalize_transcript(text)[-60:]
         if not norm:
             return -10 ** 9, 0.0, self.pos
         base = self.pos if around is None else self._clamp(around)

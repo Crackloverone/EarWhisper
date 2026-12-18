@@ -19,7 +19,7 @@ from .asr import SileroVAD, SpeechEngine
 from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
 from .hotwords import build_hotword_bias
 from .llm import Hint, LLMService
-from .script_model import ScriptModel, normalize_text
+from .script_model import ScriptModel, normalize_for_script, normalize_text
 from .lang import detect_script_language, detect_text_language, is_english_dominant
 from .semantic import SemanticMatcher
 from .speaker import SpeakerGate, SpeakerVerifier
@@ -1243,7 +1243,7 @@ class CoachSession:
         cue = self.script.cues[ci]
         next_cue = self.script.cues[ci + 1] if ci + 1 < len(self.script.cues) else None
         remaining = self.script.remaining_text(ci, anchor_pos)
-        if next_cue and (self.script.cue_progress_at(anchor_pos) >= 0.86 or len(normalize_text(remaining)) <= 3):
+        if next_cue and (self.script.cue_progress_at(anchor_pos) >= 0.86 or len(normalize_for_script(remaining, self.script.language)) <= 3):
             return next_cue.index, (next_cue.text.strip() or next_cue.text)
         return cue.index, (remaining.strip() or cue.text.strip())
 
