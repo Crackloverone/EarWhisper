@@ -490,6 +490,7 @@ class ScriptAligner:
         top_jump = jumps[0] if jumps else None
         top_fwd = next((c for c in natural if c["kind"] == "forward"), None)
         take_jump = False
+        far_jump = False
         if top_jump is not None:
             far_jump = (
                 top_jump["new_pos"] - pos > 160
@@ -525,10 +526,14 @@ class ScriptAligner:
             elif top_jump["adj"] > top_nat["adj"] + 8:
                 take_jump = True
         if take_jump:
-            if top_jump.get("instant"):
+            # 英文/双语稿的远距离跳转：即使单次证据很强，也至少连续两帧指向同一目标才确认；
+            # 防止讲者念错/相似句只出现一瞬间，就把中间整段默认成已读过。
+            # 纯中文稿保留原行为（已有远跳长证据门槛与中文回归测试）。
+            need_confirm = far_jump and getattr(script, "language", "zh") != "zh"
+            if top_jump.get("instant") and not need_confirm:
                 chosen = top_jump
             else:
-                # 中等证据的跳转需要连续两次指向同一目标才确认
+                # 中等证据 / 英文远距离跳转需要连续两次指向同一目标才确认
                 target = top_jump["new_pos"]
                 if self.pending_target is not None and abs(target - self.pending_target) <= 20:
                     self.pending_streak += 1

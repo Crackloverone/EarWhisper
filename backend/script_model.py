@@ -8,10 +8,15 @@ import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Iterable
 
+from .lang import detect_script_language, is_english_dominant
+
 
 SENTENCE_END = "。！？!?…"
 SOFT_BREAK = "，,；;：:"
 MAX_CUE_NORM = 36
+MAX_CUE_NORM_EN = 96
+_ABBREV = {"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "no", "fig", "eq",
+           "e.g", "i.e", "eg", "ie", "al", "approx", "vol", "pp"}
 SAMPLE_SCRIPTS = [
     {
         "id": "sample-defense",
@@ -36,6 +41,18 @@ SAMPLE_SCRIPTS = [
             "我和新郎认识十二年，从同桌到室友，再到彼此婚礼上的伴郎。我见过他熬夜赶方案的样子，也见过他提起新娘时，眼睛里的光。\n\n"
             "婚姻不是一场盛大的仪式，而是很多个普通日子的相加。是下班后的一碗热汤，是争吵之后，仍然愿意先伸出的那双手。\n\n"
             "今天，我想把最朴素的一句祝福送给他们：愿你们永远有话可说，有事可做，有人可爱。谢谢大家。"
+        ),
+    },
+    {
+        "id": "sample-bilingual",
+        "title": "答辩 · 中英双语开场",
+        "scene": "答辩",
+        "accent": "ink",
+        "text": (
+            "各位老师好，我是今天的答辩人。Good morning professors, and thank you for being here today.\n\n"
+            "我的课题是实时耳返提词系统。Our project focuses on real-time speech alignment and whispered prompts in headset audio.\n\n"
+            "系统会持续听取演讲进度，只在卡顿时提示下一句。It listens to the speaker, aligns the transcript with the script, and only speaks when the speaker pauses for more than two seconds.\n\n"
+            "下面我将从研究背景、系统设计和实验结果三个方面进行汇报。Now let me walk you through the background, system design, and evaluation results."
         ),
     },
     {
@@ -65,7 +82,11 @@ SAMPLE_SCRIPTS = [
     },
 ]
 
-_STAGE_DIRECTION_RE = re.compile(r"[（(\[【]\s*(停顿|掌声|笑声|音乐|动作|提示|举手|翻页|切屏)[^）)\]】]*[）)\]】]")
+_STAGE_DIRECTION_RE = re.compile(
+    r"[（(\[【]\s*(?:停顿|掌声|笑声|音乐|动作|提示|举手|翻页|切屏|"
+    r"pause|applause|laughter|music|gesture|silence|cue|slide|click|sigh)[^）)\]】]*[）)\]】]",
+    re.IGNORECASE,
+)
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 _MD_BULLET_RE = re.compile(r"^\s*(?:[-*+•·]|\d{1,2}[.、)])\s+")
 
@@ -111,8 +132,33 @@ def clean_raw_text(raw: str) -> str:
     return "\n".join(cleaned).strip()
 
 
+def _is_sentence_end(text: str, i: int) -> bool:
+    ch = text[i]
+    if ch in SENTENCE_END:
+        return True
+    if ch != ".":
+        return False
+    # 英文句号：排除小数、省略号和常见缩写（Mr. / Dr. / e.g. 等）
+    n = len(text)
+    prev = text[i - 1] if i > 0 else ""
+    nxt = text[i + 1] if i + 1 < n else ""
+    if prev.isdigit() and nxt.isdigit():
+        return False
+    if prev == "." or nxt == ".":
+        return False
+    if nxt and not (nxt.isspace() or nxt in "\"'”’)]}"):
+        return False
+    j = i - 1
+    while j >= 0 and (text[j].isalpha() or text[j] == "."):
+        j -= 1
+    word = text[j + 1:i].lower().strip(".")
+    if word in _ABBREV:
+        return False
+    return True
+
+
 def _split_sentences(paragraph: str) -> list[str]:
-    """按句末标点切句，标点跟随前句。"""
+    """按句末标点切句，支持中英文；标点跟随前句。"""
     parts: list[str] = []
     buf: list[str] = []
     i = 0
@@ -120,9 +166,9 @@ def _split_sentences(paragraph: str) -> list[str]:
     while i < n:
         ch = paragraph[i]
         buf.append(ch)
-        if ch in SENTENCE_END:
-            # 连续标点（如 ？！、……）并入当前句
-            while i + 1 < n and paragraph[i + 1] in SENTENCE_END + "”’」』）)":
+        if _is_sentence_end(paragraph, i):
+            # 连续标点（如 ？！、……、...）并入当前句
+            while i + 1 < n and (paragraph[i + 1] in SENTENCE_END + ".”’」』）)" or paragraph[i + 1] == "."):
                 i += 1
                 buf.append(paragraph[i])
             parts.append("".join(buf).strip())
@@ -135,8 +181,10 @@ def _split_sentences(paragraph: str) -> list[str]:
     return [p for p in parts if normalize_text(p)]
 
 
-def _split_long_sentence(sentence: str, max_norm: int = MAX_CUE_NORM) -> list[str]:
-    """把过长的句子在逗号等软停顿处拆成 1–2 个适合耳语的短句。"""
+def _split_long_sentence(sentence: str, max_norm: int | None = None) -> list[str]:
+    """把过长的句子在逗号等软停顿处拆成 1–2 个适合耳语的短句；英文使用更宽的上限。"""
+    if max_norm is None:
+        max_norm = MAX_CUE_NORM_EN if is_english_dominant(sentence) else MAX_CUE_NORM
     if len(normalize_text(sentence)) <= max_norm:
         return [sentence]
     # 先切成小分句（分隔符跟随前一个分句）
@@ -177,10 +225,18 @@ def _split_long_sentence(sentence: str, max_norm: int = MAX_CUE_NORM) -> list[st
         step_chars = max(8, step_chars)
         start = 0
         while start < len(piece):
-            chunk = piece[start:start + step_chars].strip()
+            end = min(len(piece), start + step_chars)
+            if end < len(piece) and not is_english_dominant(piece):
+                pass
+            elif end < len(piece):
+                # 英文尽量在空格处换行，避免把一个单词从中间切断
+                sp = piece.rfind(" ", start + max(4, step_chars // 2), end)
+                if sp > start:
+                    end = sp + 1
+            chunk = piece[start:end].strip()
             if chunk and normalize_text(chunk):
                 final.append(chunk)
-            start += step_chars
+            start = end
     return final
 
 
@@ -234,7 +290,16 @@ class ScriptModel:
         return len(self.norm)
 
     @property
+    def language(self) -> str:
+        """稿本语言：zh（中文）/ en（英文）/ mixed（中英双语）。"""
+        return detect_script_language(self.raw_text or self.norm)
+
+    @property
     def estimated_seconds(self) -> int:
+        if self.language == "en":
+            return max(10, round(self.total_chars / 11.5))
+        if self.language == "mixed":
+            return max(10, round(self.total_chars / 7.5))
         return max(10, round(self.total_chars / 3.8))
 
     def cue_index_at(self, pos: int) -> int:
@@ -306,6 +371,7 @@ class ScriptModel:
             "updated_at": self.updated_at,
             "total_chars": self.total_chars,
             "estimated_seconds": self.estimated_seconds,
+            "language": self.language,
             "paragraph_count": self.paragraph_count,
             "cues": [asdict(c) for c in self.cues],
         }
@@ -320,6 +386,7 @@ class ScriptModel:
             "updated_at": self.updated_at,
             "total_chars": self.total_chars,
             "estimated_seconds": self.estimated_seconds,
+            "language": self.language,
             "cue_count": len(self.cues),
             "paragraph_count": self.paragraph_count,
         }

@@ -88,5 +88,6 @@ def sample_list() -> list[dict]:
             "cue_count": len(model.cues),
             "total_chars": model.total_chars,
             "estimated_seconds": model.estimated_seconds,
+            "language": model.language,
         })
     return result

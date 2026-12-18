@@ -7,6 +7,28 @@
 
 ---
 
+## 中英双语演讲稿版本（`bilingual` 分支）
+
+在保留中文版（`zh-cn-backup` 分支 / `v1.0.1-zh-cn` 标签）的基础上，当前分支支持**纯英文稿**与**中英混合稿**：
+
+- **语言自动检测**：稿本级 `zh / en / mixed` 与句级 `zh / en / mixed` 双判断（`backend/lang.py`）；内置示例新增「答辩 · 中英双语开场」，稿本列表接口返回 `language` 字段。
+- **双语 ASR 自动路由**：纯中文稿继续用轻量 `sherpa-onnx-streaming-zipformer-zh-14M`；英文/双语稿自动切换到本地 `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（int8，约 1.8s 懒加载并启动后台预热，缺失时回退已有的流式 Paraformer 双语模型）。会话状态暴露 `language` 与 `asr_lang`。
+- **英文切句与对齐**：英文句号会排除小数、省略号与 `Mr./Dr./e.g./i.e.` 等缩写；英文句按 96 字符归一上限软切，优先在空格/逗号处断开；支持 `(pause)` 等英文舞台提示清理；对齐器保留中英字符/拼音混合对齐，英文/双语稿的远距离跳转必须连续两帧确认，防止相似短句一瞬间把未讲的大段内容误判为已读。
+- **逐句双语 TTS**：新增英文 Piper 音色 `en_lessac`（`vits-piper-en_US-lessac-medium`）；`EAR_BILINGUAL_AUTO_VOICE=1` 时英文句子自动用 `en_lessac`，中文句子沿用当前所选音色（小雅/小语），滑动前瞻预合成也会逐句切换音色。`sherpa-onnx 2.x` 已移除内置 espeak 前端，英文 Piper 使用共享的 `lexicon-en-us.txt`（保存为模型目录下的 `lexicon.txt`）；合成前会把 OOV 英文长词按词典拆成已知词根（如 `teleprompting → tele prompting`）、把 `ASR` 等全大写缩写拆成字母，避免直接漏读。
+- **英文提词与清理**：LLM 对英文句自动切换英文 system prompt（最多 12 个英文词、从第一个词原样复述），保留单词间空格、按 84 字符且尽量在空格处截断；严格前缀校验同样阻止漏掉开头单词；中文语义兜底（`bge-small-zh`）对英文/双语稿自动停用，避免中文语义模型误召回。
+- **接口与前端**：`/api/health` 的 `features` 新增 `bilingual_script / bilingual_auto_voice`；`/api/tts/cue`、`/api/tts/prewarm`、会话耳语均按句选音色；设置面板新增英文音色卡片，示例稿卡片显示「中文 / English / 中英双语」标签。
+
+### 双语版新增本地模型
+
+| 目录 | 文件 | 用途 |
+| --- | --- | --- |
+| `models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/` | `encoder-epoch-99-avg-1.int8.onnx`（182MB）、`decoder-epoch-99-avg-1.int8.onnx`（13MB）、`joiner-epoch-99-avg-1.int8.onnx`（3MB）、`tokens.txt` | 英文/中英双语流式 ASR（实测 SAPI/Piper 英文整句识别准确） |
+| `models/vits-piper-en_US-lessac-medium/` | `en_US-lessac-medium.onnx`（63MB）、`tokens.txt`、`lexicon.txt`（共享 `lexicon-en-us.txt`，6.3MB） | 英文神经 TTS（单句合成约 0.2–0.3s） |
+
+下载来源：双语 ASR 四个文件与英文 Piper 模型来自 `hf-mirror.com/csukuangfj/...` 对应仓库；英文 `lexicon-en-us.txt` 来自 sherpa-onnx `tts-models` 发布（GitHub 慢时可用镜像 `https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt`）。对应开关：`EAR_ASR_BILINGUAL_ENABLED`、`EAR_ASR_BILINGUAL_DIR`、`EAR_ASR_BILINGUAL_FALLBACK_DIR`、`EAR_BILINGUAL_AUTO_VOICE`。
+
+---
+
 ## 1. 它能做什么
 
 - **实时跟稿**：浏览器麦克风近场收音 → Silero VAD → 本地流式 ASR（sherpa-onnx Zipformer 中文 14M）→ 与稿子做模糊对齐；错字、同音字、临时改口、整段跳过、回头重讲都能跟住。

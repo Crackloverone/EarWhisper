@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from .asr import get_engine
 from .config import VOICE_PROFILES, settings
 from .hotwords import build_hotword_bias
+from .lang import is_english_dominant
 from .llm import get_llm
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
@@ -80,8 +81,26 @@ async def lifespan(app: FastAPI):
                 app.state.tts.ensure("备用声道已就绪。", voice, 0, timeout=30.0, lane="spec")
         except Exception:
             pass
+        # 英文音色预热：英文稿/双语稿首句提词也能直接命中缓存
+        try:
+            if "en_lessac" in (app.state.tts.voices or []):
+                app.state.tts.ensure("Good morning everyone.", "en_lessac", 0, timeout=30.0, lane="main")
+        except Exception:
+            pass
 
     threading.Thread(target=_warm_tts, daemon=True, name="tts-warmup").start()
+
+    # 后台预加载双语流式 ASR（仅当本地模型存在；约 1.8s，不阻塞启动）
+    def _warm_bilingual_asr():
+        eng = app.state.engine
+        try:
+            if not getattr(eng, "_bilingual_checked", True):
+                eng._load_bilingual_recognizer()
+        except Exception:
+            pass
+
+    if settings.asr_bilingual_enabled and Path(settings.asr_bilingual_dir).exists():
+        threading.Thread(target=_warm_bilingual_asr, daemon=True, name="bilingual-asr-warmup").start()
 
     # 后台预热 jieba + 已有稿本热词表，避免首次连接会话时阻塞 3–5 秒
     def _warm_hotwords():
@@ -132,18 +151,33 @@ def resolve_script(script_id: str):
     return None
 
 
+def cue_voice(tts, text: str, base_voice: str) -> str:
+    """双语稿本按句选音色：英文句优先 en_lessac，其次 MeloTTS xiaoyu，中文句沿用所选音色。"""
+    if not settings.bilingual_auto_voice:
+        return base_voice
+    if not is_english_dominant(text or ""):
+        return base_voice
+    available = list(getattr(tts, "voices", []) or [])
+    en_voice = next((v for v in available if str(v).startswith("en_")), None)
+    if en_voice:
+        return en_voice
+    if "xiaoyu" in available:
+        return "xiaoyu"
+    return base_voice
+
+
 def prewarm_script_audio(script, voice: str, speed: int = 0, limit: Optional[int] = None) -> None:
     tts = app.state.tts
     if not tts.available:
         return
-    texts = [c.text for c in script.cues]
+    jobs = [(c.text, cue_voice(tts, c.text, voice)) for c in script.cues]
     if limit:
-        texts = texts[:limit]
+        jobs = jobs[:limit]
 
     def run():
-        for text in texts:
+        for text, v in jobs:
             try:
-                tts.ensure(text, voice, speed, timeout=15.0, priority=1)
+                tts.ensure(text, v, speed, timeout=15.0, priority=1)
             except Exception:
                 pass
 
@@ -168,9 +202,11 @@ async def health():
                 "voices": [
                     {"id": v["id"], "name": v["name"], "style": v["style"]}
                     for v in VOICE_PROFILES.values()
+                    if (not tts.available) or (v["id"] in (tts.voices or []))
                 ],
+                "bilingual_auto_voice": bool(settings.bilingual_auto_voice),
                 "engine": tts.engine_label if tts.available else "browser-fallback",
-                "model": "vits-piper-zh_CN-xiao_ya-medium + vits-melo-tts-zh_en",
+                "model": "vits-piper-zh_CN-xiao_ya-medium + vits-melo-tts-zh_en + vits-piper-en_US-lessac-medium",
                 "error": tts.error,
                 "speculative_lane": bool(getattr(tts, "supports_speculative", lambda v: False)(settings.default_voice)),
                 "cache": tts.cache_stats() if hasattr(tts, "cache_stats") else None,
@@ -187,6 +223,8 @@ async def health():
                 "parallel_llm_tts": bool(settings.llm_parallel and settings.tts_speculative_lane),
                 "tts_lookahead_cues": int(settings.tts_lookahead_cues),
                 "partial_stability_frames": settings.asr_stable_frames,
+                "bilingual_script": bool(settings.asr_bilingual_enabled),
+                "bilingual_auto_voice": bool(settings.bilingual_auto_voice),
             },
         },
         "defaults": {
@@ -294,6 +332,8 @@ async def tts_cue(script_id: str, cue_index: int, voice: Optional[str] = None, s
         raise HTTPException(status_code=404, detail="句子不存在")
     v = voice if voice in VOICE_PROFILES else settings.default_voice
     text = script.cues[cue_index].text
+    if not voice:
+        v = cue_voice(app.state.tts, text, v)
     path = await app.state.tts.ensure_async(text, v, max(-1, min(1, int(speed))))
     if path is None or not Path(path).exists():
         raise HTTPException(status_code=503, detail="本地语音合成不可用，请使用浏览器语音兜底")
@@ -304,6 +344,8 @@ async def tts_cue(script_id: str, cue_index: int, voice: Optional[str] = None, s
 async def tts_preview(voice: Optional[str] = None, speed: int = 0):
     v = voice if voice in VOICE_PROFILES else settings.default_voice
     text = "别紧张，下一句是：下面我将从研究背景开始汇报。"
+    if v == "en_lessac":
+        text = "Take a breath. Next sentence: our system listens to the speaker and whispers only when they pause."
     path = await app.state.tts.ensure_async(text, v, max(-1, min(1, int(speed))))
     if path is None:
         return {"ok": False, "audio_url": None, "error": "本地语音合成不可用"}
@@ -385,6 +427,14 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         await websocket.close(code=4404, reason="script_not_found")
         return
     await websocket.accept()
+    # 双语/英文稿：确保双语流式模型已加载（通常启动后台预热已完成）
+    if getattr(script, "language", "zh") != "zh":
+        eng = app.state.engine
+        if not getattr(eng, "_bilingual_checked", True) and hasattr(eng, "_load_bilingual_recognizer"):
+            try:
+                await asyncio.to_thread(eng._load_bilingual_recognizer)
+            except Exception:
+                pass
     send_lock = asyncio.Lock()
     closed = {"v": False}
 

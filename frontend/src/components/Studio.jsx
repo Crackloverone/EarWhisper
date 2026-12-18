@@ -451,11 +451,12 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
           {samples.map((s) => {
             const accent = ACCENT_MAP[s.scene] || s.accent || 'ink'
             const line = (s.text || '').split(/\n+/).filter(Boolean)[0] || ''
+            const langLabel = s.language === 'en' ? 'English' : s.language === 'mixed' ? '中英双语' : '中文'
             return (
               <article key={s.id} className={`sample-card accent-${accent}`}>
                 <div className="sample-top">
                   <span className="sample-tag">{s.scene}</span>
-                  <span className="sample-meta">{s.cue_count} 句 · 约 {fmtDuration(s.estimated_seconds)}</span>
+                  <span className="sample-meta">{langLabel} · {s.cue_count} 句 · 约 {fmtDuration(s.estimated_seconds)}</span>
                 </div>
                 <h3>{s.title}</h3>
                 <p>{line}</p>

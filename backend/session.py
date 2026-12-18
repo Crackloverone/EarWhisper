@@ -20,6 +20,7 @@ from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
 from .hotwords import build_hotword_bias
 from .llm import Hint, LLMService
 from .script_model import ScriptModel, normalize_text
+from .lang import detect_script_language, detect_text_language, is_english_dominant
 from .semantic import SemanticMatcher
 from .speaker import SpeakerGate, SpeakerVerifier
 from .tts import TTSService
@@ -100,6 +101,9 @@ class CoachSession:
     ):
         self.id = uuid.uuid4().hex[:12]
         self.script = script
+        self.script_language = detect_script_language(getattr(script, "raw_text", "") or getattr(script, "norm", ""))
+        # 英文/中英双语稿自动走双语流式模型；纯中文稿继续走轻量中文 Zipformer
+        self.asr_lang = "bilingual" if self.script_language in ("en", "mixed") else "zh"
         self._send = send
         self.engine = engine
         self.tts = tts
@@ -276,25 +280,34 @@ class CoachSession:
         speed = int(self.config.get("speed") or 0)
         pos = self.aligner.pos
         ci = self.script.cue_index_at(pos) if cue_index is None else max(0, min(len(self.script.cues) - 1, int(cue_index)))
-        # 无独立保底声道的慢引擎（如小语 MeloTTS）只前瞻 1 句，避免主声道长队阻塞；Piper 双声道前瞻 2 句
-        supports_spec = bool(getattr(self.tts, "supports_speculative", lambda v: False)(voice))
-        extra = n_ahead if supports_spec else min(1, n_ahead)
+        supports_spec_fn = getattr(self.tts, "supports_speculative", lambda v: False)
         cue_prog = self.script.cue_progress_at(pos)
         phase = 1 if cue_prog >= 0.45 else 0
-        key = (ci, phase, voice, speed)
+        planned: list[str] = []
+        if phase == 0:
+            planned.append(self.script.cues[ci].text)
+        for step in range(1, n_ahead + 1):
+            nxt = ci + step
+            if nxt < len(self.script.cues):
+                planned.append(self.script.cues[nxt].text)
+        planned_voices = [self._voice_for_text(t) for t in planned]
+        all_spec = all(bool(supports_spec_fn(v)) for v in planned_voices) if planned_voices else True
+        # 无独立保底声道的慢引擎（如小语 MeloTTS）只前瞻 1 句，避免主声道长队阻塞；Piper 双声道前瞻 2 句
+        extra = n_ahead if all_spec else min(1, n_ahead)
+        keep = (1 if phase == 0 else 0) + extra
+        items = planned[:keep]
+        voices = planned_voices[:keep]
+        key = (ci, phase, voice, speed, tuple(voices))
         if not force and key == self._last_lookahead_key:
             return
         self._last_lookahead_key = key
-
-        texts: list[str] = []
-        if phase == 0:
-            texts.append(self.script.cues[ci].text)
-        for step in range(1, extra + 1):
-            nxt = ci + step
-            if nxt < len(self.script.cues):
-                texts.append(self.script.cues[nxt].text)
         try:
-            enqueuer(texts, voice, speed)
+            enqueuer(items, voice, speed, voices=voices)
+        except TypeError:
+            try:
+                enqueuer(items, voice, speed)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -357,7 +370,7 @@ class CoachSession:
         self._semantic_generation += 1
         self._last_lookahead_key = None
         self._reset_audio_pipeline()
-        if self.semantic is not None and settings.semantic_enabled:
+        if self.semantic is not None and settings.semantic_enabled and self.script_language == "zh":
             try:
                 import threading
                 threading.Thread(target=self.semantic.prepare, args=(self.script,), daemon=True,
@@ -513,10 +526,63 @@ class CoachSession:
         await self.send_state()
 
     # ------------------------------------------------------------------ 音频管线
+    def _new_engine_stream(self):
+        fn = getattr(self.engine, "new_stream", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(lang=self.asr_lang)
+        except TypeError:
+            return fn()
+
+    def _engine_accept(self, samples: np.ndarray) -> tuple[str, bool]:
+        fn = self.engine.accept_and_decode
+        try:
+            return fn(self.asr_stream, samples, lang=self.asr_lang)
+        except TypeError:
+            return fn(self.asr_stream, samples)
+
+    def _engine_reset_stream(self) -> None:
+        if self.asr_stream is None:
+            return
+        fn = getattr(self.engine, "reset_stream", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self.asr_stream, lang=self.asr_lang)
+        except TypeError:
+            fn(self.asr_stream)
+
+    def _voice_for_text(self, text: str) -> str:
+        """双语稿本按句自动切换音色：英文句子优先用双语/英文音色，中文句子沿用当前音色。"""
+        configured = str(self.config.get("voice") or DEFAULT_VOICE)
+        if not settings.bilingual_auto_voice:
+            return configured
+        if not is_english_dominant(text or ""):
+            return configured
+        available = list(getattr(self.tts, "voices", []) or [])
+        # 后续若安装英文 Piper 音色，只要 voice id 以 en_ 开头就会优先使用
+        en_voice = next((v for v in available if str(v).startswith("en_")), None)
+        if en_voice:
+            return en_voice
+        if "xiaoyu" in available:  # 本地 MeloTTS zh_en 自带英文朗读
+            return "xiaoyu"
+        return configured
+
+    def _tts_wait_for(self, voice: str) -> float:
+        supports = getattr(self.tts, "supports_speculative", None)
+        if callable(supports):
+            try:
+                if supports(voice):
+                    return 1.15
+            except Exception:
+                pass
+        return 1.15 if voice == "xiaoya" else 2.3
+
     def _reset_audio_pipeline(self, keep_pos: bool = True) -> None:
-        self.asr_stream = self.engine.new_stream()
+        self.asr_stream = self._new_engine_stream()
         if self.asr_stream is not None and not keep_pos:
-            self.engine.reset_stream(self.asr_stream)
+            self._engine_reset_stream()
         self._vad_buf = np.zeros(0, dtype=np.float32)
         self._vad_probs.clear()
         self.last_vad_activity = self._now() - 100.0
@@ -579,8 +645,7 @@ class CoachSession:
             gate_event = g.get("event")
             similarity = g.get("similarity")
             if action == "reject":
-                if self.asr_stream is not None:
-                    self.engine.reset_stream(self.asr_stream)
+                self._engine_reset_stream()
                 return {
                     "text": "", "endpoint": False, "accepted": [],
                     "speaker_event": "rejected", "similarity": similarity,
@@ -603,7 +668,7 @@ class CoachSession:
         accepted: list[np.ndarray] = []
         if self.asr_stream is not None and self.engine.info.asr_ready:
             for chunk in chunks:
-                text, endpoint = self.engine.accept_and_decode(self.asr_stream, chunk)
+                text, endpoint = self._engine_accept(chunk)
                 accepted.append(chunk)
         return {
             "text": text, "endpoint": bool(endpoint), "accepted": accepted,
@@ -715,7 +780,7 @@ class CoachSession:
         self._pending_partial_count = 0
         self._last_applied_partial_norm = ""
         if reset_stream and not self.closed:
-            self.engine.reset_stream(self.asr_stream)
+            self._engine_reset_stream()
 
     # ------------------------------------------------------------------ 声纹门控
     def _take_speaker_snapshot(self) -> dict:
@@ -779,7 +844,10 @@ class CoachSession:
             return text
         try:
             audio = np.concatenate(self._utt_audio)
-            refined = await asyncio.to_thread(self.engine.refine, audio, text)
+            try:
+                refined = await asyncio.to_thread(self.engine.refine, audio, text, lang=self.asr_lang)
+            except TypeError:
+                refined = await asyncio.to_thread(self.engine.refine, audio, text)
             refined = (refined or "").strip()
         except Exception:
             return text
@@ -934,6 +1002,9 @@ class CoachSession:
     def _maybe_semantic_fallback(self, full_text: str, old_pos: int, old_cue: int, source: str, now: float) -> None:
         """字面/拼音对齐找不到位置时，异步用本地 bge-small 语义向量召回下一段候选。"""
         if self.semantic is None or not settings.semantic_enabled:
+            return
+        # 本地 bge-small-zh 是中文语义模型；英文/双语稿不做语义召回，避免误跳
+        if self.script_language != "zh":
             return
         if self.closed or not self.started or self.paused or self.finished:
             return
@@ -1183,10 +1254,13 @@ class CoachSession:
                                 is_repeat: bool = False) -> None:
         t0 = time.perf_counter()
         cfg = dict(self.config)
-        voice = cfg["voice"]
         speed = int(cfg["speed"])
         hint: Optional[Hint] = None
-        tts_wait = 1.15 if voice == "xiaoya" else 2.3
+        target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
+        direct_voice = self._voice_for_text(direct_text)
+        voice = direct_voice
+        tts_wait = self._tts_wait_for(direct_voice)
+        final_voice = direct_voice
         audio_path = None
         tts_ms = 0
         tts_cached = False
@@ -1197,17 +1271,16 @@ class CoachSession:
             supports = getattr(self.tts, "supports_speculative", None)
             if callable(supports):
                 try:
-                    can_parallel = bool(supports(voice))
+                    can_parallel = bool(supports(direct_voice))
                 except Exception:
                     can_parallel = False
 
         if can_parallel:
             parallel_used = True
-            target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
-            direct_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(direct_text, voice, speed))
+            direct_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(direct_text, direct_voice, speed))
             # 1) 立刻在保底声道合成原句（若已被滑动前瞻预合成，立刻命中磁盘缓存）
             fallback_task = asyncio.create_task(
-                self.tts.ensure_async(direct_text, voice, speed, timeout=tts_wait, priority=0, lane="spec")
+                self.tts.ensure_async(direct_text, direct_voice, speed, timeout=tts_wait, priority=0, lane="spec")
             )
             # 2) 同时请求 LLM，只给很短的并行预算；超时就播已经/即将就绪的原句
             budget_ms = max(80, int(settings.llm_parallel_ms))
@@ -1227,12 +1300,14 @@ class CoachSession:
                             latency_ms=int((time.perf_counter() - llm_t0) * 1000))
 
             if hint.provider == "llm" and normalize_text(hint.text) != normalize_text(direct_text):
-                # LLM 在预算内返回了不同改写：在主声道合成改写句，超时则退回已就绪原句
+                # LLM 在预算内返回了不同改写：按改写句语言选音色，在主声道合成；超时退回已就绪原句
+                voice = self._voice_for_text(hint.text)
+                hint_wait = self._tts_wait_for(voice)
                 hint_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(hint.text, voice, speed))
                 ts = time.perf_counter()
                 try:
                     audio_path = await self.tts.ensure_async(
-                        hint.text, voice, speed, timeout=min(tts_wait, 0.70), priority=0, lane="main"
+                        hint.text, voice, speed, timeout=min(hint_wait, 0.70), priority=0, lane="main"
                     )
                 except Exception:
                     audio_path = None
@@ -1240,11 +1315,13 @@ class CoachSession:
                 if audio_path is None:
                     audio_path = await fallback_task
                     tts_cached = bool(audio_path and direct_was_cached)
+                    final_voice = direct_voice
                     hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
                                 fallback_reason="改写语音未在预算内合成，已播原句保底",
                                 target_cue=target_idx, latency_ms=hint.latency_ms)
                 else:
                     tts_cached = bool(hint_was_cached)
+                    final_voice = voice
             else:
                 # LLM 没返回 / 返回的就是原句 → 直接用保底声道音频
                 ts = time.perf_counter()
@@ -1254,6 +1331,7 @@ class CoachSession:
                     audio_path = None
                 tts_ms = int((time.perf_counter() - ts) * 1000)
                 tts_cached = bool(audio_path and direct_was_cached)
+                final_voice = direct_voice
                 if hint is None:
                     hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
                                 fallback_reason="使用原句保底", target_cue=target_idx)
@@ -1273,6 +1351,9 @@ class CoachSession:
             # 生成 TTS（滑动前瞻命中缓存时直接返回，通常 <20ms）。
             # 小雅（Piper 神经语音）首合成约 0.3–0.6s，最多等 1.15s；
             # 小语（MeloTTS 更细腻）单句约 1.0–1.9s，未命中前瞻时给 2.3s 等待。
+            voice = self._voice_for_text(hint.text)
+            final_voice = voice
+            tts_wait = self._tts_wait_for(voice)
             hint_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(hint.text, voice, speed))
             ts = time.perf_counter()
             try:
@@ -1306,8 +1387,8 @@ class CoachSession:
         cue_for_whisper = hint.target_cue
         if cue_for_whisper is None or cue_for_whisper >= len(self.script.cues):
             cue_for_whisper = trigger_cue
-        audio_url = self.tts.url_for(hint.text, cfg["voice"], int(cfg["speed"])) if audio_path else None
-        audio_key = (self.tts.cache_key(hint.text, cfg["voice"], int(cfg["speed"])) if audio_path else None)
+        audio_url = self.tts.url_for(hint.text, final_voice, int(cfg["speed"])) if audio_path else None
+        audio_key = (self.tts.cache_key(hint.text, final_voice, int(cfg["speed"])) if audio_path else None)
 
         whisper = {
             "id": "w_" + uuid.uuid4().hex[:10],
@@ -1322,7 +1403,7 @@ class CoachSession:
             "grounded": hint.grounded,
             "audio_url": audio_url,
             "audio_key": audio_key,
-            "voice": cfg["voice"],
+            "voice": final_voice,
             "speed": int(cfg["speed"]),
             "stall_seconds": stall_seconds,
             "threshold": threshold_at_trigger,
@@ -1537,6 +1618,8 @@ class CoachSession:
             "type": "session_state",
             "session_id": self.id,
             "script_id": self.script.id,
+            "language": self.script_language,
+            "asr_lang": self.asr_lang,
             "started": self.started,
             "paused": self.paused,
             "holding": self.holding,
@@ -1581,6 +1664,8 @@ class CoachSession:
             "type": "session_state",
             "session_id": self.id,
             "script_id": self.script.id,
+            "language": self.script_language,
+            "asr_lang": self.asr_lang,
             "started": False,
             "paused": False,
             "holding": False,

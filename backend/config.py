@@ -70,6 +70,18 @@ VOICE_PROFILES = {
         "base_speed": 1.0,
         "threads": 8,
     },
+    "en_lessac": {
+        "id": "en_lessac",
+        "name": "Lessac",
+        "style": "英文自然女声",
+        "desc": "Piper 英文神经语音，朗读英文地道自然；双语/英文稿本的英文句子会自动使用",
+        "engine": "piper_en",
+        "subdir": "vits-piper-en_US-lessac-medium",
+        "model_file": "en_US-lessac-medium.onnx",
+        "speaker_id": 0,
+        "base_speed": 1.0,
+        "threads": 4,
+    },
 }
 DEFAULT_VOICE = "xiaoya"
 
@@ -97,6 +109,19 @@ class Settings:
         "EAR_ASR_FINAL_DIR",
         str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-paraformer-zh-small-2024-03-09"),
     )))
+    # 双语语音识别：英文/中英混合稿本自动切换到本地双语流式模型
+    asr_bilingual_enabled: bool = field(default_factory=lambda: os.getenv("EAR_ASR_BILINGUAL_ENABLED", "1") not in ("0", "false", "False"))
+    asr_bilingual_threads: int = field(default_factory=lambda: _env_int("EAR_ASR_BILINGUAL_THREADS", 2))
+    asr_bilingual_dir: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_ASR_BILINGUAL_DIR",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"),
+    )))
+    asr_bilingual_fallback_dir: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_ASR_BILINGUAL_FALLBACK_DIR",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-streaming-paraformer-bilingual-zh-en"),
+    )))
+    # 双语稿本：英文句子自动使用英文音色（MeloTTS zh_en / 后续可替换英文 Piper）
+    bilingual_auto_voice: bool = field(default_factory=lambda: os.getenv("EAR_BILINGUAL_AUTO_VOICE", "1") not in ("0", "false", "False"))
     # 不稳定 partial 需要连续确认的帧数（单调增长仍即时生效，不额外加延迟）
     asr_stable_frames: int = field(default_factory=lambda: max(1, _env_int("EAR_ASR_STABLE_FRAMES", 2)))
     # 脚本热词纠错与语义召回兜底

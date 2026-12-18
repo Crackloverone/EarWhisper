@@ -12,17 +12,29 @@ from typing import Optional
 import httpx
 
 from .config import settings
+from .lang import is_english_dominant
 from .script_model import ScriptModel, normalize_text
 
 SYSTEM_PROMPT = (
     "你是耳返提词器。请把用户给出的「紧接其后的原稿」从第一个字开始原样念出来，最多22个字，"
     "必须逐字忠实，不得漏掉开头的词、跳字、续写、改写、解释或添加任何字。只输出这段提词文字，不要引号。"
 )
+SYSTEM_PROMPT_EN = (
+    "You are a discreet earpiece teleprompter. Repeat the given NEXT SCRIPT TEXT verbatim from its very first word, "
+    "at most 12 words. Do not omit leading words, skip words, continue, paraphrase, explain, or add anything. "
+    "Output only the prompt text, without quotes."
+)
 
 _PREFIX_RE = re.compile(
     r"^(?:提词|提示|下一句|接下来|你可以说|请说|耳语|答案|输出)[：:\s]*"
 )
-_SUFFIX_RE = re.compile(r"(?:请继续|继续吧|加油|谢谢)[。！!…\s]*$")
+# 英文提示前缀只有带冒号/破折号时才剥离，避免误删原稿本身以 Next/Say 开头的词
+_PREFIX_RE_EN = re.compile(
+    r"^(?:hint|prompt|next line|next sentence|you can say|answer|output)\s*[:：\-—]\s*",
+    re.IGNORECASE,
+)
+_SUFFIX_RE = re.compile(r"(?:请继续|继续吧|加油|谢谢)[。！!….!\s]*$")
+_SUFFIX_RE_EN = re.compile(r"(?:please continue|please go on|continue)\s*[.!…]*$", re.IGNORECASE)
 _QUOTES = "「」『』“”\"'‘’《》【】[]()（） \t\r\n"
 
 
@@ -44,14 +56,39 @@ def longest_common_substring(a: str, b: str) -> int:
     return best
 
 
-def clean_raw_hint(raw: str) -> str:
+def _tidy_spaces(text: str) -> str:
+    """中文之间去空格；英文单词之间保留单个空格。"""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    # 两个汉字之间的空白删掉，保持中文原行为
+    t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", t)
+    # 标点前不留空格；中英文标点后按需保留英文空格
+    t = re.sub(r"\s+([，。！？；：、,.!?;:])", r"\1", t)
+    return t
+
+
+def clean_raw_hint(raw: str, english: bool = False) -> str:
     text = (raw or "").strip()
     text = re.sub(r"```.*?```", "", text, flags=re.S).strip()
-    text = re.sub(r"\s+", "", text)
-    text = _PREFIX_RE.sub("", text)
-    text = text.strip().strip(_QUOTES)
-    text = _SUFFIX_RE.sub("", text).strip().strip(_QUOTES)
+    text = _tidy_spaces(text)
+    if english:
+        text = _PREFIX_RE_EN.sub("", text)
+        text = text.strip().strip(_QUOTES)
+        text = _SUFFIX_RE_EN.sub("", text).strip().strip(_QUOTES)
+    else:
+        text = _PREFIX_RE.sub("", text)
+        text = text.strip().strip(_QUOTES)
+        text = _SUFFIX_RE.sub("", text).strip().strip(_QUOTES)
     # 仅取第一句，防止模型补充解释
+    if english:
+        m = re.search(r"[.!?](?:\s|$)", text)
+        if m and len(normalize_text(text[:m.start()])) >= 4:
+            text = text[:m.start() + 1].strip()
+        limit = 84
+        if len(text) > limit:
+            cut = text.rfind(" ", 0, limit)
+            text = text[:cut if cut > 20 else limit].rstrip(" ,;:")
+        return text.strip(_QUOTES)
+
     for sep in ("\n", "。", "！", "？"):
         if sep in text[:-1]:
             head = text.split(sep, 1)[0]
@@ -279,19 +316,31 @@ class LLMService:
             return direct("script", fallback=True, reason="Ollama 不可用")
         timeout_s = max(0.25, (timeout_ms or settings.ollama_timeout_ms) / 1000.0)
 
-        context_lines = [
-            f"当前句原稿：{target_text}",
-            f"已说：{spoken_for_target if spoken_for_target else '（还没开始）'}",
-            f"紧接其后的原稿：{target_remaining or target_text}",
-        ]
-        if next_cue and target_cue.index == ci:
-            context_lines.append(f"下一句参考（不要提前说出来）：{next_cue.text}")
-        user_prompt = "\n".join(context_lines) + "\n从第一个字开始直接复述「紧接其后的原稿」："
+        turn_english = is_english_dominant(target_remaining or target_text)
+        if turn_english:
+            context_lines = [
+                f"Current script sentence: {target_text}",
+                f"Already spoken: {spoken_for_target if spoken_for_target else '(not started yet)'}",
+                f"Next script text: {target_remaining or target_text}",
+            ]
+            if next_cue and target_cue.index == ci:
+                context_lines.append(f"Next sentence for reference only (do not say it early): {next_cue.text}")
+            user_prompt = "\n".join(context_lines) + "\nRepeat the NEXT SCRIPT TEXT verbatim from its very first word:"
+        else:
+            context_lines = [
+                f"当前句原稿：{target_text}",
+                f"已说：{spoken_for_target if spoken_for_target else '（还没开始）'}",
+                f"紧接其后的原稿：{target_remaining or target_text}",
+            ]
+            if next_cue and target_cue.index == ci:
+                context_lines.append(f"下一句参考（不要提前说出来）：{next_cue.text}")
+            user_prompt = "\n".join(context_lines) + "\n从第一个字开始直接复述「紧接其后的原稿」："
         # 只允许忠于“要提示的那一小句”，防止模型把后面的整句也一起读出来
         grounding_scope = target_remaining or target_text
 
         try:
-            call = self._call_openai(user_prompt) if use_api else self._call_ollama(user_prompt)
+            call = (self._call_openai(user_prompt, english=turn_english) if use_api
+                    else self._call_ollama(user_prompt, english=turn_english))
             raw, model_name, provider = await _await_with_timeout(call, timeout_s)
         except asyncio.TimeoutError:
             ms = int((time.perf_counter() - t0) * 1000)
@@ -304,7 +353,7 @@ class LLMService:
             self.last_error = str(exc)
             return direct("script-fallback", fallback=True, reason="模型调用失败，已回退原句", latency=ms)
 
-        hint_text = clean_raw_hint(raw)
+        hint_text = clean_raw_hint(raw, english=turn_english)
         latency_ms = int((time.perf_counter() - t0) * 1000)
         if not hint_text or not is_grounded(hint_text, grounding_scope):
             return direct("script-fallback", fallback=True, reason="模型输出偏离原稿，已回退原句", latency=latency_ms)
@@ -319,17 +368,23 @@ class LLMService:
             target_cue=target_cue.index,
         )
 
-    async def _call_ollama(self, user_prompt: str) -> tuple[str, str, str]:
+    async def _call_ollama(self, user_prompt: str, english: bool = False) -> tuple[str, str, str]:
         client = self._get_client()
+        prompt = SYSTEM_PROMPT_EN if english else SYSTEM_PROMPT
         payload = {
             "model": self.ollama_model,
             "stream": False,
             "keep_alive": "30m",
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "options": {"temperature": 0.0, "num_predict": 28, "num_ctx": 512, "top_p": 0.7},
+            "options": {
+                "temperature": 0.0,
+                "num_predict": 40 if english else 28,
+                "num_ctx": 640 if english else 512,
+                "top_p": 0.7,
+            },
         }
         r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
         r.raise_for_status()
@@ -337,7 +392,7 @@ class LLMService:
         text = (data.get("message") or {}).get("content", "")
         return text, self.ollama_model, "ollama"
 
-    async def _call_openai(self, user_prompt: str) -> tuple[str, str, str]:
+    async def _call_openai(self, user_prompt: str, english: bool = False) -> tuple[str, str, str]:
         client = self._get_client()
         base = settings.openai_base_url.rstrip("/")
         if not base.endswith("/v1") and "/chat/completions" not in base:
@@ -349,9 +404,9 @@ class LLMService:
         payload = {
             "model": settings.openai_model,
             "temperature": 0.1,
-            "max_tokens": 48,
+            "max_tokens": 64 if english else 48,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": SYSTEM_PROMPT_EN if english else SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
         }

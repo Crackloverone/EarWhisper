@@ -20,9 +20,11 @@ from typing import Optional
 import numpy as np
 
 from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
+from .lang import is_english_dominant
 
 ENGINE_LABELS = {
     "piper": "Piper 神经语音",
+    "piper_en": "English Piper",
     "melo": "MeloTTS 神经语音",
 }
 
@@ -37,8 +39,19 @@ _TRIM_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9，。！？.!?% ]")
 
 
 def sanitize_tts_text(text: str) -> str:
-    """把稿件里的符号整理成 MeloTTS 词典与规则更稳的写法（不改变朗读内容）。"""
+    """把稿件里的符号整理成 TTS 词典与规则更稳的写法（不改变朗读内容）。"""
     raw = (text or "").strip()
+    if is_english_dominant(raw):
+        # 英文句子保留单词间空格和英文标点，避免合成器把多个单词粘在一起或读中文全角符号
+        t = _BRACKETS_RE.sub("", raw)
+        t = re.sub(r"[^\x20-\x7E]", " ", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        t = re.sub(r"\s+([,.!?;:])", r"\1", t)
+        t = re.sub(r"[.]{2,}", ".", t)
+        t = t.strip(" ,")
+        if t and t[-1] not in ".!?":
+            t += "."
+        return t or raw
     t = _BRACKETS_RE.sub("", raw)
     t = t.translate(_TO_PUNCT)
     t = re.sub(r"\s+", " ", t)
@@ -49,6 +62,89 @@ def sanitize_tts_text(text: str) -> str:
     if t and t[-1] not in "。！？.!?":
         t += "。"
     return t
+
+
+_EN_LEXICON: Optional[set[str]] = None
+_EN_LEXICON_FAILED = False
+_EN_LEXICON_LOCK = threading.Lock()
+_EN_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+
+
+def _english_lexicon() -> Optional[set[str]]:
+    """加载英文 Piper 共用的 lexicon-en-us.txt 词表，用于识别 OOV 词并按词根拆分。"""
+    global _EN_LEXICON, _EN_LEXICON_FAILED
+    if _EN_LEXICON is not None or _EN_LEXICON_FAILED:
+        return _EN_LEXICON
+    with _EN_LEXICON_LOCK:
+        if _EN_LEXICON is not None or _EN_LEXICON_FAILED:
+            return _EN_LEXICON
+        try:
+            path = Path(settings.models_dir) / "vits-piper-en_US-lessac-medium" / "lexicon.txt"
+            words: set[str] = set()
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line or line.startswith("#") or " " not in line:
+                        continue
+                    w = line.split(" ", 2)[0].strip().lower()
+                    if w and " " not in w:
+                        words.add(w)
+            _EN_LEXICON = words
+        except Exception:
+            _EN_LEXICON_FAILED = True
+            _EN_LEXICON = None
+    return _EN_LEXICON
+
+
+def _split_oov_word(word: str, lexicon: set[str]) -> Optional[list[str]]:
+    """把词典里没有的英文长词拆成若干词典内短词（如 teleprompting → tele prompting）。"""
+    low = word.lower()
+    memo: dict[int, Optional[list[str]]] = {}
+
+    def solve(i: int) -> Optional[list[str]]:
+        if i >= len(low):
+            return []
+        if i in memo:
+            return memo[i]
+        # 优先尝试更长的词根，减少拆分片段
+        for j in range(len(low), i + 1, -1):
+            part = low[i:j]
+            if len(part) >= 2 and part in lexicon:
+                rest = solve(j)
+                if rest is not None:
+                    memo[i] = [part] + rest
+                    return memo[i]
+        memo[i] = None
+        return None
+
+    parts = solve(0)
+    if parts and len(parts) >= 2:
+        return parts
+    return None
+
+
+def prepare_english_tts_text(text: str) -> str:
+    """英文 Piper（sherpa-onnx 2.x 纯词典前端）遇到 OOV 会直接跳过该词：
+    这里在合成前把未收录的英文词拆成词典内的已知词根，或把短全大写缩写拆成字母，减少漏读。"""
+    lexicon = _english_lexicon()
+    if not lexicon or not text:
+        return text
+
+    def repl(match: re.Match) -> str:
+        token = match.group(0)
+        low = token.lower()
+        if low in lexicon:
+            return token
+        if low.endswith("'s") and low[:-2] in lexicon:
+            return token
+        parts = _split_oov_word(low, lexicon)
+        if parts:
+            return " ".join(parts)
+        # 全大写技术缩写：A S R → 逐个字母读
+        if token.isupper() and 2 <= len(token) <= 5 and all(ch.lower() in lexicon for ch in token):
+            return " ".join(token)
+        return token
+
+    return _EN_WORD_RE.sub(repl, text)
 
 
 def _apply_whisper_tone(raw: Path, out: Path) -> bool:
@@ -159,6 +255,8 @@ class TTSService:
     def _root_for(self, prof: dict) -> Path:
         if prof["engine"] == "piper":
             return Path(settings.tts_piper_dir)
+        if prof["engine"] == "piper_en":
+            return Path(settings.models_dir) / prof["subdir"]
         return Path(settings.tts_model_dir)
 
     def _load_engines(self) -> None:
@@ -175,8 +273,11 @@ class TTSService:
                 continue
             root = self._root_for(prof)
             model = root / prof["model_file"]
+            is_melo = prof["engine"] == "melo"
+            # sherpa-onnx 2.x 已移除内置 espeak 前端，Piper（中文/英文）统一走 lexicon.txt
+            # （英文模型使用 lexicon-en-us.txt，保存为 lexicon.txt）
             required = [model, root / "lexicon.txt", root / "tokens.txt"]
-            if prof["engine"] == "melo":
+            if is_melo:
                 required.append(root / "dict")
             missing = [p.name for p in required if not p.exists()]
             if missing:
@@ -191,7 +292,7 @@ class TTSService:
                     "lexicon": str(root / "lexicon.txt"),
                     "tokens": str(root / "tokens.txt"),
                 }
-                if prof["engine"] == "melo":
+                if is_melo:
                     vits_kwargs["dict_dir"] = str(root / "dict")
                 cfg = sherpa_onnx.OfflineTtsConfig(
                     model=sherpa_onnx.OfflineTtsModelConfig(
@@ -208,7 +309,7 @@ class TTSService:
                 # 并行保底声道：仅为 Piper 克隆一份轻量引擎（约 60MB），
                 # 卡顿时一边用 spec 声道合成原句、一边等 LLM 改写，互不阻塞。
                 tts_spec = None
-                if engine_key == "piper" and settings.tts_speculative_lane:
+                if engine_key.startswith("piper") and settings.tts_speculative_lane:
                     try:
                         spec_cfg = sherpa_onnx.OfflineTtsConfig(
                             model=sherpa_onnx.OfflineTtsModelConfig(
@@ -395,33 +496,38 @@ class TTSService:
         eng = self._engines.get(prof["engine"]) if prof else None
         return bool(self.available and eng is not None and eng.get("tts_spec") is not None)
 
-    def enqueue_lookahead(self, texts: list[str], voice: str = DEFAULT_VOICE, speed: int = 0) -> int:
-        """非阻塞滑动前瞻预合成：把即将讲到的 1–2 句压入低优先级队列，同时丢弃过期的旧前瞻任务。"""
+    def enqueue_lookahead(self, texts: list[str], voice: str = DEFAULT_VOICE, speed: int = 0,
+                          voices: Optional[list[str]] = None) -> int:
+        """非阻塞滑动前瞻预合成：把即将讲到的 1–2 句压入低优先级队列，同时丢弃过期的旧前瞻任务。
+
+        voices 可选：与 texts 一一对应，用于中英双语稿本里逐句切换中/英文音色。
+        """
         if not texts or not self.available or not self._engines or self._closed:
             return 0
-        prof = self._profile(voice)
-        eng = self._engines.get(prof["engine"])
-        if eng is None:
-            return 0
-        voice = prof["id"]
         speed = max(-1, min(1, int(speed)))
-        factor = self._speed_factor(prof, speed)
-        # Piper 有独立 spec 声道，前瞻走 spec 声道完全不占主声道；MeloTTS 走主声道低优先级 (priority=2)
-        lane = "spec" if eng.get("tts_spec") is not None else "main"
-        desired: list[tuple[str, Path]] = []
+        desired: list[tuple[str, Path, dict, str, str, float]] = []
         seen_paths: set[Path] = set()
-        for raw_text in texts:
+        for idx, raw_text in enumerate(texts):
             raw = (raw_text or "").strip()
             if not raw:
                 continue
-            path = self.path_for(raw, voice, speed)
+            wanted = voices[idx] if voices and idx < len(voices) and voices[idx] else voice
+            prof = self._profile(wanted)
+            eng = self._engines.get(prof["engine"]) if prof else None
+            if eng is None:
+                continue
+            voice_id = prof["id"]
+            factor = self._speed_factor(prof, speed)
+            path = self.path_for(raw, voice_id, speed)
             if path in seen_paths:
                 continue
             seen_paths.add(path)
             if self._cached(path):
                 self._touch_cache(path)
                 continue
-            desired.append((raw, path))
+            # Piper 有独立 spec 声道，前瞻走 spec 声道完全不占主声道；MeloTTS 走主声道低优先级 (priority=2)
+            lane = "spec" if eng.get("tts_spec") is not None else "main"
+            desired.append((raw, path, prof, voice_id, lane, factor))
 
         enqueued = 0
         with self._cond:
@@ -431,8 +537,7 @@ class TTSService:
                     existing.state = "cancelled"
                     existing.event.set()
                     self._jobs.pop(k, None)
-            target_heap = self._heap_spec if lane == "spec" else self._heap
-            for raw, path in desired:
+            for raw, path, prof, voice_id, lane, factor in desired:
                 if self._cached(path):
                     continue
                 key = f"{lane}:{path}"
@@ -445,10 +550,11 @@ class TTSService:
                     continue
                 job = _Job(
                     key=key, text=raw, tts_text=sanitize_tts_text(raw), path=path,
-                    voice=voice, engine_key=prof["engine"], speed=speed, speed_factor=factor,
+                    voice=voice_id, engine_key=prof["engine"], speed=speed, speed_factor=factor,
                     priority=2, seq=next(self._seq), lane=lane,
                 )
                 self._jobs[key] = job
+                target_heap = self._heap_spec if lane == "spec" else self._heap
                 heapq.heappush(target_heap, (2, job.seq, job))
                 enqueued += 1
             if enqueued > 0:
@@ -577,7 +683,13 @@ class TTSService:
             raise RuntimeError("语音引擎不可用")
         sid = int(prof.get("speaker_id", 0))
         generator = engine.get("tts_spec") if (job.lane == "spec" and engine.get("tts_spec") is not None) else engine["tts"]
-        audio = generator.generate(job.tts_text, sid=sid, speed=job.speed_factor)
+        tts_text = job.tts_text
+        if job.engine_key == "piper_en":
+            try:
+                tts_text = prepare_english_tts_text(tts_text)
+            except Exception:
+                tts_text = job.tts_text
+        audio = generator.generate(tts_text, sid=sid, speed=job.speed_factor)
         samples = np.asarray(audio.samples, dtype=np.float32)
         sr = int(audio.sample_rate or engine.get("sample_rate") or self._sample_rate or 44100)
         if samples.size == 0:
