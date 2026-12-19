@@ -669,6 +669,45 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     }
   }, [handleChunk, notify, sendWs, stopCapture])
 
+  // Bluetooth headset media buttons are routed through the browser Media Session API.
+  useEffect(() => {
+    const mediaSession = navigator.mediaSession
+    if (!mediaSession) return undefined
+
+    const active = session.started && !session.finished
+    const setHandler = (action, handler) => {
+      try { mediaSession.setActionHandler(action, handler) } catch (e) { /* unsupported action */ }
+    }
+
+    if (!active) {
+      mediaSession.playbackState = 'none'
+      return undefined
+    }
+
+    if (typeof MediaMetadata !== 'undefined') {
+      try {
+        mediaSession.metadata = new MediaMetadata({
+          title: script.title || '耳语提词',
+          artist: 'EarWhisper',
+        })
+      } catch (e) { /* metadata is optional */ }
+    }
+
+    mediaSession.playbackState = session.paused ? 'paused' : 'playing'
+    setHandler('pause', () => {
+      if (startedRef.current && !pausedRef.current && !finishedRef.current) pauseSession()
+    })
+    setHandler('play', () => {
+      if (startedRef.current && pausedRef.current && !finishedRef.current) void resumeSession()
+    })
+
+    return () => {
+      setHandler('pause', null)
+      setHandler('play', null)
+      mediaSession.playbackState = 'none'
+    }
+  }, [pauseSession, resumeSession, script.title, session.finished, session.paused, session.started])
+
   const finishSession = useCallback(() => {
     stopCapture()
     whisperPlayer.stop()
