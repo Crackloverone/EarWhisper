@@ -415,8 +415,21 @@ def normalize_for_script(text: str, script_language: str) -> str:
 
 
 def build_script(raw_text: str, title: str | None = None, scene: str = "自定义",
-                 source: str = "custom", script_id: str | None = None) -> ScriptModel:
-    paragraphs = parse_paragraphs(raw_text)
+                 source: str = "custom", script_id: str | None = None,
+                 cue_segments: list[str] | None = None) -> ScriptModel:
+    if cue_segments is None:
+        paragraphs = parse_paragraphs(raw_text)
+    else:
+        if len(cue_segments) > 500 or sum(len(part) for part in cue_segments) > 20000:
+            raise ValueError("自定义分段数量或长度超出限制")
+        cleaned_segments = [clean_raw_text(part).replace("\n", " ").strip() for part in cue_segments]
+        cleaned_segments = [part for part in cleaned_segments if normalize_text(part)]
+        script_lang = detect_script_language(raw_text)
+        expected = normalize_for_script(clean_raw_text(raw_text), script_lang)
+        actual = "".join(normalize_for_script(part, script_lang) for part in cleaned_segments)
+        if not cleaned_segments or actual != expected:
+            raise ValueError("分段内容与正文不一致，请重新调整分段")
+        paragraphs = [cleaned_segments]
     script_lang = detect_script_language(raw_text)
     cues: list[Cue] = []
     cursor = 0

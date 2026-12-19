@@ -37,6 +37,7 @@ class ScriptCreateBody(BaseModel):
     title: str = Field(default="", max_length=120)
     text: str = Field(min_length=1, max_length=20000)
     scene: str = Field(default="自定义", max_length=20)
+    cue_segments: Optional[list[str]] = Field(default=None, max_length=500)
 
 
 class ScriptUpdateBody(BaseModel):
@@ -349,7 +350,11 @@ async def create_script(body: ScriptCreateBody):
     scene = (body.scene or "自定义").strip() or "自定义"
     if not raw:
         raise HTTPException(status_code=400, detail="稿子内容不能为空")
-    script = build_script(raw, title=title, scene=scene, source="custom")
+    try:
+        script = build_script(raw, title=title, scene=scene, source="custom",
+                              cue_segments=body.cue_segments)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not script.cues:
         raise HTTPException(status_code=400, detail="没有识别到可朗读的正文，请检查稿子内容")
     app.state.store.save(script)
