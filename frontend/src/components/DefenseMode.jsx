@@ -74,6 +74,7 @@ export default function DefenseMode({
   const [autoNotice, setAutoNotice] = useState('')
   const [attachedElapsed, setAttachedElapsed] = useState(0)
   const [attachedStopping, setAttachedStopping] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
 
   useEffect(() => {
     if (!attached) return undefined
@@ -351,176 +352,130 @@ export default function DefenseMode({
   const overallPct = Math.max(0, Math.min(100, Math.round((Number(effAlign?.overall_progress) || 0) * 100)))
 
   return (
-    <div className="defense-mode">
-      <div className="defense-hero">
-        <div className="defense-hero-title">
-          <ShieldCheck size={22} />
+    <div className="defense-mode defense-compact">
+      <header className="defense-bar">
+        <div className="defense-bar-title">
+          <span className="defense-bar-icon"><ShieldCheck size={18} /></span>
           <div>
-            <h2>{attached ? '答辩环节 · 提问、点评与智能纪要' : '答辩模式 · 全程录音与智能纪要'}</h2>
-            <p>{attached
-              ? '汇报已结束，录音不中断；请继续作答或点评。结束后自动离线转写、按主讲人声纹区分学生与评委，并结合答辩稿生成结构化纪要。'
-              : '汇报阶段与演讲模式共用同一套提词器；一键录音，汇报结束后自动离线转写、声纹区分学生与评委，并结合答辩稿与术语库生成结构化纪要。'}</p>
+            <h2>{attached ? '答辩环节 · 提问与点评' : '答辩模式'}</h2>
+            <p>{script?.title || '未选择答辩稿'}{attached ? ' · 汇报已结束，录音继续，结束后自动生成纪要' : ' · 汇报阶段与演讲共用同一套提词台'}</p>
           </div>
         </div>
-        <div className="defense-hero-meta">
-          <span>当前答辩稿：<b>{script?.title || '未选择'}</b></span>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => openWorkbench(effActiveSid || '')}>
-            <History size={14} /> 答辩记录与复盘工作台
+        <div className="defense-bar-actions">
+          {effPresenter && effPresenter.locked ? (
+            <span className="defense-vp-chip is-locked"><ShieldCheck size={12} /> 声纹已锁定</span>
+          ) : running ? (
+            <span className="defense-vp-chip"><Loader2 size={12} className="spin" /> 声纹采集中</span>
+          ) : null}
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setHistoryOpen((v) => !v)}>
+            <History size={14} /> 历史记录{sessions.length ? ` (${sessions.length})` : ''}
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => openWorkbench(effActiveSid || (effEndedInfo && effEndedInfo.session_id) || '')}>
+            <FileAudio size={14} /> 纪要工作台
           </button>
         </div>
-      </div>
+      </header>
 
       {err ? <div className="defense-alert"><AlertTriangle size={15} /> {err}</div> : null}
+      {effAutoNotice ? <div className="defense-auto-notice" role="status"><Sparkles size={15} /> {effAutoNotice}</div> : null}
 
-      <section className={`defense-stage ${running ? 'is-recording' : ''}`}>
-        <div className="defense-stage-main">
+      <section className={`defense-console ${running ? 'is-recording' : ''}`}>
+        <div className="defense-console-head">
           <div className="defense-status-line">
             <span className={`defense-dot ${running ? 'is-on' : ''}`} />
-            <b>{running ? '正在录音' : effPhase === 'ending' ? '正在收尾写入 WAV…' : effPhase === 'ended' ? '答辩录音已结束' : '准备开始答辩'}</b>
+            <b>{running ? (effActivePhase === 'presentation' ? '正在录音 · 汇报中' : effActivePhase === 'feedback' ? '正在录音 · 老师点评' : '正在录音 · 老师提问') : effPhase === 'ending' ? '正在保存录音…' : effPhase === 'ended' ? '答辩录音已结束' : '准备开始答辩'}</b>
             <span className="defense-timer"><Clock3 size={15} /> {fmtClock(effElapsed)}</span>
           </div>
-
           {running ? (
-            <>
-              <div className="defense-level"><i style={{ width: `${Math.round((effLevel || 0) * 100)}%` }} /></div>
-              <div className="defense-phase-row">
-                <span className="defense-phase-label">答辩阶段</span>
-                {PHASES.map((p) => (
-                  <button key={p.id} type="button" className={`defense-phase-btn ${effActivePhase === p.id ? 'is-on' : ''}`}
-                    onClick={() => setPhaseMode(p.id)}>{p.label}</button>
-                ))}
-                <span className="defense-tip">录音仅保存在本机；可切换阶段便于后续纪要归类</span>
-              </div>
-            </>
-          ) : attached ? null : (
-            <div className="defense-consent-row">
-              <label className="defense-consent">
-                <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-                已获得现场录音授权，同意本机录制并用于本次答辩复盘
-              </label>
-              {capInfo && !capInfo.available ? (
-                <span className="defense-cap-warn"><AlertTriangle size={13} /> 离线转写不可用：{capInfo.message || capInfo.code}</span>
-              ) : (
-                <span className="defense-cap-ok"><CheckCircle2 size={13} /> 本地离线模型就绪（Paraformer + Silero VAD + ERes2Net 声纹）</span>
-              )}
+            <div className="defense-phase-row">
+              {PHASES.map((p) => (
+                <button key={p.id} type="button" className={`defense-phase-btn ${effActivePhase === p.id ? 'is-on' : ''}`}
+                  onClick={() => setPhaseMode(p.id)}>{p.label}</button>
+              ))}
             </div>
-          )}
+          ) : null}
+        </div>
 
-          <div className="defense-controls">
-            {running ? (
-              attached ? (
-                <button type="button" className="btn defense-btn-stop" disabled={attachedStopping}
-                  onClick={() => { setAttachedStopping(true); if (onAttachedEnd) onAttachedEnd() }}>
-                  {attachedStopping ? <Loader2 size={16} className="spin" /> : <Square size={16} fill="currentColor" />}
-                  {attachedStopping ? '正在保存答辩录音…' : '结束答辩并生成纪要'}
-                </button>
-              ) : (
-                <button type="button" className="btn defense-btn-stop" onClick={stop} disabled={phase === 'ending'}>
-                  <Square size={16} fill="currentColor" /> 结束答辩并生成纪要
-                </button>
-              )
-            ) : effPhase === 'ending' ? (
-              <button type="button" className="btn defense-btn-start" disabled><Loader2 size={16} className="spin" /> 正在保存录音…</button>
-            ) : attached ? (
-              <button type="button" className="btn defense-btn-start" onClick={() => { if (onAttachedRestart) onAttachedRestart() }}>
-                <Mic size={17} /> 再来一场答辩
+        {running ? <div className="defense-level"><i style={{ width: `${Math.round((effLevel || 0) * 100)}%` }} /></div> : null}
+
+        {!running && !attached && effPhase !== 'ended' ? (
+          <div className="defense-consent-row">
+            <label className="defense-consent">
+              <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
+              已获得现场录音授权，仅在本机录音并用于本次答辩复盘
+            </label>
+            {capInfo && !capInfo.available ? (
+              <span className="defense-cap-warn"><AlertTriangle size={13} /> 离线转写不可用：{capInfo.message || capInfo.code}</span>
+            ) : (
+              <span className="defense-cap-ok"><CheckCircle2 size={13} /> 本地离线转写与声纹就绪 · 仅保存在本机</span>
+            )}
+          </div>
+        ) : null}
+
+        <div className="defense-controls">
+          {running ? (
+            attached ? (
+              <button type="button" className="btn defense-btn-stop" disabled={attachedStopping}
+                onClick={() => { setAttachedStopping(true); if (onAttachedEnd) onAttachedEnd() }}>
+                {attachedStopping ? <Loader2 size={16} className="spin" /> : <Square size={16} fill="currentColor" />}
+                {attachedStopping ? '正在保存答辩录音…' : '结束答辩并生成纪要'}
               </button>
             ) : (
-              <button type="button" className="btn defense-btn-start" onClick={start}>
-                <Mic size={17} /> {phase === 'ended' ? '开始下一场答辩' : '开始答辩录音'}
+              <button type="button" className="btn defense-btn-stop" onClick={stop} disabled={phase === 'ending'}>
+                <Square size={16} fill="currentColor" /> 结束答辩并生成纪要
               </button>
-            )}
-            <button type="button" className="btn btn-ghost" onClick={() => openWorkbench(effActiveSid || (effEndedInfo && effEndedInfo.session_id) || '')}>
-              <FileAudio size={15} /> 查看历史记录的转写与复盘
+            )
+          ) : effPhase === 'ending' ? (
+            <button type="button" className="btn defense-btn-start" disabled><Loader2 size={16} className="spin" /> 正在保存录音…</button>
+          ) : attached ? (
+            <button type="button" className="btn defense-btn-start" onClick={() => { if (onAttachedRestart) onAttachedRestart() }}>
+              <Mic size={17} /> 再来一场答辩
             </button>
-          </div>
+          ) : (
+            <button type="button" className="btn defense-btn-start" onClick={start}>
+              <Mic size={17} /> {phase === 'ended' ? '开始下一场答辩' : '开始答辩录音'}
+            </button>
+          )}
+          {running && attached ? <span className="defense-control-tip">可随时切换上方阶段；录音与汇报阶段连续不中断</span> : null}
         </div>
 
-        <div className="defense-flow-card">
-          <h4><Sparkles size={15} /> 答辩后自动处理链路</h4>
-          <ol className="defense-flow-list">
-            <li className={running ? 'is-doing' : effPhase === 'ended' ? 'is-done' : ''}><span>1</span> 一键录音并保存 WAV</li>
-            <li className={stepIndex >= 0 || pipeline.stage === 'done' ? 'is-done' : ''}><span>2</span> 离线转文字（本地 Paraformer）</li>
-            <li className={pipeline.stage === 'speaker' || pipeline.stage === 'reviewing' || pipeline.stage === 'minutes' || pipeline.stage === 'done' ? 'is-done' : ''}><span>3</span> 声纹聚类区分学生 / 评委</li>
-            <li className={pipeline.stage === 'reviewing' || pipeline.stage === 'minutes' || pipeline.stage === 'done' ? 'is-done' : ''}><span>4</span> 原始转写 + 答辩稿 + 术语库 → 大模型纠错润色</li>
-            <li className={pipeline.stage === 'done' ? 'is-done' : ''}><span>5</span> 输出结构化纪要：汇报内容 / 老师提问 / 建议点评</li>
-          </ol>
-        </div>
+        {!running && effPhase !== 'ended' ? (
+          <div className="defense-flow-mini">
+            {PIPELINE_STEPS.map((s, i) => <span key={s.key}><i>{i + 1}</i>{s.label.replace('离线', '').replace('生成证据', '').replace('大模型', '模型')}</span>)}
+          </div>
+        ) : null}
       </section>
 
-      {effAutoNotice ? (
-        <div className="defense-auto-notice" role="status">
-          <Sparkles size={15} /> {effAutoNotice}
+      {attached && running ? (
+        <div className="defense-qa-strip">
+          <Users size={15} />
+          <span>答辩提问与点评进行中：系统会按汇报阶段锁定的主讲人声纹区分<b>主讲人</b>与<b>评委</b>，结束后分别写入纪要与转写记录。</span>
         </div>
       ) : null}
 
-      {attached && running ? (
-        <section className="defense-script-card">
+      {running && !attached && effActivePhase === 'presentation' ? (
+        <section className="defense-script-card defense-script-mini">
           <div className="defense-script-head">
-            <h4><Users size={15} /> 答辩提问与点评 · 录音继续</h4>
-            <div className="defense-script-meta">
-              {effPresenter && effPresenter.locked ? (
-                <span className="defense-vp-chip is-locked"><ShieldCheck size={13} /> 主讲人声纹已锁定</span>
-              ) : (
-                <span className="defense-vp-chip"><Loader2 size={13} className="spin" /> 正在确认主讲人声纹…</span>
-              )}
-            </div>
+            <h4><FileAudio size={15} /> 演讲稿 · 同步提词</h4>
+            <span className="tw-muted">进度 {overallPct}%</span>
           </div>
-          <p className="defense-qa-banner">
-            <Users size={15} /> 已进入答辩提问/点评环节：录音与提词耳语已分离，系统正按汇报阶段锁定的主讲人声纹区分<b>主讲人</b>与<b>其他发言人（评委）</b>，结束后在纪要与转写记录中分别标注。
-          </p>
-        </section>
-      ) : null}
-
-      {running && !attached ? (
-        <section className="defense-script-card">
-          <div className="defense-script-head">
-            <h4><FileAudio size={15} /> 演讲稿 · 与演讲模式同步提词</h4>
-            <div className="defense-script-meta">
-              {presenterInfo && presenterInfo.locked ? (
-                <span className="defense-vp-chip is-locked"><ShieldCheck size={13} /> 主讲人声纹已锁定</span>
-              ) : (
-                <span className="defense-vp-chip"><Loader2 size={13} className="spin" /> 正在采集主讲人声纹…</span>
-              )}
-              <span className="tw-muted">进度 {overallPct}%</span>
+          <div className="defense-script-body">
+            <div className="defense-cue-now">
+              <span className="defense-cue-tag">当前句 · 第 {activeCueIndex + 1}/{Math.max(1, cueList.length)} 句</span>
+              <p>{currentCue?.text || '等待开始汇报…'}</p>
             </div>
+            {nextCue ? <div className="defense-cue-next"><span>下一句</span><p>{nextCue.text}</p></div> : null}
+            {lastWhisper?.text ? <div className="defense-whisper-live"><span><Sparkles size={13} /> 耳返提词</span><p>{lastWhisper.text}</p></div> : null}
           </div>
-          <div className="tw-progress"><i style={{ width: `${overallPct}%` }} /></div>
-          {activePhase === 'presentation' ? (
-            <div className="defense-script-body">
-              <div className="defense-cue-now">
-                <span className="defense-cue-tag">当前句 · 第 {activeCueIndex + 1}/{Math.max(1, cueList.length)} 句</span>
-                <p>{currentCue?.text || '等待开始汇报…'}</p>
-              </div>
-              {nextCue ? (
-                <div className="defense-cue-next">
-                  <span>下一句</span>
-                  <p>{nextCue.text}</p>
-                </div>
-              ) : null}
-              {lastWhisper?.text ? (
-                <div className="defense-whisper-live">
-                  <span><Sparkles size={13} /> 耳返提词{lastWhisper.is_repeat ? '（再次提醒）' : ''}</span>
-                  <p>{lastWhisper.text}</p>
-                </div>
-              ) : (
-                <p className="tw-muted defense-script-tip">停顿或忘词时会像演讲模式一样自动给出耳语提示；讲到稿末或说出「我的汇报到此结束」将自动进入答辩提问环节。</p>
-              )}
-            </div>
-          ) : (
-            <p className="defense-qa-banner">
-              <Users size={15} /> 已进入答辩提问/点评环节：系统正根据汇报阶段锁定的主讲人声纹，区分<b>主讲人</b>与<b>其他发言人（评委）</b>，并在纪要与转写记录中分别标注。
-            </p>
-          )}
         </section>
       ) : null}
 
       {effPhase === 'ended' && effEndedInfo ? (
-        <section className="defense-result-card">
+        <section className="defense-result-card defense-result-compact">
           <div className="defense-result-head">
             <div>
               <h3><CheckCircle2 size={18} /> 录音已保存 · {fmtClock(effEndedInfo.duration_ms)}</h3>
-              <p className="tw-muted">会话 {effEndedInfo.session_id} · 文件保存在本机 data/defense/{effEndedInfo.session_id}/recording.wav</p>
+              <p className="tw-muted">会话 {effEndedInfo.session_id} · 本地文件 recording.wav</p>
             </div>
             <button type="button" className="btn btn-sm btn-dark" onClick={() => openWorkbench(effEndedInfo.session_id)}>
               <Users size={14} /> 打开答辩复盘工作台
@@ -532,9 +487,7 @@ export default function DefenseMode({
               const active = pipeline.stage === s.key || (s.key === 'transcribing' && ['starting', 'loading', 'vad', 'loading_models', 'asr', 'punc'].includes(pipeline.stage))
               return (
                 <div key={s.key} className={`defense-step ${done ? 'is-done' : ''} ${active ? 'is-active' : ''}`}>
-                  <span className="defense-step-icon">
-                    {done ? <CheckCircle2 size={15} /> : active ? <Loader2 size={15} className="spin" /> : i + 1}
-                  </span>
+                  <span className="defense-step-icon">{done ? <CheckCircle2 size={15} /> : active ? <Loader2 size={15} className="spin" /> : i + 1}</span>
                   <span>{s.label}</span>
                 </div>
               )
@@ -548,7 +501,7 @@ export default function DefenseMode({
           ) : null}
           {pipeline.stage === 'done' ? (
             <div className="defense-done-row">
-              <span><CheckCircle2 size={15} /> 离线转写、声纹聚类与智能答辩纪要已生成</span>
+              <span><CheckCircle2 size={15} /> 离线转写、声纹区分与智能答辩纪要已生成</span>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => openWorkbench(effEndedInfo.session_id)}>查看答辩纪要</button>
             </div>
           ) : null}
@@ -563,34 +516,36 @@ export default function DefenseMode({
         </section>
       ) : null}
 
-      <section className="defense-history">
-        <div className="defense-history-head">
-          <h4><History size={16} /> 历史答辩记录</h4>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={refreshSessions}><RefreshCw size={13} /> 刷新</button>
-        </div>
-        {!sessions.length ? (
-          <div className="defense-history-empty">还没有答辩记录。开始答辩并在汇报结束后继续提问，结束时会自动出现在这里。</div>
-        ) : (
-          <div className="defense-history-list">
-            {sessions.map((s) => (
-              <div key={s.session_id} className="defense-history-item">
-                <div className="defense-history-info">
-                  <b>{s.title || '未命名答辩'}</b>
-                  <span className="tw-muted">{fmtDate(s.created_at)} · {fmtClock(s.duration_ms || 0)} · {s.session_status} · 录音 {s.recording_status}</span>
-                </div>
-                <div className="defense-history-actions">
-                  {s.recording_status === 'completed' || s.recording_status === 'disabled' ? (
-                    <a className="btn btn-sm btn-ghost" href={api.defenseAudioUrl(s.session_id)} download>下载 WAV</a>
-                  ) : null}
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => openWorkbench(s.session_id)}>
-                    <UploadCloud size={13} /> 转写 / 复盘 / 纪要
-                  </button>
-                </div>
-              </div>
-            ))}
+      {historyOpen ? (
+        <section className="defense-history defense-history-compact">
+          <div className="defense-history-head">
+            <h4><History size={16} /> 历史答辩记录</h4>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={refreshSessions}><RefreshCw size={13} /> 刷新</button>
           </div>
-        )}
-      </section>
+          {!sessions.length ? (
+            <div className="defense-history-empty">还没有答辩记录，结束第一场答辩后会自动出现在这里。</div>
+          ) : (
+            <div className="defense-history-list">
+              {sessions.map((s) => (
+                <div key={s.session_id} className="defense-history-item">
+                  <div className="defense-history-info">
+                    <b>{s.title || '未命名答辩'}</b>
+                    <span className="tw-muted">{fmtDate(s.created_at)} · {fmtClock(s.duration_ms || 0)} · {s.session_status}</span>
+                  </div>
+                  <div className="defense-history-actions">
+                    {s.recording_status === 'completed' || s.recording_status === 'disabled' ? (
+                      <a className="btn btn-sm btn-ghost" href={api.defenseAudioUrl(s.session_id)} download>下载 WAV</a>
+                    ) : null}
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => openWorkbench(s.session_id)}>
+                      <UploadCloud size={13} /> 转写 / 复盘 / 纪要
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {workbench.open ? (
         <TranscriptWorkbench

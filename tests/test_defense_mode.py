@@ -129,6 +129,10 @@ def test_defense_auto_flow_detects_end_phrase_and_script_finished():
     assert detect_auto_qa({"type": "align", "finished": True})["reason"] == "script_finished"
     hit = detect_auto_qa({"type": "asr", "final": "我的汇报到此结束", "partial": ""})
     assert hit and hit["reason"] == "end_phrase" and "我的汇报到此结束" in hit["phrase"]
+    assert detect_end_phrase("各位老师，我的演讲到此结束，谢谢！") == "我的演讲到此结束"
+    assert detect_end_phrase("我讲完了，请各位老师提问") == "我讲完了"
+    assert detect_end_phrase("我的分享到此结束") == "我的分享到此结束"
+    assert detect_auto_qa({"type": "asr", "final": "我的演讲到此结束", "partial": ""})["reason"] == "end_phrase"
     assert detect_auto_qa({"type": "asr", "partial": "接下来介绍"}) is None
     assert detect_auto_qa({"type": "session_state", "finished": True}) is None
 

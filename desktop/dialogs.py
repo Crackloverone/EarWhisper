@@ -24,10 +24,7 @@ VOICES = [
 
 HINT_MODES = [
     ("resume_stop", "随讲停止", "重新开口后立刻停止当前提示（当前方案）"),
-    ("fixed", "固定字数", "每次提示从卡住位置起按原稿顺序念满设定字数；中文按字、英文按词，重新开口也会先读完"),
-    ("next_words", "接下来 N 词", "只提示接下来 N 个单位，不跨句，重新开口即停止"),
-    ("word_by_word", "卡顿逐词", "每次停顿只提示 2 个单位，再次提醒会往后推进"),
-    ("adaptive", "语速自适应", "按最近语速自动调整提示长度（基准 ±40%，限制在 4–30 个单位）"),
+    ("fixed", "固定字数", "每次提示从卡住位置起按原稿顺序念满设定字数；中文按字、英文按词，字数可直接自定义（1–60）"),
 ]
 
 SCENES = ["答辩", "致辞", "面试", "汇报", "背诵", "自定义"]
@@ -372,7 +369,7 @@ class SettingsDialog(QDialog):
             ticks.addWidget(_hint(text, "SmallMuted", wrap=False))
         ticks.addStretch(1)
         g.addLayout(ticks)
-        g.addWidget(_hint("每次重新开讲都会生效；倒计时期间可按 Esc 或点「取消倒计时」中止。", "SmallMuted"))
+        g.addWidget(_hint("每次重新开讲都会生效；倒计时期间显示并语音播报数字，可按 Esc 或点「取消倒计时」中止。", "SmallMuted"))
         layout.addWidget(group)
 
         # 提示策略
@@ -393,18 +390,23 @@ class SettingsDialog(QDialog):
         g.addWidget(self.hint_mode_desc)
 
         hint_len_row = QHBoxLayout()
-        hint_len_row.addWidget(_hint("提示长度", "CardTitle", wrap=False))
+        hint_len_row.addWidget(_hint("固定提示字数（可自定义 1–60）", "CardTitle", wrap=False))
         hint_len_row.addStretch(1)
-        self.hint_chars_value = QLabel("16")
-        self.hint_chars_value.setStyleSheet(f"color: {ACCENT}; font-weight: 700;")
-        hint_len_row.addWidget(self.hint_chars_value)
+        self.hint_chars_spin = QSpinBox()
+        self.hint_chars_spin.setRange(1, 60)
+        self.hint_chars_spin.setSingleStep(1)
+        self.hint_chars_spin.setSuffix(" 字 / 词")
+        self.hint_chars_spin.setMinimumWidth(110)
+        self.hint_chars_spin.valueChanged.connect(self._on_hint_chars_spin_changed)
+        hint_len_row.addWidget(self.hint_chars_spin)
+        self.hint_chars_value = self.hint_chars_spin
         g.addLayout(hint_len_row)
         self.hint_chars_slider = QSlider(Qt.Horizontal)
-        self.hint_chars_slider.setRange(4, 30)
+        self.hint_chars_slider.setRange(1, 60)
         self.hint_chars_slider.valueChanged.connect(self._on_hint_chars_changed)
         g.addWidget(self.hint_chars_slider)
         ticks = QHBoxLayout()
-        for text in ("4 极简", "16 推荐", "30 完整"):
+        for text in ("1 极简", "16 推荐", "60 完整"):
             ticks.addWidget(_hint(text, "SmallMuted", wrap=False))
         ticks.addStretch(1)
         g.addLayout(ticks)
@@ -686,8 +688,9 @@ class SettingsDialog(QDialog):
         mode = str(c.get("hint_mode") or "resume_stop")
         midx = self.hint_mode_combo.findData(mode)
         self.hint_mode_combo.setCurrentIndex(midx if midx >= 0 else 0)
-        self.hint_chars_slider.setValue(int(c.get("hint_chars") or 16))
-        self.hint_chars_value.setText(str(int(c.get("hint_chars") or 16)))
+        hint_val = max(1, min(60, int(c.get("hint_chars") or 16)))
+        self.hint_chars_slider.setValue(hint_val)
+        self.hint_chars_spin.setValue(hint_val)
         ridx = self.repeat_combo.findData(int(c.get("repeat_limit") or 2))
         self.repeat_combo.setCurrentIndex(ridx if ridx >= 0 else 1)
         self.whisper_enabled_cb.setChecked(bool(c.get("whisper_enabled", True)))
@@ -783,24 +786,35 @@ class SettingsDialog(QDialog):
         mode = str(self.hint_mode_combo.currentData() or "resume_stop")
         meta = next((m for m in HINT_MODES if m[0] == mode), HINT_MODES[0])
         self.hint_mode_desc.setText(meta[2])
-        uses_len = mode in ("fixed", "next_words", "adaptive")
+        uses_len = mode == "fixed"
         self.hint_chars_slider.setEnabled(uses_len)
-        unit = "字" if mode == "fixed" else "词"
-        self.hint_chars_value.setText(f"{self.hint_chars_slider.value()} {unit}")
-        labels = {
-            "fixed": "固定提示字数：中文按字、英文按词，从卡住位置起念满设定长度；即使重新开口也会读完。",
-            "next_words": "只提示接下来 N 个单位，不跨句；重新开口即停止。",
-            "adaptive": "按最近语速自动调整提示长度（基准 ±40%，4–30 个单位）。",
-        }
-        self.hint_chars_slider.setToolTip(labels.get(mode, ""))
-        self.hint_mode_desc.setText(meta[2])
+        self.hint_chars_spin.setEnabled(uses_len)
+        self.hint_chars_slider.setToolTip(
+            "固定提示字数：中文按字、英文按词，从卡住位置起念满设定长度；即使重新开口也会读完。" if uses_len else ""
+        )
 
     def _on_hint_chars_changed(self, value: int) -> None:
-        self.hint_chars_value.setText(f"{value} {self._hint_unit()}")
+        value = max(1, min(60, int(value)))
+        if self.hint_chars_spin.value() != value:
+            self.hint_chars_spin.blockSignals(True)
+            self.hint_chars_spin.setValue(value)
+            self.hint_chars_spin.blockSignals(False)
+        if self._updating:
+            return
+        self._emit_config({"hint_chars": int(value)})
+
+    def _on_hint_chars_spin_changed(self, value: int) -> None:
+        value = max(1, min(60, int(value)))
+        if self.hint_chars_slider.value() != value:
+            self.hint_chars_slider.blockSignals(True)
+            self.hint_chars_slider.setValue(value)
+            self.hint_chars_slider.blockSignals(False)
+        if self._updating:
+            return
         self._emit_config({"hint_chars": int(value)})
 
     def _hint_unit(self) -> str:
-        return "字" if str(self.hint_mode_combo.currentData()) == "fixed" else "词"
+        return "字 / 词"
 
     def _on_repeat_changed(self, index: int) -> None:
         if self._updating or index < 0:

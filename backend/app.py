@@ -429,6 +429,20 @@ async def tts_preview(voice: Optional[str] = None, speed: int = 0):
     return {"ok": True, "audio_url": app.state.tts.url_for(text, v, max(-1, min(1, int(speed)))), "text": text}
 
 
+@app.get("/api/tts/say")
+async def tts_say(text: str = "", voice: Optional[str] = None, speed: int = 0):
+    """通用短句合成（倒计时数字播报等），复用本地 TTS 缓存。"""
+    clean = " ".join(str(text or "").split())[:80]
+    if not clean:
+        raise HTTPException(status_code=400, detail="text 不能为空")
+    v = voice if voice in VOICE_PROFILES else settings.default_voice
+    spd = max(-1, min(1, int(speed)))
+    path = await app.state.tts.ensure_async(clean, v, spd)
+    if path is None:
+        return {"ok": False, "audio_url": None, "error": "本地语音合成不可用"}
+    return {"ok": True, "audio_url": app.state.tts.url_for(clean, v, spd), "text": clean}
+
+
 @app.get("/api/tts/cache")
 async def tts_cache_stats():
     tts = app.state.tts

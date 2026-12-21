@@ -31,7 +31,7 @@ const DEFAULT_CONFIG = {
 
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
 const LEGACY_VOICES = new Set(['huihui', 'kangkang', 'yaoyao'])
-const HINT_MODES = ['resume_stop', 'fixed', 'next_words', 'word_by_word', 'adaptive']
+const HINT_MODES = ['resume_stop', 'fixed']
 const SCENE_MODES = ['speech', 'defense', 'recite']
 
 function normalizeHintMode(mode) {
@@ -60,7 +60,7 @@ function pickServerConfig(c) {
     whisper_enabled: !!c.whisper_enabled,
     repeat_limit: Number(c.repeat_limit) || 2,
     hint_mode: normalizeHintMode(c.hint_mode),
-    hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 4, 30),
+    hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 1, 60),
     scene_mode: normalizeSceneMode(c.scene_mode),
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
@@ -78,7 +78,7 @@ function loadConfig() {
       speed: [1, 0, -1].includes(Number(obj.speed)) ? Number(obj.speed) : 0,
       voice: !obj.voice || LEGACY_VOICES.has(obj.voice) ? DEFAULT_CONFIG.voice : obj.voice,
       hint_mode: normalizeHintMode(obj.hint_mode),
-      hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 4, 30),
+      hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 1, 60),
       scene_mode: normalizeSceneMode(obj.scene_mode),
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
@@ -225,6 +225,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const lastVolumeRef = useRef(0.85)
   const countdownTimerRef = useRef(null)
   const countdownRunRef = useRef(0)
+  const countdownVoiceRef = useRef({ gen: 0, cache: new Map(), current: null })
 
   useEffect(() => () => {
     countdownRunRef.current += 1
@@ -764,8 +765,65 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   }, [])
 
   // ---------- 控制动作 ----------
+  const countdownLabel = useCallback((n, zh) => {
+    if (!zh) return String(n)
+    return ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'][n] || String(n)
+  }, [])
+
+  const stopCountdownVoice = useCallback(() => {
+    const v = countdownVoiceRef.current
+    v.gen += 1
+    if (v.current) {
+      try { v.current.pause(); v.current.currentTime = 0 } catch (e) { /* ignore */ }
+      v.current = null
+    }
+    try { if ('speechSynthesis' in window) window.speechSynthesis.cancel() } catch (e) { /* ignore */ }
+  }, [])
+
+  const speakCountdownFallback = useCallback((label, zh) => {
+    try {
+      if (!('speechSynthesis' in window)) return
+      window.speechSynthesis.cancel()
+      const u = new SpeechSynthesisUtterance(label)
+      u.lang = zh ? 'zh-CN' : 'en-US'
+      u.rate = 1.05
+      u.volume = 1
+      window.speechSynthesis.speak(u)
+    } catch (e) { /* ignore */ }
+  }, [])
+
+  const speakCountdown = useCallback(async (label, gen, zh) => {
+    const v = countdownVoiceRef.current
+    if (gen !== v.gen) return
+    const cacheKey = `${zh ? 'zh' : 'en'}:${label}`
+    let audio = v.cache.get(cacheKey)
+    if (!audio) {
+      try {
+        const res = await api.ttsSay(label, configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0)
+        if (!res || !res.ok || !res.audio_url) throw new Error('tts unavailable')
+        audio = new Audio(res.audio_url)
+        audio.preload = 'auto'
+        v.cache.set(cacheKey, audio)
+      } catch (e) {
+        if (gen === v.gen) speakCountdownFallback(label, zh)
+        return
+      }
+    }
+    if (gen !== v.gen) return
+    try {
+      if (v.current && v.current !== audio) { v.current.pause(); v.current.currentTime = 0 }
+      audio.currentTime = 0
+      audio.volume = clamp(Number(uiPrefsRef.current.whisperVolume ?? 0.85), 0, 1)
+      v.current = audio
+      await audio.play()
+    } catch (e) {
+      if (gen === v.gen) speakCountdownFallback(label, zh)
+    }
+  }, [speakCountdownFallback])
+
   const cancelCountdown = useCallback((silent = false) => {
     countdownRunRef.current += 1
+    stopCountdownVoice()
     if (countdownTimerRef.current) {
       clearTimeout(countdownTimerRef.current)
       countdownTimerRef.current = null
@@ -773,7 +831,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     setCountdown(null)
     setRequesting(false)
     if (!silent) notify('已取消倒计时', 'info')
-  }, [notify])
+  }, [notify, stopCountdownVoice])
 
   const launchSession = useCallback(async () => {
     setMicError('')
@@ -853,21 +911,48 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     setResumeInfo(null)
     whisperPlayer.stop()
     setRequesting(true)
+    stopCountdownVoice()
     const run = ++countdownRunRef.current
+    const voiceGen = countdownVoiceRef.current.gen
+    const zh = String(configRef.current.voice || 'xiaoya') !== 'en_lessac'
+    // 预热倒计时语音缓存，保证每秒数字播报尽量不卡顿
+    for (let n = seconds; n >= 1; n -= 1) {
+      const label = zh ? (['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'][n] || String(n)) : String(n)
+      api.ttsSay(label, configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0)
+        .then((res) => {
+          if (res && res.ok && res.audio_url && !countdownVoiceRef.current.cache.has(`${zh ? 'zh' : 'en'}:${label}`)) {
+            const a = new Audio(res.audio_url)
+            a.preload = 'auto'
+            countdownVoiceRef.current.cache.set(`${zh ? 'zh' : 'en'}:${label}`, a)
+          }
+        })
+        .catch(() => {})
+    }
+    api.ttsSay(zh ? '开始' : 'Start', configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0)
+      .then((res) => {
+        if (res && res.ok && res.audio_url && !countdownVoiceRef.current.cache.has(`${zh ? 'zh' : 'en'}:${zh ? '开始' : 'Start'}`)) {
+          const a = new Audio(res.audio_url)
+          a.preload = 'auto'
+          countdownVoiceRef.current.cache.set(`${zh ? 'zh' : 'en'}:${zh ? '开始' : 'Start'}`, a)
+        }
+      })
+      .catch(() => {})
     const step = (left) => {
       if (run !== countdownRunRef.current) return
       if (left <= 0) {
         countdownTimerRef.current = null
         setCountdown(null)
         setRequesting(false)
+        void speakCountdown(zh ? '开始' : 'Start', voiceGen, zh)
         void launchSession()
         return
       }
       setCountdown({ remaining: left, total: seconds })
+      void speakCountdown(zh ? countdownLabel(left, true) : String(left), voiceGen, zh)
       countdownTimerRef.current = setTimeout(() => step(left - 1), 1000)
     }
     step(seconds)
-  }, [launchSession, notify])
+  }, [countdownLabel, launchSession, notify, speakCountdown, stopCountdownVoice])
 
   const pauseSession = useCallback(() => {
     const mode = normalizeSceneMode(configRef.current.scene_mode)

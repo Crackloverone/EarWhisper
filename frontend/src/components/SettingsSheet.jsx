@@ -28,10 +28,7 @@ const PANS = [
 
 const HINT_MODE_LIST = [
   { id: 'resume_stop', label: '随讲停止', short: '随讲停止', desc: '随讲停止：重新开口后立刻停止当前提示（当前方案）', slider: null },
-  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '固定提示字数：你已经重新开口，也会把这一小段读完', sliderTitle: '固定提示字数', sliderHint: '每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词计算。即使你重新开口，也会先把这一段读完再停。' },
-  { id: 'next_words', label: '接下来 N 词', short: 'N 词', desc: '只提示接下来 N 个词：不跨句，重新开口即停止', sliderTitle: '每次提示词数', sliderHint: '只从当前卡住的位置念接下来 N 个单位（中文按字、英文按词），不会跨到下一句，也不会一直重复念同一段。' },
-  { id: 'word_by_word', label: '卡顿逐词', short: '逐词', desc: '卡顿逐词提示：每次停顿只提示 2 个单位，再次提醒会往后推进', slider: null },
-  { id: 'adaptive', label: '语速自适应', short: '自适应', desc: '语速自适应提示长度：讲得快多提示一点，讲得慢少提示一点', sliderTitle: '基准提示词数', sliderHint: '按你最近的语速自动调整每次提示的长度（基准 ±40%，限制在 4–30 个单位），避免快语速跟不上、慢语速太啰嗦。' },
+  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '固定提示字数：你已经重新开口，也会把这一小段读完', sliderTitle: '固定提示字数', sliderHint: '每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词。字数可拖动滑块或直接输入（1–60）。即使你重新开口，也会先把这一段读完再停。' },
 ]
 const HINT_MODE_IDS = HINT_MODE_LIST.map((m) => m.id)
 
@@ -229,7 +226,7 @@ export default function SettingsSheet({
   }
   const hintMode = normalizeHintMode(config.hint_mode)
   const hintModeMeta = HINT_MODE_LIST.find((m) => m.id === hintMode) || HINT_MODE_LIST[0]
-  const hintChars = Math.max(4, Math.min(30, Math.round(Number(config.hint_chars) || 16)))
+  const hintChars = Math.max(1, Math.min(60, Math.round(Number(config.hint_chars) || 16)))
   const speakerThreshold = Number(config.speaker_threshold) || 0.36
   const speakerLangAdaptive = !!(speakerState && speakerState.adaptive)
   const volumeRaw = Number(uiPrefs.whisperVolume)
@@ -315,14 +312,13 @@ export default function SettingsSheet({
                   </div>
                   <Switch checked={uiPrefs.reciteVeil !== false} onChange={(v) => updateUiPrefs({ reciteVeil: v })} />
                 </div>
-                <p className="sheet-hint">背诵递进默认 3 次机会：首 3 个字/词引子 → 补充到 8 个字/词 → 完整句（「同一句最多提醒」选 2 次则为引子 → 完整句，选 1 次直接完整句）。下方「提示模式」只作用于演讲提词。</p>
               </>
             ) : null}
 
             <div className="sheet-row" style={{ marginTop: 14 }}>
               <div>
                 <b>首次开讲倒计时</b>
-                <span>点击开始演讲 / 背诵后，先显示倒计时再自动开启麦克风；每次重新开讲都会生效，0 秒为立即开始（倒计时中可按 Esc 取消）</span>
+                <span>点击开始后先显示并语音播报倒计时，再自动开启麦克风；每次重新开讲都会生效，0 秒为立即开始（倒计时中可按 Esc 取消）</span>
               </div>
               <b>{startCountdown} 秒</b>
             </div>
@@ -389,28 +385,40 @@ export default function SettingsSheet({
               <div className="sheet-slider-block">
                 <div className="sheet-slider-head">
                   <b>{hintModeMeta.sliderTitle}</b>
-                  <span>{hintChars} {hintMode === 'fixed' ? '字' : '词'}</span>
+                  <label className="hint-chars-custom">
+                    <input
+                      type="number"
+                      min="1"
+                      max="60"
+                      step="1"
+                      value={hintChars}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value)
+                        if (!Number.isFinite(raw)) return
+                        updateConfig({ hint_chars: Math.max(1, Math.min(60, Math.round(raw))) })
+                      }}
+                      aria-label="自定义固定提示字数"
+                    />
+                    <span>字 / 词</span>
+                  </label>
                 </div>
                 <input
                   type="range"
                   className="range range-orange"
-                  min="4"
-                  max="30"
+                  min="1"
+                  max="60"
                   step="1"
                   value={hintChars}
                   onChange={(e) => updateConfig({ hint_chars: Number(e.target.value) })}
                   aria-label={hintModeMeta.sliderTitle}
                 />
                 <div className="range-ticks">
-                  <span>4 极简</span>
+                  <span>1 极简</span>
                   <span>16 推荐</span>
-                  <span>30 完整</span>
+                  <span>60 完整</span>
                 </div>
                 <p className="sheet-hint">{hintModeMeta.sliderHint}</p>
               </div>
-            ) : null}
-            {hintMode === 'word_by_word' ? (
-              <p className="sheet-hint">每次停顿只提示接下来 2 个单位（中文 2 字 / 英文 2 词）；如果还没接上，下一次提醒会自动往后推进 2 个单位，不会反复念同一个词。重新开口即停止。</p>
             ) : null}
 
             <div className="sheet-row">

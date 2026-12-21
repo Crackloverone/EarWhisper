@@ -318,8 +318,8 @@ _FIXED_UNIT_RE = re.compile(
 HINT_MODES = ("resume_stop", "fixed", "next_words", "word_by_word", "adaptive")
 # 直接从原稿截取、不走大模型的提示模式（固定字数 / 只提示接下来 N 词 / 卡顿逐词 / 语速自适应）
 SCRIPT_DIRECT_MODES = ("fixed", "next_words", "word_by_word", "adaptive")
-MIN_HINT_CHARS = 4
-MAX_HINT_CHARS = 30
+MIN_HINT_CHARS = 1
+MAX_HINT_CHARS = 60
 WORD_BY_WORD_CHUNK = 2     # 逐词模式：每次停顿/重复提醒只推进 2 个单位（中文 2 字 / 英文 2 词）
 NOMINAL_RATE_ZH = 4.5      # 中文正常语速（规范化字符/秒）
 NOMINAL_RATE_EN = 13.0     # 英文正常语速（规范化字符/秒）

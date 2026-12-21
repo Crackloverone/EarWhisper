@@ -41,6 +41,8 @@ export const api = {
   deleteScript: (id) => request(`/api/scripts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   prewarm: (script_id, voice, speed = 0) =>
     request('/api/tts/prewarm', { method: 'POST', body: JSON.stringify({ script_id, voice, speed }) }),
+  ttsSay: (text, voice = 'xiaoya', speed = 0) =>
+    request(`/api/tts/say?text=${encodeURIComponent(text)}&voice=${encodeURIComponent(voice)}&speed=${speed}`),
   ttsPreview: (voice, speed = 0) =>
     request(`/api/tts/preview?voice=${encodeURIComponent(voice)}&speed=${speed}`),
   ttsCacheStats: () => request('/api/tts/cache'),

@@ -400,3 +400,51 @@
 .defense-whisper-live p { margin: 0; font-size: 15px; line-height: 1.65; }
 .defense-script-tip { margin: 0; font-size: 12px; line-height: 1.6; }
 .defense-qa-banner { margin: 0; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 11px 13px; border-radius: 12px; background: var(--green-soft); color: #275a3a; font-size: 13px; line-height: 1.55; }
+
+/* 答辩模块精简界面 v1.6 */
+.console-main.defense-main { max-width: 980px; padding-top: 16px; }
+.defense-mode.defense-compact { gap: 10px; }
+.defense-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 11px 15px;
+}
+.defense-bar-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.defense-bar-icon {
+  width: 34px; height: 34px; border-radius: 10px; background: #fbeee2; color: var(--orange-deep);
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+}
+.defense-bar-title h2 { margin: 0; font-family: var(--font-serif); font-size: 17px; line-height: 1.25; }
+.defense-bar-title p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.defense-bar-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.defense-console {
+  background: var(--card); border: 1px solid var(--line-strong); border-radius: 16px;
+  padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; box-shadow: var(--shadow-card);
+}
+.defense-console.is-recording { border-color: rgba(207, 65, 27, 0.45); box-shadow: 0 10px 28px rgba(207, 65, 27, 0.09); }
+.defense-console-head { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; }
+.defense-console-head .defense-status-line { flex: 1 1 280px; }
+.defense-console-head .defense-phase-row { margin-left: auto; }
+.defense-control-tip { font-size: 12px; color: var(--muted); }
+.defense-flow-mini { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding-top: 2px; }
+.defense-flow-mini span { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); }
+.defense-flow-mini i {
+  font-style: normal; width: 16px; height: 16px; border-radius: 50%; background: var(--paper-deep);
+  color: var(--ink); display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 800;
+}
+.defense-qa-strip {
+  display: flex; align-items: flex-start; gap: 8px; background: #fff8ef; border: 1px solid var(--line);
+  border-radius: 12px; padding: 10px 13px; font-size: 12.5px; color: var(--ink); line-height: 1.6;
+}
+.defense-qa-strip svg { color: var(--orange-deep); flex: 0 0 auto; margin-top: 2px; }
+.defense-script-mini { padding: 12px 16px; box-shadow: none; }
+.defense-script-mini .defense-cue-now p { font-size: 17px; }
+.defense-result-compact { padding: 14px 16px; gap: 10px; }
+.defense-history-compact { padding: 12px 16px; }
+.defense-compact .defense-consent-row { gap: 5px; }
+.defense-compact .defense-controls { margin-top: 0; }
+.defense-compact .defense-history-head { margin-bottom: 8px; }
+@media (max-width: 900px) {
+  .defense-bar { padding: 10px 12px; }
+  .defense-console { padding: 13px; }
+  .defense-bar-actions { width: 100%; }
+}

@@ -204,6 +204,22 @@ def test_ws_unknown_message_returns_error(client):
         assert "未知" in err["message"]
 
 
+def test_tts_say_endpoint_for_countdown(client):
+    class _TTS(DummyTTS):
+        async def ensure_async(self, text, voice="xiaoyu", speed=0, timeout=8.0):
+            return "/tmp/fake.wav"
+
+        def url_for(self, text, voice="xiaoyu", speed=0):
+            return "/api/audio/fake.wav"
+
+    app.state.tts = _TTS()
+    r = client.get("/api/tts/say", params={"text": "三", "voice": "xiaoya"})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["ok"] is True and data["audio_url"] == "/api/audio/fake.wav" and data["text"] == "三"
+    assert client.get("/api/tts/say", params={"text": "  "}).status_code == 400
+
+
 def test_tts_cache_and_speaker_profile_endpoints(client, tmp_path):
     from backend.tts import TTSService
 

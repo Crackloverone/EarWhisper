@@ -117,6 +117,14 @@ class ApiClient:
             timeout=25.0,
         )
 
+    def tts_say(self, text: str, voice: str = "xiaoya", speed: int = 0) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/api/tts/say",
+            params={"text": str(text), "voice": voice, "speed": int(speed)},
+            timeout=20.0,
+        )
+
     def tts_cache_stats(self) -> dict[str, Any]:
         return self._request("GET", "/api/tts/cache")
 

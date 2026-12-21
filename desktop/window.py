@@ -311,6 +311,7 @@ class MainWindow(QMainWindow):
         self._defense_presenter: Optional[dict[str, Any]] = None
         self._bootstrap_tries = 0
         self._countdown_left = 0
+        self._countdown_voice_gen = 0
         self._countdown_total = 0
         self._countdown_action: Optional[Callable[[], None]] = None
         self._countdown_timer = QTimer(self)
@@ -379,7 +380,7 @@ class MainWindow(QMainWindow):
         if cfg.get("hint_mode") not in HINT_MODE_IDS:
             cfg["hint_mode"] = "resume_stop"
         try:
-            cfg["hint_chars"] = max(4, min(30, int(round(float(cfg.get("hint_chars") or 16)))))
+            cfg["hint_chars"] = max(1, min(60, int(round(float(cfg.get("hint_chars") or 16)))))
         except (TypeError, ValueError):
             cfg["hint_chars"] = 16
         if cfg.get("scene_mode") not in SCENE_MODE_IDS:
@@ -2194,7 +2195,7 @@ class MainWindow(QMainWindow):
             "whisper_enabled": bool(c.get("whisper_enabled", True)),
             "repeat_limit": int(c.get("repeat_limit") or 2),
             "hint_mode": c.get("hint_mode") if c.get("hint_mode") in HINT_MODE_IDS else "resume_stop",
-            "hint_chars": max(4, min(30, int(c.get("hint_chars") or 16))),
+            "hint_chars": max(1, min(60, int(c.get("hint_chars") or 16))),
             "scene_mode": c.get("scene_mode") if c.get("scene_mode") in SCENE_MODE_IDS else "speech",
             "speaker_enabled": bool(c.get("speaker_enabled", True)),
             "speaker_threshold": max(0.20, min(0.60, float(c.get("speaker_threshold") or 0.36))),
@@ -2285,10 +2286,38 @@ class MainWindow(QMainWindow):
         self._set_status_from_state()
 
     # ------------------------------------------------------------------ 首次开讲倒计时
+    def _countdown_voice_text(self, n: int) -> str:
+        if str(self.config.get("voice") or "xiaoya") == "en_lessac":
+            return str(n)
+        return ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"][n] if 0 <= n <= 10 else str(n)
+
+    def _speak_countdown(self, text: str, gen: Optional[int] = None) -> None:
+        if self._closing or not self.connected or not text:
+            return
+        voice = str(self.config.get("voice") or "xiaoya")
+        speed = int(self.config.get("speed") or 0)
+
+        def _work() -> Optional[bytes]:
+            res = self.api.tts_say(text, voice, speed)
+            if not isinstance(res, dict) or not res.get("ok") or not res.get("audio_url"):
+                return None
+            return self.api.fetch_audio(str(res.get("audio_url")))
+
+        def _ok(data: Optional[bytes]) -> None:
+            if not data or self._closing:
+                return
+            if gen is not None and gen != self._countdown_voice_gen:
+                return
+            self.player.play_wav_bytes(data, f"countdown-{time.time_ns()}")
+
+        self._run(_work, _ok, on_err=lambda _m: None)
+
     def _begin_countdown(self, seconds: int, action: Callable[[], None]) -> None:
         self._countdown_total = int(seconds)
         self._countdown_left = int(seconds)
         self._countdown_action = action
+        self._countdown_voice_gen += 1
+        gen = self._countdown_voice_gen
         self.countdown_number.setText(str(self._countdown_left))
         demo = "演示模式 · " if self.ui_prefs.get("demo_mode") else ""
         self.countdown_desc.setText(f"{demo}共 {self._countdown_total} 秒 · 倒计时结束后自动开始 · 按 Esc 可取消")
@@ -2296,19 +2325,29 @@ class MainWindow(QMainWindow):
         self._update_controls()
         self._set_status_from_state()
         self._countdown_timer.start()
+        # 预热本地 TTS 缓存并播报当前数字
+        voice = str(self.config.get("voice") or "xiaoya")
+        speed = int(self.config.get("speed") or 0)
+        for n in range(1, int(seconds) + 1):
+            label = self._countdown_voice_text(n)
+            self._run(lambda t=label, v=voice, sp=speed: self.api.tts_say(t, v, sp), lambda _r: None, on_err=lambda _m: None)
+        self._speak_countdown(self._countdown_voice_text(int(seconds)), gen)
 
     def _on_countdown_tick(self) -> None:
         if self._countdown_left <= 0:
             self._countdown_timer.stop()
             return
         self._countdown_left -= 1
+        gen = self._countdown_voice_gen
         if self._countdown_left > 0:
             self.countdown_number.setText(str(self._countdown_left))
+            self._speak_countdown(self._countdown_voice_text(self._countdown_left), gen)
             self._update_controls()
             self._set_status_from_state()
             return
         self._countdown_timer.stop()
         self.countdown_number.setText("0")
+        self._speak_countdown("Start" if str(self.config.get("voice") or "xiaoya") == "en_lessac" else "开始")
         action = self._countdown_action
         self._countdown_action = None
         self._countdown_left = 0
@@ -2323,6 +2362,8 @@ class MainWindow(QMainWindow):
         if self._countdown_left <= 0 and not self._countdown_timer.isActive():
             return False
         self._countdown_timer.stop()
+        self._countdown_voice_gen += 1
+        self.player.stop()
         self._countdown_left = 0
         self._countdown_total = 0
         self._countdown_action = None
@@ -2775,7 +2816,7 @@ class MainWindow(QMainWindow):
             self.config["hint_mode"] = "resume_stop"
         if self.config.get("scene_mode") not in SCENE_MODE_IDS:
             self.config["scene_mode"] = "speech"
-        self.config["hint_chars"] = max(4, min(30, int(round(float(self.config.get("hint_chars") or 16)))))
+        self.config["hint_chars"] = max(1, min(60, int(round(float(self.config.get("hint_chars") or 16)))))
         self.config["repeat_limit"] = max(1, min(3, int(self.config.get("repeat_limit") or 2)))
         self.config["speaker_threshold"] = max(0.20, min(0.60, round(float(self.config.get("speaker_threshold") or 0.36), 2)))
         self._save_settings()

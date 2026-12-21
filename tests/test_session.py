@@ -73,14 +73,14 @@ def test_config_clamps(harness_factory):
         assert s.config["llm_mode"] == "script"   # 非法值被忽略
         assert s.config["voice"] == "xiaoyu"
         assert s.config["hint_mode"] == "resume_stop"
-        assert s.config["hint_chars"] == 30
+        assert s.config["hint_chars"] == 60
         s._merge_config({"threshold": 0.1, "repeat_limit": 0, "speed": -9,
-                         "hint_mode": "fixed", "hint_chars": 1})
+                         "hint_mode": "fixed", "hint_chars": 0})
         assert s.config["threshold"] == 1.0
         assert s.config["repeat_limit"] == 1
         assert s.config["speed"] == -1
         assert s.config["hint_mode"] == "fixed"
-        assert s.config["hint_chars"] == 4
+        assert s.config["hint_chars"] == 1
 
     run(scene())
 
