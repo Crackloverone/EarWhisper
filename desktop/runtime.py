@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 APP_NAME = "EarWhisper"
-GUI_TITLE = "耳语提词 · 桌面版"
+GUI_TITLE = "X EarWhisper · 桌面版"
 DEFAULT_PORT = 8000
 HOST = "127.0.0.1"
 

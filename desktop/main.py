@@ -229,7 +229,7 @@ def _build_qt_components():
             mark = WaveMark()
             root.addWidget(mark, 0, Qt.AlignHCenter)
             root.addSpacing(6)
-            title = QLabel("耳语提词")
+            title = QLabel("X EarWhisper")
             title.setAlignment(Qt.AlignCenter)
             title.setStyleSheet("font-size: 27px; font-weight: 700; color: #1f1b16; letter-spacing: 2px;")
             root.addWidget(title)
@@ -345,6 +345,14 @@ def _run_smoke(window, shot_path: Path) -> None:
     from PyQt5.QtCore import QTimer
 
     state = {"tries": 0, "start_tries": 0, "fed": False, "shot": False}
+    # 冒烟会临时切演示模式/阈值，结束后必须恢复用户原有设置文件，避免污染真实使用配置
+    settings_path = getattr(window, "settings_path", None)
+    original_settings: Optional[str] = None
+    if settings_path is not None and settings_path.is_file():
+        try:
+            original_settings = settings_path.read_text(encoding="utf-8")
+        except Exception:
+            original_settings = None
 
     def _wait_script():
         state["tries"] += 1
@@ -400,6 +408,14 @@ def _run_smoke(window, shot_path: Path) -> None:
             LOGGER.exception("smoke 截图失败")
         finally:
             window.close()
+            if settings_path is not None:
+                try:
+                    if original_settings is not None:
+                        settings_path.write_text(original_settings, encoding="utf-8")
+                    elif settings_path.exists():
+                        settings_path.unlink()
+                except Exception:
+                    LOGGER.exception("smoke 恢复设置失败")
             from PyQt5.QtWidgets import QApplication
 
             QApplication.quit()

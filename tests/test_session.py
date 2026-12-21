@@ -10,6 +10,7 @@ from backend.session import (
     truncate_fixed_hint,
 )
 from conftest import DummyLLM, cue_norm, run, sample_script
+from backend.script_model import build_script
 
 
 # ------------------------------------------------------------------ 纯函数
@@ -422,6 +423,34 @@ def test_llm_slow_falls_back_quickly(harness_factory):
         await s.stop()
 
     run(scene())
+def test_duplicate_phrase_jump_guard_is_shared_by_all_three_modes(harness_factory):
+    """演讲/背诵/答辩共用同一套会话对齐器：复述同句都不会被误判成跳到后文副本。"""
+    filler = "这里是没有重复内容的过渡说明用来隔开前后两段避免锚点重合。" * 8
+    script = build_script(
+        "大家好今天我来汇报这个课题。\n\n"
+        "接下来我们来看一下实验结果和结论分析。\n\n"
+        + filler + "\n\n"
+        "接下来我们来看一下实验结果和结论分析。\n\n"
+        "最后是总结与展望。"
+    )
+    async def _scenario(mode: str) -> None:
+        h = harness_factory(config={"scene_mode": mode}, script=script)
+        await h.session.start()
+        await h.session.sim_text("大家好今天我来汇报这个课题")
+        await h.session.sim_text("大家好今天我来汇报这个课题接下来我们来看一下实验结果和结论分析")
+        pos_before = h.session.aligner.pos
+        await h.session.sim_text(
+            "大家好今天我来汇报这个课题接下来我们来看一下实验结果和结论分析"
+            "接下来我们来看一下实验结果和结论分析"
+        )
+        assert h.session.aligner.pos == pos_before, f"{mode} 模式复述同句发生了跳段"
+        assert h.session.aligner.last_result.jump is None
+        h.session.close()
+
+    for mode in ("speech", "recite", "defense"):
+        run(_scenario(mode))
+
+
 def test_semantic_fallback_does_not_far_jump_on_similar_content():
     """20% 处内容与后文相似时，语义兜底只能小步往前，不能直接跳到远处已读区域。"""
     from backend.session import CoachSession

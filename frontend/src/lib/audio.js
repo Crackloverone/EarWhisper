@@ -5,10 +5,15 @@ const CHUNK_SAMPLES = 640 // 40ms @ 16k
 
 const WORKLET_CODE = `
 class PCMCaptureProcessor extends AudioWorkletProcessor {
-  process(inputs) {
+  process(inputs, outputs) {
     const input = inputs[0];
+    const out = outputs[0] && outputs[0][0];
     if (input && input[0]) {
       this.port.postMessage(input[0].slice(0));
+      // 必须把输入接到一个（静音）下游节点，部分浏览器才会持续拉取本处理器
+      if (out) out.set(input[0].subarray(0, out.length));
+    } else if (out) {
+      out.fill(0);
     }
     return true;
   }
@@ -32,6 +37,9 @@ export class AudioCapture {
     this._fallback = false
     this._resampleBuf = new Float32Array(0)
     this._resamplePhase = 0
+    this.muteNode = null
+    this._frames = 0
+    this._watchdog = null
   }
 
   static async requestStream(deviceId = '') {
@@ -52,7 +60,7 @@ export class AudioCapture {
         })
       } catch (err) {
         // 指定麦克风已拔出或不可用时自动回退到系统默认麦克风
-        if (err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+        if (err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError' || err.name === 'NotReadableError')) {
           return navigator.mediaDevices.getUserMedia({ audio: baseAudio, video: false })
         }
         throw err
@@ -118,20 +126,32 @@ export class AudioCapture {
     this._resampleBuf = new Float32Array(0)
     this._resamplePhase = 0
     this._fallback = false
+    this._frames = 0
+    this.muteNode = null
+    if (this._watchdog) { window.clearTimeout(this._watchdog); this._watchdog = null }
+    this.active = true
 
     if (ctx.audioWorklet && window.AudioWorkletNode) {
       try {
         const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' })
         this.workletUrl = URL.createObjectURL(blob)
         await ctx.audioWorklet.addModule(this.workletUrl)
+        if (!this.active) return
         const node = new AudioWorkletNode(ctx, 'pcm-capture', {
           numberOfInputs: 1,
-          numberOfOutputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
           channelCount: 1,
           channelCountMode: 'explicit',
         })
         node.port.onmessage = (ev) => this._handleFloat(ev.data)
         this.source.connect(node)
+        // 经 0 增益节点接到 destination：保证所有浏览器都会持续拉取 worklet，同时不产生回放
+        const mute = ctx.createGain()
+        mute.gain.value = 0
+        node.connect(mute)
+        mute.connect(ctx.destination)
+        this.muteNode = mute
         this.node = node
       } catch (e) {
         this._useScriptProcessor()
@@ -139,10 +159,28 @@ export class AudioCapture {
     } else {
       this._useScriptProcessor()
     }
-    this.active = true
+    // 兜底：若 1.2 秒内 worklet 一帧都没有回调（浏览器未拉取），自动切换到 ScriptProcessor
+    if (!this._fallback) {
+      this._watchdog = window.setTimeout(() => {
+        this._watchdog = null
+        if (!this.active || this._frames > 0 || this._fallback) return
+        try {
+          if (this.node) {
+            if (this.node.port) this.node.port.onmessage = null
+            this.node.disconnect()
+          }
+          if (this.source) this.source.disconnect()
+          if (this.muteNode) this.muteNode.disconnect()
+        } catch (e) { /* ignore */ }
+        this.node = null
+        this.muteNode = null
+        this._useScriptProcessor()
+      }, 1200)
+    }
   }
 
   _useScriptProcessor() {
+    if (!this.ctx || !this.source) return
     this._fallback = true
     const node = this.ctx.createScriptProcessor(4096, 1, 1)
     node.onaudioprocess = (ev) => {
@@ -155,10 +193,12 @@ export class AudioCapture {
     mute.gain.value = 0
     node.connect(mute)
     mute.connect(this.ctx.destination)
+    this.muteNode = mute
     this.node = node
   }
 
   _handleFloat(frame) {
+    this._frames += 1
     if (!this.active && !this.node) {
       // start 过程中，忽略
     }
@@ -222,13 +262,16 @@ export class AudioCapture {
 
   stop() {
     this.active = false
+    if (this._watchdog) { window.clearTimeout(this._watchdog); this._watchdog = null }
     try { if (this.node) { this.node.port && (this.node.port.onmessage = null); this.node.onaudioprocess = null; this.node.disconnect() } } catch (e) { /* ignore */ }
     try { if (this.source) this.source.disconnect() } catch (e) { /* ignore */ }
+    try { if (this.muteNode) this.muteNode.disconnect() } catch (e) { /* ignore */ }
     try { if (this.stream) this.stream.getTracks().forEach((t) => t.stop()) } catch (e) { /* ignore */ }
     try { if (this.ctx && this.ctx.state !== 'closed') this.ctx.close() } catch (e) { /* ignore */ }
     try { if (this.workletUrl) URL.revokeObjectURL(this.workletUrl) } catch (e) { /* ignore */ }
     this.node = null
     this.source = null
+    this.muteNode = null
     this.ctx = null
     this.stream = null
     this.workletUrl = null

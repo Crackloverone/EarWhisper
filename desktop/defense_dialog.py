@@ -123,7 +123,7 @@ class DefenseDialog(QDialog):
         self._align: dict[str, Any] = {}
         self._whisper_text = ""
         self._presenter_locked = False
-        self.setWindowTitle("答辩模式 · EarWhisper")
+        self.setWindowTitle("答辩模式 · X EarWhisper")
         self.resize(780, 680)
         self.setMinimumSize(680, 560)
         self._timer = QTimer(self)

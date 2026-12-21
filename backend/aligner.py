@@ -530,6 +530,30 @@ class ScriptAligner:
         coverage = hit / max(1, len(snippet) - 1)
         return coverage >= 0.55
 
+    # ---------- 判定“只是重复刚说过的内容”，不是跳稿证据 ----------
+    def _covered_ratio(self, snippet: str, region: str) -> float:
+        """snippet 的字符 n-gram 有多大比例出现在 region 中。"""
+        s = snippet or ""
+        r = region or ""
+        if len(s) < 4 or len(r) < 4:
+            return 0.0
+        cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+        n = 2 if cjk >= max(2, int(len(s) * 0.3)) else 4
+        if len(s) < n or len(r) < n:
+            return 0.0
+        grams = {r[i:i + n] for i in range(len(r) - n + 1)}
+        total = len(s) - n + 1
+        hit = sum(1 for i in range(total) if s[i:i + n] in grams)
+        return hit / max(1, total)
+
+    def recent_echo_ratio(self, text: str, pos: Optional[int] = None, lookback: int = 180) -> float:
+        """text 与当前位置之前已读区域的重复程度；用于识别“把刚说过的话又说了一遍”。"""
+        base = self.pos if pos is None else int(pos)
+        if base <= 0:
+            return 0.0
+        recent = self.script.norm[max(0, base - max(24, int(lookback))):base]
+        return self._covered_ratio(text or "", recent)
+
     # ---------- 核心：喂入一段转写文本 ----------
     def update(self, transcript: str) -> AlignResult:
         script = self.script
@@ -625,6 +649,11 @@ class ScriptAligner:
                     continue
 
                 if ahead <= 0:
+                    continue
+
+                if is_jump and self.recent_echo_ratio(res.get("aligned_script", ""), pos) >= 0.62:
+                    # 稿子后文有同词/同句时，讲者重复刚说过的话不能当成“跳到后文”的证据。
+                    # 只有继续说出了独特的新内容（整段重复率降下来）才允许自动跳转。
                     continue
 
                 if is_jump:

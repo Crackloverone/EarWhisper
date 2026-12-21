@@ -64,6 +64,138 @@ def _to_pcm16(samples: np.ndarray) -> bytes:
     return (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
 
+_NON_MIC_KEYWORDS = (
+    "映射器", "主声音捕获", "主声音驱动", "立体声混音", "sound mapper",
+    "primary sound capture", "stereo mix", "loopback", "what u hear",
+)
+_VIRTUAL_MIC_KEYWORDS = (
+    "virtual", "todesk", "gvaudio", "nahimic", "remote sound",
+    "虚拟", "远程音频",
+)
+
+
+def _looks_non_mic(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(k in low for k in _NON_MIC_KEYWORDS)
+
+
+def _looks_virtual(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(k in low for k in _VIRTUAL_MIC_KEYWORDS)
+
+
+def _input_entries(devices: Any) -> list[dict[str, Any]]:
+    """整理可用输入设备：过滤声音映射器/混音等占位设备，按名称去重并标注虚拟设备。"""
+    entries: list[dict[str, Any]] = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels") or 0) <= 0:
+            continue
+        name = str(dev.get("name") or f"设备 {idx}")
+        entries.append({
+            "index": idx,
+            "name": name,
+            "channels": int(dev.get("max_input_channels") or 0),
+            "samplerate": int(round(float(dev.get("default_samplerate") or 48000))),
+            "virtual": _looks_virtual(name),
+            "usable": not _looks_non_mic(name),
+        })
+    usable = [e for e in entries if e["usable"]] or entries
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for e in usable:
+        key = " ".join(e["name"].split()).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(e)
+    return deduped
+
+
+def _preferred_input_index(devices: Any = None) -> Optional[int]:
+    """选择实际可用的默认输入：系统默认若是虚拟声卡/静音设备，优先挑物理麦克风。"""
+    if sd is None:
+        return None
+    try:
+        raw = devices if devices is not None else sd.query_devices()
+        entries = _input_entries(raw)
+        if not entries:
+            return None
+        try:
+            default_in = int(sd.default.device[0])
+        except Exception:
+            default_in = None
+        if default_in is not None:
+            for e in entries:
+                if e["index"] == default_in and not e["virtual"]:
+                    return int(default_in)
+        for e in entries:
+            if not e["virtual"]:
+                return int(e["index"])
+        if default_in is not None:
+            for e in entries:
+                if e["index"] == default_in:
+                    return int(default_in)
+        return int(entries[0]["index"])
+    except Exception:
+        return None
+
+
+def _input_candidates(device_index: Optional[int]) -> list[int]:
+    """本次打开麦克风按顺序尝试的设备：用户所选（若有效）→ 智能默认 → 其余物理/输入设备。"""
+    if sd is None:
+        return []
+    try:
+        raw = sd.query_devices()
+    except Exception:
+        return []
+    entries = _input_entries(raw)
+    valid = {int(e["index"]) for e in entries}
+    all_inputs = [int(i) for i, d in enumerate(raw) if int(d.get("max_input_channels") or 0) > 0]
+    order: list[int] = []
+    has_physical = any(not e["virtual"] for e in entries)
+    req_valid = False
+    if device_index is not None:
+        try:
+            req = int(device_index)
+        except (TypeError, ValueError):
+            req = None
+        if req is not None and req in valid:
+            req_valid = True
+            req_entry = next(e for e in entries if e["index"] == req)
+            # 保存的若是 GVAUDIO / ToDesk 之类虚拟声卡，自动让位给物理麦克风（后续仍可作为兜底尝试）
+            if not (req_entry["virtual"] and has_physical):
+                order.append(req)
+    default_in = None
+    try:
+        default_in = int(sd.default.device[0])
+    except Exception:
+        default_in = None
+    if default_in is not None and default_in in all_inputs and default_in not in order and device_index is None:
+        # 仅当用户没指定设备时，默认若为虚拟设备要排到物理麦克风后面
+        default_entry = next((e for e in entries if e["index"] == default_in), None)
+        if default_entry is not None and not default_entry["virtual"]:
+            order.append(default_in)
+    preferred = _preferred_input_index(raw)
+    if preferred is not None and preferred not in order:
+        order.append(preferred)
+    for e in entries:
+        if int(e["index"]) not in order:
+            order.append(int(e["index"]))
+    if req_valid:
+        try:
+            req = int(device_index)  # type: ignore[arg-type]
+            if req not in order:
+                order.append(req)
+        except (TypeError, ValueError):
+            pass
+    if default_in is not None and default_in in all_inputs and default_in not in order:
+        order.append(default_in)
+    for idx in all_inputs:
+        if idx not in order:
+            order.append(idx)
+    return order
+
+
 def list_audio_devices() -> dict[str, Any]:
     """返回原生客户端可选的输入/输出设备列表。"""
     result: dict[str, Any] = {
@@ -82,19 +214,31 @@ def list_audio_devices() -> dict[str, Any]:
             default_in, default_out = sd.default.device
         except Exception:
             default_in, default_out = None, None
+        try:
+            default_in = int(default_in) if default_in is not None else None
+        except Exception:
+            default_in = None
+        try:
+            default_out = int(default_out) if default_out is not None else None
+        except Exception:
+            default_out = None
+        for e in _input_entries(devices):
+            result["inputs"].append({
+                "index": int(e["index"]),
+                "name": str(e["name"]),
+                "channels": int(e["channels"]),
+                "samplerate": int(e["samplerate"]),
+            })
+        result["default_input"] = _preferred_input_index(devices)
+        seen_out: set[str] = set()
         for idx, dev in enumerate(devices):
             name = str(dev.get("name") or f"设备 {idx}")
             sr = int(round(float(dev.get("default_samplerate") or 48000)))
-            if int(dev.get("max_input_channels") or 0) > 0:
-                result["inputs"].append({
-                    "index": idx,
-                    "name": name,
-                    "channels": int(dev.get("max_input_channels") or 0),
-                    "samplerate": sr,
-                })
-                if default_in is not None and int(default_in) == idx:
-                    result["default_input"] = idx
             if int(dev.get("max_output_channels") or 0) > 0:
+                key = " ".join(name.split()).lower()
+                if key in seen_out:
+                    continue
+                seen_out.add(key)
                 result["outputs"].append({
                     "index": idx,
                     "name": name,
@@ -103,6 +247,8 @@ def list_audio_devices() -> dict[str, Any]:
                 })
                 if default_out is not None and int(default_out) == idx:
                     result["default_output"] = idx
+        if result["default_output"] is None and result["outputs"]:
+            result["default_output"] = result["outputs"][0]["index"]
     except Exception as exc:
         result["error"] = f"读取音频设备失败：{exc}"
     return result
@@ -112,7 +258,12 @@ def record_pcm_clip(device_index: Optional[int] = None, seconds: float = 3.0) ->
     """录制一段麦克风语音并转成 16kHz 单声道 PCM16，用于声纹预录（阻塞函数，放工作线程调用）。"""
     if sd is None:
         raise RuntimeError("未安装 sounddevice，无法录音")
-    dev = device_index if device_index is not None else None
+    try:
+        req = int(device_index) if device_index is not None else None
+    except (TypeError, ValueError):
+        req = None
+    cands = _input_candidates(req)
+    dev = cands[0] if cands else None
     info = sd.query_devices(dev, "input") if dev is not None else sd.query_devices(kind="input")
     sr = max(8000, min(96000, int(round(float(info.get("default_samplerate") or 48000)))))
     frames = max(1, int(sr * seconds))
@@ -143,6 +294,10 @@ class MicCapture(QObject):
         self._running = False
         self._device_sr = TARGET_SAMPLE_RATE
         self._lock = threading.Lock()
+        self.device_index: Optional[int] = None
+        self.device_name: str = ""
+        self.requested_device: Optional[int] = None
+        self.used_fallback: bool = False
 
     @property
     def running(self) -> bool:
@@ -154,32 +309,56 @@ class MicCapture(QObject):
             self.error.emit("未安装 sounddevice，无法使用麦克风；可先用演示模式体验。")
             return False
         try:
-            if device_index is not None and int(device_index) >= 0:
-                dev = int(device_index)
-                info = sd.query_devices(dev, "input")
-            else:
-                dev = None
-                info = sd.query_devices(kind="input")
-            sr = max(8000, min(96000, int(round(float(info.get("default_samplerate") or 48000)))))
-            blocksize = max(128, int(round(sr * 0.04)))
-            stream = sd.InputStream(
-                device=dev,
-                channels=1,
-                samplerate=sr,
-                dtype="float32",
-                blocksize=blocksize,
-                callback=self._callback,
-            )
-            self._device_sr = sr
-            self._stream = stream
-            self._running = True
-            stream.start()
-            return True
-        except Exception as exc:
-            self._running = False
-            self._stream = None
-            self.error.emit(f"无法打开麦克风：{exc}")
-            return False
+            req = int(device_index) if device_index not in (None, "", -1) else None
+        except (TypeError, ValueError):
+            req = None
+        self.requested_device = req
+        self.used_fallback = False
+        candidates = _input_candidates(req)
+        if not candidates:
+            # 极端情况下枚举失败，退回系统默认
+            candidates = [None]  # type: ignore[list-item]
+        errors: list[str] = []
+        for dev in candidates:
+            try:
+                if dev is not None:
+                    info = sd.query_devices(dev, "input")
+                else:
+                    info = sd.query_devices(kind="input")
+                if dev is None:
+                    # 无索引时明确取首选输入，避免落到虚拟默认设备
+                    pref = _preferred_input_index()
+                    if pref is not None:
+                        dev = pref
+                        info = sd.query_devices(dev, "input")
+                sr = max(8000, min(96000, int(round(float(info.get("default_samplerate") or 48000)))))
+                blocksize = max(128, int(round(sr * 0.04)))
+                stream = sd.InputStream(
+                    device=dev,
+                    channels=1,
+                    samplerate=sr,
+                    dtype="float32",
+                    blocksize=blocksize,
+                    callback=self._callback,
+                )
+                self._device_sr = sr
+                self._stream = stream
+                self._running = True
+                stream.start()
+                self.device_index = int(dev) if dev is not None else None
+                self.device_name = str(info.get("name") or "")
+                self.used_fallback = bool(req is not None and self.device_index != req)
+                return True
+            except Exception as exc:
+                errors.append(str(exc))
+                self._running = False
+                self._stream = None
+                continue
+        detail = errors[-1] if errors else "没有可用的录音设备"
+        self.device_index = None
+        self.device_name = ""
+        self.error.emit(f"无法打开麦克风：{detail}。请在设置中重新选择「收音麦克风」，或检查系统麦克风权限。")
+        return False
 
     def stop(self) -> None:
         self._running = False

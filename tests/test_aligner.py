@@ -186,6 +186,37 @@ def test_similar_short_phrase_in_later_section_does_not_far_jump():
     assert r2.cue_index >= len(script.cues) - 3
 
 
+def test_repeated_sentence_does_not_jump_to_later_duplicate():
+    """稿子后文有同句时，重复刚说过的句子不能直接跳到后文副本，必须循序推进。"""
+    filler = "这里是没有重复内容的过渡说明用来隔开前后两段避免锚点重合。" * 8
+    script = build_script(
+        "大家好今天我来汇报这个课题。\n\n"
+        "接下来我们来看一下实验结果和结论分析。\n\n"
+        + filler + "\n\n"
+        "接下来我们来看一下实验结果和结论分析。\n\n"
+        "最后是总结与展望。"
+    )
+    a = ScriptAligner(script)
+    a.update("大家好今天我来汇报这个课题")
+    a.update("大家好今天我来汇报这个课题接下来我们来看一下实验结果和结论分析")
+    pos_before = a.pos
+    assert 13 <= pos_before <= 31
+    # 复述同一句（即使稿子后文存在一模一样的句子）不能远跳
+    r = a.update(
+        "大家好今天我来汇报这个课题接下来我们来看一下实验结果和结论分析"
+        "接下来我们来看一下实验结果和结论分析"
+    )
+    assert r.pos == pos_before
+    assert r.jump is None
+    # 继续说出后文独有的新内容时，仍可正常跳到正确位置
+    r2 = a.update(
+        "大家好今天我来汇报这个课题接下来我们来看一下实验结果和结论分析"
+        "接下来我们来看一下实验结果和结论分析最后是总结与展望"
+    )
+    assert r2.pos > pos_before
+    assert r2.cue_index >= len(script.cues) - 2
+
+
 def test_chinese_progress_never_backtracks_on_noise_and_old_phrase():
     a = new_aligner()
     script = sample_script()

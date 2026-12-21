@@ -326,7 +326,7 @@ class MainWindow(QMainWindow):
 
         self._load_settings()
 
-        self.setWindowTitle("耳语提词 · 原生桌面版")
+        self.setWindowTitle("X EarWhisper · 原生桌面版")
         self._set_window_icon()
         self.setMinimumSize(1240, 720)
         self._size_and_center()
@@ -538,7 +538,7 @@ class MainWindow(QMainWindow):
 
         brand = QVBoxLayout()
         brand.setSpacing(0)
-        brand_title = QLabel("EarWhisper")
+        brand_title = QLabel("X EarWhisper")
         brand_title.setObjectName("BrandTitle")
         brand_sub = QLabel("原生桌面端")
         brand_sub.setObjectName("BrandSub")
@@ -2508,6 +2508,11 @@ class MainWindow(QMainWindow):
         ok = self.mic.start(dev)
         self._requesting_mic = False
         if ok:
+            if self.mic.used_fallback:
+                self.show_toast(
+                    f"上次选择的麦克风不可用，已自动切换到：{self.mic.device_name or '系统默认麦克风'}",
+                    "info",
+                )
             self._set_mic_hint()
             self._render_heard()
         return ok
@@ -3506,7 +3511,9 @@ class MainWindow(QMainWindow):
         if self.ui_prefs.get("demo_mode"):
             self.mic_hint.setText("演示模式 · 不读取麦克风，使用下方「演示注入」模拟讲述")
         elif self.mic.running:
-            self.mic_hint.setText("正在采集 · 16kHz 单声道 · 每 40ms 上传一块")
+            self.mic_hint.setText(
+                f"正在采集 · {self.mic.device_name or '系统默认麦克风'} · 16kHz 单声道 · 每 40ms 上传一块"
+            )
         elif s.get("started") and s.get("paused") and s.get("voice_standby"):
             self.mic_hint.setText("语音待机 · 说「小爱同学，继续」或「小爱同学，重新开始」恢复")
         elif s.get("started") and not s.get("finished") and s.get("paused"):

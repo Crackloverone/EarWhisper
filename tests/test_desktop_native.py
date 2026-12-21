@@ -242,3 +242,81 @@ def test_window_media_key_pauses_and_resumes(qapp, tmp_path: Path):
         assert calls == ["pause", "resume"]
     finally:
         window.close()
+
+def test_audio_prefers_physical_mic_over_virtual_default_and_falls_back(qapp, monkeypatch):
+    """系统默认指向虚拟声卡时自动选物理麦克风；已保存的设备索引失效时自动回退。"""
+    from types import SimpleNamespace
+    from desktop import audio as audio_mod
+
+    raw = [
+        {"name": "Microsoft 声音映射器 - Input", "max_input_channels": 2, "max_output_channels": 0, "default_samplerate": 44100.0},
+        {"name": "麦克风 (GVAUDIO)", "max_input_channels": 1, "max_output_channels": 0, "default_samplerate": 44100.0},
+        {"name": "麦克风 (Realtek(R) Audio)", "max_input_channels": 2, "max_output_channels": 0, "default_samplerate": 44100.0},
+        {"name": "扬声器 (Realtek(R) Audio)", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 44100.0},
+    ]
+
+    class _FakeStream:
+        def __init__(self, device):
+            self.device = device
+            self.active = True
+
+        def start(self):
+            self.active = True
+
+        def stop(self):
+            self.active = False
+
+        def close(self):
+            self.active = False
+
+    class _FakeSD:
+        default = SimpleNamespace(device=(1, 3))
+
+        def __init__(self):
+            self.opened = []
+
+        def query_devices(self, device=None, kind=None):
+            if device is None and kind is None:
+                return raw
+            if device is not None:
+                idx = int(device)
+                if idx < 0 or idx >= len(raw):
+                    raise ValueError("Invalid device")
+                return raw[idx]
+            if kind == "input":
+                return raw[1]
+            return raw[3]
+
+        def InputStream(self, device=None, **kwargs):
+            idx = 1 if device is None else int(device)
+            if idx < 0 or idx >= len(raw) or int(raw[idx].get("max_input_channels") or 0) <= 0:
+                raise ValueError("Invalid input device")
+            self.opened.append(idx)
+            return _FakeStream(idx)
+
+    fake = _FakeSD()
+    monkeypatch.setattr(audio_mod, "sd", fake)
+    info = audio_mod.list_audio_devices()
+    assert [e["index"] for e in info["inputs"]] == [1, 2]
+    assert info["default_input"] == 2  # 跳过虚拟 GVAUDIO，选择真实麦克风
+
+    mic = audio_mod.MicCapture()
+    assert mic.start(None) is True
+    assert mic.device_index == 2 and "Realtek" in mic.device_name
+    assert fake.opened[-1] == 2
+    mic.stop()
+
+    # 旧版本保存的虚拟声卡（GVAUDIO）也自动让位给物理麦克风，并标记发生了回退
+    assert mic.start(1) is True
+    assert mic.device_index == 2 and mic.used_fallback is True
+    mic.stop()
+
+    # 明确选择物理麦克风时按所选打开
+    assert mic.start(2) is True
+    assert mic.device_index == 2 and "Realtek" in mic.device_name and mic.used_fallback is False
+    mic.stop()
+
+    # 保存的索引失效（设备换了）时不再直接报错，自动回退到首选物理麦克风
+    assert mic.start(999) is True
+    assert mic.device_index == 2 and mic.used_fallback is True
+    mic.stop()

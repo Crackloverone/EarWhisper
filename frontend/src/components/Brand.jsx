@@ -20,11 +20,11 @@ export function BrandMark({ size = 36, className = '' }) {
 
 export function Brand({ dark = false, size = 36, compact = false, onClick }) {
   return (
-    <button type="button" className={`brand ${dark ? 'brand-dark' : ''}`} onClick={onClick} aria-label="耳语提词首页">
+    <button type="button" className={`brand ${dark ? 'brand-dark' : ''}`} onClick={onClick} aria-label="X EarWhisper 首页">
       <BrandMark size={size} />
       {!compact && (
         <span className="brand-words">
-          <strong>耳语提词</strong>
+          <strong>X EarWhisper</strong>
           <em>EARWHISPER</em>
         </span>
       )}

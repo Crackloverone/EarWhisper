@@ -1919,6 +1919,9 @@ class CoachSession:
         if self.closed or not self.started or self.paused or self.finished:
             return
         norm_text = normalize_text(full_text)
+        # 重复刚说过的话（稿子前后有同词/同句）不做语义向前跳，避免把复述误判成跳到后文
+        if self.aligner.recent_echo_ratio(norm_text[-60:], old_pos) >= 0.62:
+            return
         if self.script_language == "zh":
             if len(norm_text) < 6:
                 return
