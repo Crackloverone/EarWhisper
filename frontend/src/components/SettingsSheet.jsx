@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Check, Cpu, Gauge, HardDrive, Headphones, Layers, Loader2, Mic, Play,
-  RefreshCw, RotateCcw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2,
-  Volume2, X, Zap,
+  BookOpen, Check, Cpu, Gauge, HardDrive, Headphones, Layers, Loader2, Mic, Play,
+  RefreshCw, RotateCcw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, Volume2, X, Zap,
 } from 'lucide-react'
 import { api } from '../lib/api'
 import { AudioCapture, recordPcmClip } from '../lib/audio'
@@ -218,6 +217,16 @@ export default function SettingsSheet({
     : VOICES.map((v) => ({ id: v.id, name: v.name, style: v.style }))
 
   const threshold = Number(config.threshold) || 2
+  const sceneMode = config.scene_mode === 'recite' ? 'recite' : 'speech'
+  const changeSceneMode = (mode) => {
+    const patch = { scene_mode: mode }
+    if (mode === 'recite') {
+      if (threshold > 1.6) patch.threshold = 1.5
+      if (Number(config.repeat_limit) === 2) patch.repeat_limit = 3
+    }
+    updateConfig(patch)
+    if (notify) notify(mode === 'recite' ? '已切到背诵助记模式' : '已切到演讲提词模式', 'ok')
+  }
   const hintMode = normalizeHintMode(config.hint_mode)
   const hintModeMeta = HINT_MODE_LIST.find((m) => m.id === hintMode) || HINT_MODE_LIST[0]
   const hintChars = Math.max(4, Math.min(30, Math.round(Number(config.hint_chars) || 16)))
@@ -264,8 +273,47 @@ export default function SettingsSheet({
         <div className="sheet-body">
           <section className="sheet-section">
             <div className="sheet-section-title">
+              <BookOpen size={15} />
+              <span>使用场景</span>
+              <b>{sceneMode === 'recite' ? '背诵助记' : '演讲提词'}</b>
+            </div>
+            <p className="sheet-hint">演讲提词适合看稿讲、卡顿补下一句；背诵助记会收起稿件，忘记时按「首字引子 → 补充更多 → 完整句」递进提醒，不用手动翻书。</p>
+            <div className="scene-mode-grid">
+              <button
+                type="button"
+                className={cx('scene-mode-btn', sceneMode === 'speech' && 'is-on')}
+                onClick={() => changeSceneMode('speech')}
+              >
+                <b>演讲 / 汇报提词</b>
+                <span>看稿跟读，卡顿提示下一句</span>
+              </button>
+              <button
+                type="button"
+                className={cx('scene-mode-btn', sceneMode === 'recite' && 'is-on')}
+                onClick={() => changeSceneMode('recite')}
+              >
+                <b>背诵助记</b>
+                <span>遮稿背诵，卡顿递进提示</span>
+              </button>
+            </div>
+            {sceneMode === 'recite' ? (
+              <>
+                <div className="sheet-row">
+                  <div>
+                    <b>背诵时遮住稿件</b>
+                    <span>提词台与左侧稿本会模糊遮住，按记忆往下背；需要看稿可随时点「显示稿件」</span>
+                  </div>
+                  <Switch checked={uiPrefs.reciteVeil !== false} onChange={(v) => updateUiPrefs({ reciteVeil: v })} />
+                </div>
+                <p className="sheet-hint">背诵递进默认 3 次机会：首 3 个字/词引子 → 补充到 8 个字/词 → 完整句（「同一句最多提醒」选 2 次则为引子 → 完整句，选 1 次直接完整句）。下方「提示模式」只作用于演讲提词。</p>
+              </>
+            ) : null}
+          </section>
+
+          <section className="sheet-section">
+            <div className="sheet-section-title">
               <Gauge size={15} />
-              <span>耳语触发</span>
+              <span>{sceneMode === 'recite' ? '卡顿触发' : '耳语触发'}</span>
               <b>{threshold.toFixed(1)} 秒</b>
             </div>
             <p className="sheet-hint">连续这么久没有匹配到新词，才判定为卡壳。讲者故意停顿可以点头停一下，不会被打扰。</p>
@@ -287,11 +335,11 @@ export default function SettingsSheet({
 
             <div className="sheet-row">
               <div>
-                <b>提示模式</b>
-                <span>{hintModeMeta.desc}</span>
+                <b>提示模式{sceneMode === 'recite' ? '（仅演讲提词）' : ''}</b>
+                <span>{sceneMode === 'recite' ? '背诵模式使用专属递进提示，这里的选择会在切回演讲时生效' : hintModeMeta.desc}</span>
               </div>
             </div>
-            <div className="hint-mode-grid">
+            <div className={cx('hint-mode-grid', sceneMode === 'recite' && 'is-dimmed')}>
               {HINT_MODE_LIST.map((m) => (
                 <button
                   type="button"
@@ -335,7 +383,15 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>同一句最多提醒</b>
-                <span>超过次数后，等你自己接上或说「跳过」</span>
+                <span>
+                  {sceneMode === 'recite'
+                    ? (Number(config.repeat_limit) <= 1
+                      ? '背诵：直接提示完整句'
+                      : Number(config.repeat_limit) === 2
+                        ? '背诵：第 1 次给首字引子，第 2 次补完整句'
+                        : '背诵：首字引子 → 补充更多 → 完整句（推荐）')
+                    : '超过次数后，等你自己接上或说「跳过」'}
+                </span>
               </div>
               <div className="seg-control">
                 {[1, 2, 3].map((n) => (
@@ -682,6 +738,25 @@ export default function SettingsSheet({
                 </span>
               </button>
             </div>
+          </section>
+
+          <section className="sheet-section">
+            <div className="sheet-section-title">
+              <Sparkles size={15} />
+              <span>语音助手「小爱同学」</span>
+              <b>唤醒词</b>
+            </div>
+            <p className="sheet-hint">开口说「小爱同学 + 指令」，助手会口头回应并自动定位。不需要唤醒词的老指令（跳过 / 重来 / 停）仍然兼容。</p>
+            <div className="assistant-cmd-grid">
+              <span><b>重新开始</b>从第一句重新讲 / 背</span>
+              <span><b>从第二段开始</b>按段落序号定位</span>
+              <span><b>从「研究背景」开始</b>按内容关键词定位</span>
+              <span><b>提示一下</b>立刻给一次耳语提示</span>
+              <span><b>下一句 / 上一句</b>手动跳过或回退</span>
+              <span><b>重来这句</b>回到当前句开头</span>
+              <span><b>暂停</b>暂停监听并收起耳语</span>
+            </div>
+            <p className="sheet-hint">用「小爱同学，暂停」暂停后麦克风保持待机监听，说「小爱同学，继续」「小爱同学，从第三段开始」或「小爱同学，提示一下」会自动恢复；手动按空格 / 点「暂停」才会真正关闭麦克风，需要用空格或按钮恢复。</p>
           </section>
 
           <section className="sheet-section">

@@ -167,6 +167,8 @@ class Settings:
     # 提示模式：resume_stop = 讲者重新开口即停止当前耳语；fixed = 固定提示字数，开口后仍把这段读完
     default_hint_mode: str = field(default_factory=lambda: os.getenv("EAR_HINT_MODE", "resume_stop"))
     default_hint_chars: int = field(default_factory=lambda: _env_int("EAR_HINT_CHARS", 16))
+    # 使用场景：speech = 演讲/汇报提词；recite = 背诵助记（稿件已收起，卡顿时递进提示）
+    default_scene_mode: str = field(default_factory=lambda: os.getenv("EAR_SCENE_MODE", "speech"))
 
     # 本地神经语音合成（sherpa-onnx + Piper / MeloTTS）
     tts_model_dir: Path = field(default_factory=lambda: Path(os.getenv(
@@ -199,7 +201,7 @@ class Settings:
     openai_model: str = field(default_factory=lambda: os.getenv("OPENAI_MODEL", ""))
 
     # 离线识别不可用时是否允许纯文本演示（仍会加载模型）
-    version: str = "1.1.1"
+    version: str = "1.2.0"
 
 
 settings = Settings()
@@ -210,7 +212,7 @@ settings.data_dir.mkdir(parents=True, exist_ok=True)
 # 启动时把环境中的变量同步回 settings 字段（便于实例化后修改）
 for _name in (
     "ollama_base_url", "ollama_model", "ollama_timeout_ms", "default_threshold",
-    "default_voice", "default_llm_mode", "default_hint_mode", "default_hint_chars",
+    "default_voice", "default_llm_mode", "default_hint_mode", "default_hint_chars", "default_scene_mode",
     "openai_base_url", "openai_api_key", "openai_model",
 ):
     _val = os.getenv("EAR_SETTINGS_" + _name.upper())

@@ -3,6 +3,8 @@
 > **只在卡壳时，才轻轻说下一句。**  
 > 把稿子交给电脑或手机，戴上任意一副带麦克风的耳机；系统实时听你讲到哪，平时闭麦，你停顿超过 2 秒，才在耳边小声提下一句——不看屏、不占手、不打断眼神交流。
 
+> **刚 clone / 下载本仓库？** 本仓库是轻量化代码仓库，`models/` 不随 Git 下发（`.gitignore` 忽略）。首次运行前请先查看 **[README_SETUP.md](README_SETUP.md)**，按步骤下载本地模型、安装依赖并完成配置。
+
 答辩、面试、婚礼致辞、工作汇报都怕同一个瞬间：背到一半大脑空白。耳语提词把「听你讲到哪 → 发现你卡住 → 只补下一句 → 你一开口立刻收声」做成了一个完整闭环：不注册、不训练声音、不需要提词器硬件，打开就能用。
 
 ---
@@ -42,6 +44,7 @@
 | `R` | 回到当前句开头重讲 |
 | `←` / `→` | 上一句 / 下一句 |
 | `H` | 我自己停一下（暂停/恢复耳语计时） |
+| `B` | 切换演讲模式 / 背诵模式 |
 | `Ctrl/⌘ + Enter` | 结束本次提词并查看总结 |
 | `P` | 重播上一条耳语 |
 | `M` | 耳语静音 / 恢复（音量设为 0，状态可持久化；设置页音量滑块支持 0%） |
@@ -50,6 +53,17 @@
 | `Ctrl/⌘ + ,` | 打开 / 关闭设置面板 |
 | `?` | 打开 / 关闭快捷键面板 |
 | `Esc` | 关闭快捷键面板 / 总结 / 编辑 / 设置 / 抽屉 |
+
+### v1.2.0 背诵助记与语音助手「小爱同学」（2026-12-21）
+
+- **背诵助记模式**：提词台顶部可一键切换「演讲模式 / 背诵模式」（快捷键 `B`），也可在设置面板「使用场景」选择。背诵时稿件与左侧稿本自动模糊遮住（可点「显示稿件」临时查看），忘记时不用翻书，耳机会按「首字引子（3 字/词）→ 补充更多（8 字/词）→ 完整句」递进提醒；切到背诵默认卡顿阈值 `1.5s`、同一句最多提醒 `3 次`，仍可手动调整。内置「背诵 · 《岳阳楼记》节选」样稿。
+- **语音助手「小爱同学」**：开始后直接说唤醒词 + 指令即可操作，不需要唤醒词的原「跳过 / 重来 / 停」仍然兼容；执行后会有一句简短语音回应。
+  - `小爱同学，重新开始` / `从头开始`：回到第 1 句。
+  - `小爱同学，从第三段开始` / `从第二句开始` / `从“研究背景”开始`：按段落、句子或内容关键词定位。
+  - `小爱同学，提示一下`：立刻给一次提示。
+  - `小爱同学，下一句` / `上一句` / `重来这句`：跳转或回退。
+  - `小爱同学，暂停`：进入语音待机（麦克风保持待机，只等唤醒指令），说 `小爱同学，继续` 或 `小爱同学，从第三段开始` 会自动恢复；手动按空格 / 按钮暂停仍会关闭麦克风。
+- **其它**：演示模式新增「小爱同学」快捷按钮；`/api/health` 新增 `recite_mode / recite_hint_stages / voice_assistant / wake_word / assistant_commands`；后端版本与前端版本均为 `1.2.0`。
 
 ### 双语版新增本地模型
 
@@ -100,15 +114,15 @@
 ### 环境要求
 
 - Windows 10/11、macOS 或 Linux（本机在 Windows 上验收；语音合成已改为纯 Python 的 sherpa-onnx 本地推理，不依赖系统语音包；若本地合成不可用会自动降级为浏览器 `speechSynthesis`）
-- Python 3.10（本机路径 `C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe`）
-- Node.js 18+ / npm（可选，仅重新构建前端时需要）
+- Python 3.10（64 位；`start.ps1` 支持用环境变量 `EAR_PYTHON` 指定解释器路径）
+- Node.js 18+ / npm（可选，仅重新构建前端时需要；仓库已包含构建好的 `frontend/dist`）
 - 浏览器：Edge / Chrome（推荐桌面版；手机可打开页面与演示模式，真实麦克风见第 8 节）
 - [Ollama](https://ollama.com/)（可选，本地提词大脑；未启动时自动回退原句直提）
 
 ### 一键启动（Windows）
 
 ```powershell
-cd D:\Xuzj\ky\Project\ear
+cd <项目目录>
 .\start.bat
 # 或
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
@@ -122,13 +136,13 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ### 手动启动
 
 ```powershell
-cd D:\Xuzj\ky\Project\ear
-C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -m pip install -r requirements.txt
+cd <项目目录>
+python -m pip install -r requirements.txt
 cd frontend
 npm install
 npm run build
 cd ..
-C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+python -X utf8 -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
 打开 <http://127.0.0.1:8000>。首次启动要加载 ASR 模型、两种神经语音模型并预热 Qwen，约 10–25 秒；`GET /api/health` 返回 `ok: true` 即就绪。
@@ -142,20 +156,26 @@ npm run dev
 
 ### 准备本地模型
 
-后端默认从 `models/` 读取以下文件（本机已就绪）：
+**完整步骤、复制即用的 PowerShell 下载命令、文件清单、配置项与自检方法见：[README_SETUP.md](README_SETUP.md)。**
 
-| 用途 | 路径 | 说明 |
+仓库不包含模型文件（`models/` 在 `.gitignore` 中），最少需要准备以下内容才能启动完整中文链路：
+
+| 用途 | 路径 / 模型 | 获取方式 |
 | --- | --- | --- |
-| 流式 ASR（首选） | `models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/`（`encoder.onnx`、`decoder.onnx`、`joiner.onnx`、`tokens.txt`） | sherpa-onnx 官方流式 Zipformer 中文 14M，约 30 MB；CPU 流式解码 |
-| 流式 ASR（备用） | `models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/`（`encoder.int8.onnx`、`decoder.int8.onnx`、`tokens.txt`） | 缺少 Zipformer 时自动启用 |
-| VAD | `models/silero_vad.onnx` | Silero VAD；缺失时降级为固定静音计时 |
-| 提词大脑 | Ollama 模型 `qwen2.5:3b` | 终端执行 `ollama pull qwen2.5:3b` 后启动 Ollama（默认 `http://127.0.0.1:11434`） |
-| 耳语·小雅（默认） | `models/vits-piper-zh_CN-xiao_ya-medium/`（`zh_CN-xiao_ya-medium.onnx`、`lexicon.txt`、`tokens.txt`、`date.fst`、`phone.fst`、`number.fst`） | Piper 中文神经女声，约 60 MB；CPU 合成约 0.3–0.6 秒 |
-| 耳语·小语（可选） | `models/vits-melo-tts-zh_en/`（`model.onnx`、`lexicon.txt`、`tokens.txt`、`dict/`、`date.fst`、`phone.fst`、`number.fst`、`new_heteronym.fst`） | MeloTTS 中文神经女声，约 220 MB；语气更细腻，CPU 合成约 1–1.9 秒 |
+| 流式 ASR · 中文主引擎 | `models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/` | hf-mirror `csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23` 或官方 `asr-models` Release |
+| 端点二遍复核 ASR | `models/sherpa-onnx-paraformer-zh-small-2024-03-09/` | hf-mirror `csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09` |
+| 流式 ASR · 英文/双语主引擎 | `models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/` | hf-mirror 同名仓库（仅需 int8 权重 + `tokens.txt`） |
+| 流式 ASR · 双语备路（按需解码） | `models/sherpa-onnx-streaming-paraformer-bilingual-zh-en/` | hf-mirror 同名仓库（`encoder.int8.onnx` + `decoder.int8.onnx` + `tokens.txt`） |
+| VAD | `models/silero_vad.onnx` | sherpa-onnx Releases `asr-models/silero_vad.onnx` |
+| 声纹门控 | `models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` | sherpa-onnx Releases `speaker-recongition-models` |
+| 耳语 · 小雅（默认中文音色） | `models/vits-piper-zh_CN-xiao_ya-medium/` | hf-mirror `csukuangfj2/vits-piper-zh_CN-xiao_ya-medium` |
+| 耳语 · 小语（可选中文音色） | `models/vits-melo-tts-zh_en/` | hf-mirror `csukuangfj/vits-melo-tts-zh_en`（需要 `model.onnx`、`dict/` 等） |
+| 耳语 · Lessac（英文音色） | `models/vits-piper-en_US-lessac-medium/` | hf-mirror 同名仓库 + 共享词典 `lexicon-en-us.txt` 保存为 `lexicon.txt` |
+| 中文语义兜底（可选增强） | `models/bge-small-zh-v1.5/` | hf-mirror `BAAI/bge-small-zh-v1.5`（需 `torch` + `transformers`） |
+| 提词大脑（可选） | Ollama `qwen2.5:3b` | `ollama pull qwen2.5:3b` |
+| 英文/双语语义兜底（可选增强） | Ollama `bge-m3` | `ollama pull bge-m3` |
 
-模型下载参考：sherpa-onnx 官方 Releases 的 `asr-models` / `tts-models`（<https://github.com/k2-fsa/sherpa-onnx/releases>）；国内可走镜像 <https://hf-mirror.com> 上的 `csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`、`csukuangfj2/vits-piper-zh_CN-xiao_ya-medium`、`csukuangfj/vits-melo-tts-zh_en`（本机的语音模型即从 hf-mirror 下载）；Silero VAD 来自 <https://github.com/snakers4/silero-vad>。将模型解压/放到 `models/` 下并保持上表目录名即可；只装其中一个语音模型也能运行，`/api/health` 的 `models.tts.voices` 会列出可用音色。
-
-默认链路只读取上表列出的文件（含声纹门控使用的 `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx`）；`models/` 中如 `bge-small-zh-v1.5`（语义兜底时按需加载）、`sherpa-onnx-streaming-paraformer-bilingual-zh-en` 等其他目录不会被加载（备用 Paraformer 仅在缺少 Zipformer 时启用），不影响运行。
+模型总大小约 1.0 GB（不含 Ollama 模型）。缺失可选模型时系统会自动降级，`GET /api/health` 的 `models` 字段会列出各模块就绪状态与可用音色；具体排查与离线迁移方法见 [README_SETUP.md](README_SETUP.md)。
 
 ---
 

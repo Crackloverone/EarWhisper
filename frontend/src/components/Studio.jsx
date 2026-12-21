@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, ArrowRight, Check, Clock, FileText, FileUp, Headphones, Layers,
+  ArrowLeft, ArrowRight, Check, Clock, FileText, FileUp, Headphones, Layers, Scissors,
   Loader2, Mic, Sparkles, Trash2, Upload, Wand2, X,
 } from 'lucide-react'
 import { Brand } from './Brand'
@@ -8,12 +8,13 @@ import Console from './Console'
 import { api } from '../lib/api'
 import { estimateFromText, fmtDate, fmtDuration } from '../lib/format'
 
-const SCENES = ['答辩', '致辞', '面试', '汇报', '自定义']
+const SCENES = ['答辩', '致辞', '面试', '汇报', '背诵', '自定义']
 const SCENE_HINTS = {
   答辩: '汇报开场、研究背景、系统设计、实验结果',
   致辞: '婚礼、毕业、聚会、感谢词',
   面试: '自我介绍、项目经历、求职陈述',
   汇报: '结项陈述、周报月报、路演',
+  背诵: '课文古诗、政治大题、演讲稿默背（配合背诵助记模式）',
   自定义: '任何你要开口讲的稿子',
 }
 
@@ -22,6 +23,7 @@ const ACCENT_MAP = {
   致辞: 'rose',
   面试: 'sage',
   汇报: 'ink',
+  背诵: 'sage',
 }
 
 function readFileAsText(file) {
@@ -31,6 +33,97 @@ function readFileAsText(file) {
     reader.onerror = () => reject(new Error('文件读取失败'))
     reader.readAsText(file, 'utf-8')
   })
+}
+
+function cueUnits(text) {
+  return Array.from(String(text || '').normalize('NFKC').matchAll(/[\p{L}\p{N}]/gu)).length
+}
+
+function splitLongCue(text) {
+  const english = /^[\x00-\x7F]*$/.test(text)
+  const limit = english ? 96 : 36
+  if (cueUnits(text) <= limit) return [text.trim()].filter(Boolean)
+  const clauses = text.match(/[^，,；;：:]+[，,；;：:]?/g) || [text]
+  const chunks = []
+  let current = ''
+  for (const clause of clauses) {
+    if (current && cueUnits(current + clause) > limit) {
+      chunks.push(current.trim())
+      current = ''
+    }
+    if (cueUnits(clause) <= limit) {
+      current += clause
+      continue
+    }
+    let part = ''
+    for (const ch of Array.from(clause)) {
+      if (part && cueUnits(part + ch) > limit) {
+        chunks.push(part.trim())
+        part = ''
+      }
+      part += ch
+    }
+    current += part
+  }
+  if (current.trim()) chunks.push(current.trim())
+  return chunks.filter((part) => cueUnits(part))
+}
+
+function autoSegmentText(text) {
+  const result = []
+  const endMarks = /[。！？!?…]+[”’"')\]】」』]?|\.{1,3}(?=\s|$)/g
+  for (const block of String(text || '').replace(/\r\n/g, '\n').split(/\n\s*\n/)) {
+    for (const line of block.split('\n')) {
+      const source = cleanImportLine(line)
+      if (!source) continue
+      const matches = [...source.matchAll(endMarks)]
+      let start = 0
+      for (const match of matches) {
+        const end = match.index + match[0].length
+        const prefix = source.slice(Math.max(start, match.index - 6), match.index).toLowerCase()
+        if (/\b(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|no|fig|eq|e\.g|i\.e)$/.test(prefix)) continue
+        result.push(...splitLongCue(source.slice(start, end)))
+        start = end
+      }
+      if (start < source.length) result.push(...splitLongCue(source.slice(start)))
+    }
+  }
+  return result
+}
+
+function mergeCueText(left, right) {
+  const a = String(left || '').trimEnd()
+  const b = String(right || '').trimStart()
+  return /[A-Za-z0-9]$/.test(a) && /^[A-Za-z0-9]/.test(b) ? `${a} ${b}` : `${a}${b}`
+}
+
+function splitPositions(text) {
+  const chars = Array.from(text || '')
+  const wordBoundaries = []
+  const allBoundaries = []
+  for (let i = 1; i < chars.length; i += 1) {
+    if (/\s/.test(chars[i - 1])) continue
+    const cursor = i
+    allBoundaries.push(cursor)
+    const left = chars[i - 1]
+    const right = chars[i]
+    if (/\s/.test(right) || !/[A-Za-z0-9]/.test(left) || !/[A-Za-z0-9]/.test(right)) wordBoundaries.push(cursor)
+  }
+  return wordBoundaries.length ? wordBoundaries : allBoundaries
+}
+
+function cutCue(text, position) {
+  const chars = Array.from(text || '')
+  return [chars.slice(0, position).join('').trim(), chars.slice(position).join('').trim()]
+}
+
+function cleanImportLine(line) {
+  let value = String(line || '').trim()
+  if (!value || /^\s{0,3}#{1,6}\s+/.test(value)) return ''
+  value = value.replace(/^\s*(?:[-*+•·]|\d{1,2}[.、)])\s+/, '')
+  value = value.replace(/\*\*|__|`/g, '').replace(/^>\s*/, '')
+  value = value.replace(/[（(\[【]\s*(?:停顿|掌声|笑声|音乐|动作|提示|举手|翻页|切屏|pause|applause|laughter|music|gesture|silence|cue|slide|click|sigh)[^）)\]】]*[）)\]】]/gi, '')
+  return value.trim()
 }
 
 export default function Studio({ sampleId, onHome }) {
@@ -196,6 +289,10 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
   const [title, setTitle] = useState('')
   const [scene, setScene] = useState('答辩')
   const [text, setText] = useState('')
+  const [segments, setSegments] = useState([])
+  const [manualSegments, setManualSegments] = useState(false)
+  const [splitIndex, setSplitIndex] = useState(-1)
+  const [splitPosition, setSplitPosition] = useState(0)
   const [busy, setBusy] = useState(false)
   const [reading, setReading] = useState(false)
   const [confirmId, setConfirmId] = useState(null)
@@ -204,7 +301,15 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
   const taRef = useRef(null)
 
   const estimate = useMemo(() => estimateFromText(text), [text])
+  const splitOptions = splitIndex >= 0 ? splitPositions(segments[splitIndex]) : []
   const canSubmit = estimate.chars >= 8 && !busy
+
+  function updateText(value) {
+    setText(value)
+    setSegments(autoSegmentText(value))
+    setManualSegments(false)
+    setSplitIndex(-1)
+  }
 
   async function handleFile(e) {
     const file = e.target.files && e.target.files[0]
@@ -226,7 +331,7 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
       }
       content = content.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
       if (!content) throw new Error('这个文件里没有读到文字')
-      setText(content)
+      updateText(content)
       if (!title.trim()) setTitle(file.name.replace(/\.[^.]+$/, '').slice(0, 40))
       notify(`已读入「${file.name}」`, 'ok')
       taRef.current && taRef.current.focus()
@@ -249,6 +354,7 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
         title: title.trim() || '未命名稿件',
         text: text.trim(),
         scene: SCENES.includes(scene) ? scene : '自定义',
+        cue_segments: segments,
       }
       const res = await api.createScript(payload)
       await refreshLibrary()
@@ -294,9 +400,9 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
           <h1>先放进一篇稿子，<br /><em>剩下的交给耳朵。</em></h1>
         </div>
         <div className="picker-head-side">
-          <p>粘贴正文、读入 Word 或 Markdown 文件都可以。系统会自动把它切成一句一句的「提词单元」，并提前把语音提示准备好。</p>
+          <p>粘贴正文或导入文件后，系统会先自动分句。你可以拖动分隔位置，按自己的讲述节奏拆句或合并，再生成提词稿。</p>
           <ul className="picker-points">
-            <li><Check size={14} /> 自动断句，长句拆成一次能听完的小句</li>
+            <li><Check size={14} /> 自动分句，拖动分隔位置自由调整</li>
             <li><Check size={14} /> 标点、Markdown 记号与舞台提示会被自动清理</li>
             <li><Check size={14} /> 稿子只保存在本机 <code>data/</code> 目录</li>
           </ul>
@@ -405,7 +511,7 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
                   读取文件
                 </button>
                 {text ? (
-                  <button type="button" className="btn btn-sm btn-quiet" onClick={() => { setText(''); setTitle(''); taRef.current && taRef.current.focus() }}>
+                  <button type="button" className="btn btn-sm btn-quiet" onClick={() => { updateText(''); setTitle(''); taRef.current && taRef.current.focus() }}>
                     <X size={14} /> 清空
                   </button>
                 ) : null}
@@ -415,13 +521,90 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
               id="imp-text"
               ref={taRef}
               value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder={'在这里粘贴你的稿子，或者点右上角「读取文件」导入 .txt / .md / .docx。\n\n支持多段落；每个句号、问号、感叹号都会被切成一句独立的提词单元。'}
+              onChange={(e) => updateText(e.target.value)}
+              placeholder={'在这里粘贴你的稿子，或者点右上角「读取文件」导入 .txt / .md / .docx。\n\n系统会先自动分句，你可以在下方拖动分隔位置拆句，或把相邻句合并。'}
               spellCheck={false}
             />
+            {text.trim() ? (
+              <section className="segment-editor" aria-label="提词分段预览">
+                <div className="segment-editor-head">
+                  <div>
+                    <span className="importer-label">分段预览</span>
+                    <small>{manualSegments ? '已按你的调整分段' : '自动分句完成，可继续调整'}</small>
+                  </div>
+                  <span className="segment-count"><Layers size={13} /> {segments.length} 段</span>
+                </div>
+                <div className="segment-list">
+                  {segments.map((segment, index) => {
+                    const positions = splitPositions(segment)
+                    const isOpen = splitIndex === index
+                    const preview = isOpen && positions.length
+                      ? cutCue(segment, positions[splitPosition] || positions[0])
+                      : ['', '']
+                    return (
+                      <article className={`segment-item${isOpen ? ' is-editing' : ''}`} key={`${index}:${segment}`}>
+                        <div className="segment-item-main">
+                          <span className="segment-number">{String(index + 1).padStart(2, '0')}</span>
+                          <p>{segment}</p>
+                          <div className="segment-actions">
+                            <button type="button" className="segment-action" onClick={() => {
+                              if (!positions.length) return
+                              setSplitIndex(isOpen ? -1 : index)
+                              setSplitPosition(Math.floor(positions.length / 2))
+                            }} disabled={!positions.length} title="拖动分隔位置拆成两段">
+                              <Scissors size={14} /> 拆分
+                            </button>
+                            {index > 0 ? (
+                              <button type="button" className="segment-action" onClick={() => {
+                                setSegments((prev) => prev.map((part, i) => i === index - 1 ? mergeCueText(part, prev[index]) : part).filter((_, i) => i !== index))
+                                setManualSegments(true)
+                                setSplitIndex(-1)
+                              }} title="与上一段合并">
+                                合并上段
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                        {isOpen && positions.length ? (
+                          <div className="segment-splitter">
+                            <div className="segment-split-preview">
+                              <span>{preview[0] || '前半段'}</span>
+                              <i aria-hidden="true" />
+                              <span>{preview[1] || '后半段'}</span>
+                            </div>
+                            <label className="segment-range-label" htmlFor={`segment-range-${index}`}>
+                              <span>拖动橙色分隔点，选择从哪里拆开</span>
+                              <b>{splitPosition + 1} / {positions.length}</b>
+                            </label>
+                            <input
+                              id={`segment-range-${index}`}
+                              className="segment-range"
+                              type="range"
+                              min="0"
+                              max={positions.length - 1}
+                              value={Math.min(splitPosition, positions.length - 1)}
+                              onChange={(e) => setSplitPosition(Number(e.target.value))}
+                              aria-label="选择提词分段位置"
+                            />
+                            <div className="segment-split-actions">
+                              <button type="button" className="btn btn-sm btn-quiet" onClick={() => setSplitIndex(-1)}>取消</button>
+                              <button type="button" className="btn btn-sm btn-primary" disabled={!preview[0] || !preview[1]} onClick={() => {
+                                setSegments((prev) => [...prev.slice(0, index), ...cutCue(prev[index], positions[splitPosition] || positions[0]), ...prev.slice(index + 1)])
+                                setManualSegments(true)
+                                setSplitIndex(-1)
+                              }}>确认拆分</button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </article>
+                    )
+                  })}
+                </div>
+              </section>
+            ) : null}
             <div className="importer-foot">
               <div className="importer-estimate">
-                <span><b>{estimate.cues}</b> 句提词</span>
+                <span><b>{segments.length}</b> 段提词</span>
                 <i />
                 <span><b>{estimate.chars}</b> 字</span>
                 <i />

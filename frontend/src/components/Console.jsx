@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, AudioLines, Check, Cpu, FastForward, Hand, Headphones, Info,
+  ArrowLeft, AudioLines, BookOpen, Check, Cpu, Eye, EyeOff, FastForward, Hand, Headphones, Info,
   Keyboard, Library, ListChecks, ListMusic, Loader2, MessageSquareText, Mic, MicOff,
   Pause, Pencil, Play, Repeat2, RotateCcw, Settings, SkipForward, Square,
   Wand2, X,
@@ -23,6 +23,7 @@ const DEFAULT_CONFIG = {
   repeat_limit: 2,
   hint_mode: 'resume_stop',
   hint_chars: 16,
+  scene_mode: 'speech',
   speaker_enabled: true,
   speaker_threshold: 0.36,
 }
@@ -30,9 +31,23 @@ const DEFAULT_CONFIG = {
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
 const LEGACY_VOICES = new Set(['huihui', 'kangkang', 'yaoyao'])
 const HINT_MODES = ['resume_stop', 'fixed', 'next_words', 'word_by_word', 'adaptive']
+const SCENE_MODES = ['speech', 'recite']
 
 function normalizeHintMode(mode) {
   return HINT_MODES.includes(mode) ? mode : 'resume_stop'
+}
+
+function normalizeSceneMode(mode) {
+  return SCENE_MODES.includes(mode) ? mode : 'speech'
+}
+
+function sceneModePatch(mode, current) {
+  const patch = { scene_mode: normalizeSceneMode(mode) }
+  if (patch.scene_mode === 'recite') {
+    if (Number(current && current.threshold) > 1.6) patch.threshold = 1.5
+    if (Number(current && current.repeat_limit) === 2) patch.repeat_limit = 3
+  }
+  return patch
 }
 
 function pickServerConfig(c) {
@@ -45,6 +60,7 @@ function pickServerConfig(c) {
     repeat_limit: Number(c.repeat_limit) || 2,
     hint_mode: normalizeHintMode(c.hint_mode),
     hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 4, 30),
+    scene_mode: normalizeSceneMode(c.scene_mode),
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
   }
@@ -62,6 +78,7 @@ function loadConfig() {
       voice: !obj.voice || LEGACY_VOICES.has(obj.voice) ? DEFAULT_CONFIG.voice : obj.voice,
       hint_mode: normalizeHintMode(obj.hint_mode),
       hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 4, 30),
+      scene_mode: normalizeSceneMode(obj.scene_mode),
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
     }
@@ -79,6 +96,7 @@ function loadUiPrefs() {
     return {
       autoWhisper: obj.autoWhisper !== false,
       demoMode: !!obj.demoMode,
+      reciteVeil: obj.reciteVeil !== false,
       whisperVolume: !Number.isNaN(vol) && vol >= 0 ? clamp(vol, 0, 1.0) : 0.85,
       whisperPan: pan,
       micDeviceId: typeof obj.micDeviceId === 'string' ? obj.micDeviceId : '',
@@ -88,6 +106,7 @@ function loadUiPrefs() {
     return {
       autoWhisper: true,
       demoMode: false,
+      reciteVeil: true,
       whisperVolume: 0.85,
       whisperPan: 'both',
       micDeviceId: '',
@@ -187,6 +206,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const uiPrefsRef = useRef(uiPrefs)
   const startedRef = useRef(false)
   const pausedRef = useRef(false)
+  const standbyRef = useRef(false)
   const finishedRef = useRef(false)
   const holdingRef = useRef(false)
   const sessionRef = useRef(session)
@@ -254,6 +274,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const applyState = useCallback((s) => {
     startedRef.current = !!s.started
     pausedRef.current = !!s.paused
+    standbyRef.current = !!s.voice_standby
     finishedRef.current = !!s.finished
     holdingRef.current = !!s.holding
     setSession((prev) => ({
@@ -314,8 +335,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       case 'align': {
         if (msg.finished) finishedRef.current = true
         const autoJump = msg.jump === 'skip' || msg.jump === 'restart'
-        // 固定字数模式：自然接话/改口导致的自动前进不打断正在读完的提示
-        const keepFixedWhisper = autoJump && configRef.current.hint_mode === 'fixed' && whisperPlayer.playing
+        // 固定字数模式：自然接话/改口导致的自动前进不打断正在读完的提示（背诵模式随讲收起）
+        const keepFixedWhisper = autoJump && configRef.current.scene_mode !== 'recite' && configRef.current.hint_mode === 'fixed' && whisperPlayer.playing
         if (autoJump && !keepFixedWhisper) {
           whisperPlayer.stop()
           setResumeInfo(null)
@@ -345,7 +366,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           cue_text: msg.cue_text,
           text: msg.text,
           hint_mode: msg.hint_mode || 'resume_stop',
+          scene_mode: msg.scene_mode || 'speech',
           hint_chars: msg.hint_chars,
+          hint_units: msg.hint_units,
+          recite_stage: msg.recite_stage,
+          recite_label: msg.recite_label,
+          recite_attempt: msg.recite_attempt,
+          recite_max_attempts: msg.recite_max_attempts,
           provider: msg.provider,
           model: msg.model,
           fallback: msg.fallback,
@@ -383,7 +410,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         break
       }
       case 'resume': {
-        const fixed = configRef.current.hint_mode === 'fixed'
+        const fixed = configRef.current.scene_mode !== 'recite' && configRef.current.hint_mode === 'fixed'
         const stillPlaying = fixed && whisperPlayer.playing
           && (!msg.whisper_id || whisperPlayer.currentId === msg.whisper_id)
         if (!stillPlaying) whisperPlayer.stop()
@@ -451,6 +478,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         break
       }
       case 'command': {
+        const action = msg.action || msg.command || ''
+        const wake = !!msg.wake
         if (msg.event) {
           setSession((prev) => ({
             ...prev,
@@ -458,16 +487,78 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             stats: msg.stats || prev.stats,
           }))
         }
-        if (msg.command === 'stop') {
+        if (action === 'stop' || action === 'pause') {
+          const standby = wake && msg.standby !== false
+          standbyRef.current = standby
           pausedRef.current = true
-          stopCapture()
+          if (!standby) stopCapture()
           whisperPlayer.stop()
+          setMicLevel(0)
           setSession((prev) => ({ ...prev, paused: true, whisper_pending: false }))
-          notify('已识别语音指令「停」，耳语已暂停', 'ok')
-        } else if (msg.command === 'skip') {
-          notify('已识别语音指令「跳过」', 'ok')
-        } else if (msg.command === 'restart') {
-          notify('已识别语音指令「重来」', 'ok')
+          notify(wake
+            ? (standby ? '小爱同学：已暂停，说「小爱同学，继续」或「小爱同学，从第三段开始」恢复' : '小爱同学：已暂停监听')
+            : '已识别语音指令「停」，耳语已暂停', 'ok')
+        } else if (action === 'resume') {
+          if (pausedRef.current) {
+            if (standbyRef.current) {
+              // 语音待机时麦克风没有关闭，无需重新请求权限，直接恢复跟踪
+              standbyRef.current = false
+              pausedRef.current = false
+              setSession((prev) => ({ ...prev, paused: false }))
+            } else {
+              void resumeSession()
+            }
+          }
+          notify('小爱同学：已恢复监听', 'ok')
+        } else if (action === 'skip' || action === 'next') {
+          standbyRef.current = false
+          pausedRef.current = false
+          setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
+          notify(wake ? '小爱同学：已切到下一句' : '已识别语音指令「跳过」', 'ok')
+        } else if (action === 'prev') {
+          standbyRef.current = false
+          pausedRef.current = false
+          setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
+          notify('小爱同学：已回到上一句', 'ok')
+        } else if (action === 'restart' || action === 'restart_cue') {
+          standbyRef.current = false
+          pausedRef.current = false
+          setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
+          notify(wake ? '小爱同学：已回到当前句开头' : '已识别语音指令「重来」', 'ok')
+        } else if (action === 'restart_all') {
+          standbyRef.current = false
+          pausedRef.current = false
+          setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
+          whisperPlayer.stop()
+          setResumeInfo(null)
+          notify('小爱同学：已从开头重新开始', 'ok')
+        } else if (action === 'seek') {
+          standbyRef.current = false
+          pausedRef.current = false
+          setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
+          whisperPlayer.stop()
+          setResumeInfo(null)
+          notify(`小爱同学：已定位到第 ${(msg.cue_index || 0) + 1} 句`, 'ok')
+        } else if (action === 'seek_failed') {
+          notify('小爱同学：没有找到这一句，请换个说法', 'info')
+        } else if (action === 'hint') {
+          standbyRef.current = false
+          pausedRef.current = false
+          setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
+          notify('小爱同学：正在准备提示…', 'ok')
+        }
+        break
+      }
+      case 'assistant': {
+        if (msg.text && uiPrefsRef.current.autoWhisper) {
+          try {
+            whisperPlayer.play({
+              id: `assistant-${msg.at || Date.now()}`,
+              text: msg.text,
+              audio_url: msg.audio_url || '',
+              audio_key: msg.audio_key || '',
+            })
+          } catch (e) { /* ignore */ }
         }
         break
       }
@@ -580,9 +671,12 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   // 暂停或完成时收好麦克风与播放
   useEffect(() => {
     if (session.paused) {
-      stopCapture()
+      // 小爱语音暂停时保持麦克风待机，只等服务端听唤醒指令；手动暂停才真正关麦
+      if (!standbyRef.current) {
+        stopCapture()
+        setMicLevel(0)
+      }
       whisperPlayer.stop()
-      setMicLevel(0)
     }
   }, [session.paused, stopCapture])
 
@@ -598,7 +692,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const handleChunk = useCallback((buf) => {
     const ws = wsRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN) return
-    if (!startedRef.current || pausedRef.current || finishedRef.current) return
+    if (!startedRef.current || finishedRef.current) return
+    if (pausedRef.current && !standbyRef.current) return
     if (uiPrefsRef.current.demoMode) return
     try { ws.send(buf) } catch (e) { /* ignore */ }
   }, [])
@@ -617,6 +712,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       startedRef.current = true
       finishedRef.current = false
       pausedRef.current = false
+      standbyRef.current = false
       setSession((prev) => ({ ...prev, started: true, finished: false, paused: false, holding: false }))
       sendWs({ type: 'start', config: pickServerConfig(configRef.current) })
       return
@@ -645,6 +741,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   }, [handleChunk, notify, sendWs, stopCapture])
 
   const pauseSession = useCallback(() => {
+    standbyRef.current = false
     stopCapture()
     whisperPlayer.stop()
     pausedRef.current = true
@@ -659,10 +756,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       notify('本地服务还没连上，请稍等', 'error')
       return
     }
+    const wasStandby = standbyRef.current
+    standbyRef.current = false
     pausedRef.current = false
     setSession((prev) => ({ ...prev, paused: false }))
     sendWs({ type: 'resume' })
     if (uiPrefsRef.current.demoMode) return
+    if (wasStandby && captureRef.current) return
     setRequesting(true)
     try {
       const stream = await AudioCapture.requestStream(uiPrefsRef.current.micDeviceId)
@@ -685,7 +785,47 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     }
   }, [handleChunk, notify, sendWs, stopCapture])
 
+  // Bluetooth headset media buttons are routed through the browser Media Session API.
+  useEffect(() => {
+    const mediaSession = navigator.mediaSession
+    if (!mediaSession) return undefined
+
+    const active = session.started && !session.finished
+    const setHandler = (action, handler) => {
+      try { mediaSession.setActionHandler(action, handler) } catch (e) { /* unsupported action */ }
+    }
+
+    if (!active) {
+      mediaSession.playbackState = 'none'
+      return undefined
+    }
+
+    if (typeof MediaMetadata !== 'undefined') {
+      try {
+        mediaSession.metadata = new MediaMetadata({
+          title: script.title || '耳语提词',
+          artist: 'EarWhisper',
+        })
+      } catch (e) { /* metadata is optional */ }
+    }
+
+    mediaSession.playbackState = session.paused ? 'paused' : 'playing'
+    setHandler('pause', () => {
+      if (startedRef.current && !pausedRef.current && !finishedRef.current) pauseSession()
+    })
+    setHandler('play', () => {
+      if (startedRef.current && pausedRef.current && !finishedRef.current) void resumeSession()
+    })
+
+    return () => {
+      setHandler('pause', null)
+      setHandler('play', null)
+      mediaSession.playbackState = 'none'
+    }
+  }, [pauseSession, resumeSession, script.title, session.finished, session.paused, session.started])
+
   const finishSession = useCallback(() => {
+    standbyRef.current = false
     stopCapture()
     whisperPlayer.stop()
     sendWs({ type: 'stop' })
@@ -769,6 +909,19 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     notify(`卡顿阈值已调为 ${next.toFixed(1)}s`, 'ok')
   }, [updateConfig, notify])
 
+  const switchSceneMode = useCallback((mode) => {
+    const next = normalizeSceneMode(mode)
+    if (next === normalizeSceneMode(configRef.current.scene_mode)) return
+    const patch = sceneModePatch(next, configRef.current)
+    updateConfig(patch)
+    notify(
+      next === 'recite'
+        ? '已切到背诵模式：卡顿时按「首字引子 → 完整句」提醒，按 B 可切回'
+        : '已切到演讲提词模式',
+      'ok',
+    )
+  }, [notify, updateConfig])
+
   // ---------- 全局快捷键 ----------
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -824,6 +977,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       if (e.repeat) return
       if (key === 'f' || key === 'F') { toggleFullscreen(); return }
       if (key === 'm' || key === 'M') { toggleMute(); return }
+      if (key === 'b' || key === 'B') { switchSceneMode(configRef.current.scene_mode === 'recite' ? 'speech' : 'recite'); return }
       if (key === '[') { adjustThreshold(-0.1); return }
       if (key === ']') { adjustThreshold(0.1); return }
 
@@ -859,7 +1013,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     shortcutsOpen, settingsOpen, editorOpen, summaryOpen, drawer, requesting,
     startSession, pauseSession, resumeSession, finishSession, toggleHold,
     skipCue, restartCue, stepCue, replayWhisper, toggleMute, toggleFullscreen,
-    adjustThreshold, notify,
+    adjustThreshold, switchSceneMode, notify,
   ])
 
   const handleUseDemo = useCallback(() => {
@@ -986,6 +1140,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   else if (status === 'idle' && uiPrefs.demoMode) statusMeta = { text: '演示模式 · 准备就绪', tone: 'idle' }
 
   const threshold = Number(config.threshold) || 2.0
+  const reciteMode = normalizeSceneMode(config.scene_mode) === 'recite'
+  const reciteVeil = reciteMode && uiPrefs.reciteVeil !== false
   const active = session.started && !session.paused && !session.finished
   const rawStall = active && !session.holding ? (tick.stall_seconds || 0) : 0
   const elapsed = session.finished
@@ -1008,6 +1164,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       pos={align.pos || 0}
       overall={align.overall_progress || 0}
       interactive={session.started && !session.finished}
+      reciteMode={reciteMode}
       onSeek={(i) => { seekCue(i); setDrawer(null) }}
     />
   )
@@ -1020,6 +1177,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         threshold={threshold}
         resumeInfo={resumeInfo}
         playerState={playerState}
+        reciteMode={reciteMode}
         onReplay={replayWhisper}
       />
 
@@ -1054,7 +1212,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   )
 
   return (
-    <div className="console">
+    <div className={cx('console', reciteMode && 'is-recite', reciteVeil && 'is-recite-veil')}>
       <header className="console-top">
         <div className="top-left">
           <Brand size={30} compact onClick={onHome} />
@@ -1062,13 +1220,23 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <div className="top-title">
             <h1 title={script.title}>{script.title}</h1>
             <span className="top-sub">
-              <i className="top-scene">{script.scene}</i>
+              <i className="top-scene">{reciteMode ? '背诵' : script.scene}</i>
               <span>{totalCues} 句</span>
               <span>约 {fmtDuration(script.estimated_seconds || 0)}</span>
             </span>
           </div>
           <button type="button" className="icon-btn top-edit" onClick={() => setEditorOpen(true)} title="编辑稿件" aria-label="编辑稿件">
             <Pencil size={15} />
+          </button>
+          <button
+            type="button"
+            className={cx('top-mode-switch', reciteMode && 'is-recite')}
+            onClick={() => switchSceneMode(reciteMode ? 'speech' : 'recite')}
+            title="切换演讲提词 / 背诵助记（快捷键 B）"
+          >
+            <BookOpen size={14} />
+            <span>{reciteMode ? '背诵模式' : '演讲模式'}</span>
+            <kbd className="icon-kbd">B</kbd>
           </button>
         </div>
 
@@ -1120,6 +1288,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             onUseDemo={handleUseDemo}
             onStart={() => startSession()}
             requesting={requesting}
+            reciteMode={reciteMode}
+            veil={reciteVeil}
+            onToggleVeil={() => updateUiPrefs({ reciteVeil: !reciteVeil })}
           />
 
           {uiPrefs.demoMode ? (
@@ -1127,6 +1298,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
               active={active}
               cueIndex={cueIndex}
               totalCues={totalCues}
+              reciteMode={reciteMode}
               onSpeak={simSpeak}
               onJump={simJump}
               onParaphrase={simParaphrase}
@@ -1142,6 +1314,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             status={status}
             requesting={requesting}
             conn={conn}
+            reciteMode={reciteMode}
             onStart={() => startSession()}
             onPause={pauseSession}
             onResume={resumeSession}
@@ -1236,6 +1409,7 @@ const SHORTCUT_GROUPS = [
       { keys: ['R'], label: '回到当前句开头重讲' },
       { keys: ['←', '→'], label: '上一句 / 下一句' },
       { keys: ['H'], label: '我自己停一下（暂停耳语，再按恢复）' },
+      { keys: ['B'], label: '切换演讲提词 / 背诵助记' },
       { keys: ['Ctrl/⌘', 'Enter'], label: '结束本次提词并查看总结' },
     ],
   },
@@ -1296,7 +1470,7 @@ function ShortcutHelp({ onClose }) {
           ))}
         </div>
         <footer className="shortcut-foot">
-          <span className="shortcut-tip">输入框聚焦、设置/编辑弹窗打开时不会误触发；空格在开始按钮上同样生效。</span>
+          <span className="shortcut-tip">输入框聚焦、设置/编辑弹窗打开时不会误触发。语音助手唤醒词「小爱同学」，可说：重新开始、从第二段开始、从关键词开始、提示一下、下一句、上一句、暂停。</span>
           <button type="button" className="btn btn-sm btn-primary" onClick={onClose}>知道了</button>
         </footer>
       </div>
@@ -1346,7 +1520,7 @@ function fmtClockDuration(seconds) {
 }
 
 // ------------------------------------------------------------------ 左侧提词稿
-function CueList({ script, cueIndex, pos, overall, interactive, onSeek }) {
+function CueList({ script, cueIndex, pos, overall, interactive, reciteMode, onSeek }) {
   const scrollRef = useRef(null)
   const itemsRef = useRef({})
 
@@ -1391,14 +1565,16 @@ function CueList({ script, cueIndex, pos, overall, interactive, onSeek }) {
     <aside className="cue-panel">
       <header className="cue-head">
         <div>
-          <span className="panel-kicker">提词稿</span>
+          <span className="panel-kicker">{reciteMode ? '背诵稿' : '提词稿'}</span>
           <h3>{script.cues.length} 句 · 按段落</h3>
         </div>
         <span className="cue-head-badge">{Math.round((overall || 0) * 100)}%</span>
       </header>
       <div className="cue-scroll" ref={scrollRef}>{nodes}</div>
       <footer className="cue-foot">
-        {interactive ? '点任意一句，可直接从那里接着提' : '开始提词后，可以点句子手动定位'}
+        {reciteMode
+          ? '遮住稿件时按记忆背诵；需要看稿可点舞台右上角「显示稿件」'
+          : (interactive ? '点任意一句，可直接从那里接着提' : '开始提词后，可以点句子手动定位')}
       </footer>
     </aside>
   )
@@ -1408,6 +1584,7 @@ function CueList({ script, cueIndex, pos, overall, interactive, onSeek }) {
 function StageCard({
   script, session, cue, prevCue, nextCue, cueIndex, consumedNorm, totalCues,
   status, demoMode, micError, onRetryMic, onUseDemo, onStart, requesting,
+  reciteMode, veil, onToggleVeil,
 }) {
   const pct = Math.round((session.align.overall_progress || 0) * 100)
 
@@ -1417,11 +1594,11 @@ function StageCard({
         <div className="stage-complete-inner">
           <div className="stage-complete-mark"><Check size={30} /></div>
           <span className="section-kicker">ALL CUES DELIVERED</span>
-          <h2>讲完了，<em>掌声属于你。</em></h2>
-          <p>稿子的最后一句已经讲完，耳语自动收起。</p>
+          <h2>{reciteMode ? '背完了，' : '讲完了，'}<em>{reciteMode ? '记忆属于你。' : '掌声属于你。'}</em></h2>
+          <p>{reciteMode ? '最后一句已经背完，耳语自动收起。' : '稿子的最后一句已经讲完，耳语自动收起。'}</p>
           <div className="stage-complete-actions">
             <button type="button" className="btn btn-primary btn-lg" onClick={onStart} disabled={requesting}>
-              {requesting ? <Loader2 size={17} className="spin" /> : <RotateCcw size={17} />} 再讲一次
+              {requesting ? <Loader2 size={17} className="spin" /> : <RotateCcw size={17} />} {reciteMode ? '再背一次' : '再讲一次'}
             </button>
           </div>
         </div>
@@ -1445,32 +1622,43 @@ function StageCard({
 
   const normLen = cue.norm ? cue.norm.length : 0
   const statusHint = status === 'speaking' || status === 'tracking'
-    ? '正在聆听 · 没有卡顿，耳语不出声'
+    ? (reciteMode ? '正在听你背 · 记住的部分自动跟上' : '正在聆听 · 没有卡顿，耳语不出声')
     : status === 'adjusting'
       ? '识别到你在换说法，先不打扰'
       : status === 'stalling'
-        ? (session.holding ? '手动停顿中，不会触发耳语' : '没听到新词，正在数卡顿时长…')
+        ? (session.holding ? '手动停顿中，不会触发耳语' : (reciteMode ? '卡住了？正在数停顿，马上给你一点提示…' : '没听到新词，正在数卡顿时长…'))
         : status === 'thinking'
-          ? '到阈值了，正在组织下一句'
+          ? (reciteMode ? '正在准备背诵提示…' : '到阈值了，正在组织下一句')
           : status === 'whispering'
-            ? '耳语已送达，等你接上'
+            ? (reciteMode ? '耳语已送达，顺着引子往下接' : '耳语已送达，等你接上')
             : status === 'holding'
               ? '你自己按了停一下，不会被提示'
               : status === 'paused'
-                ? '已暂停：评委提问时可以放心聊'
+                ? (reciteMode ? '已暂停背诵，可以放心休息' : '已暂停：评委提问时可以放心聊')
                 : '准备就绪'
 
   return (
-    <section className="stage-card">
+    <section className={cx('stage-card', reciteMode && 'is-recite', veil && 'is-veil')}>
       <header className="stage-head">
         <div className="stage-head-left">
-          <span className="stage-kicker">{script.scene} · 提词台 {demoMode ? '· 演示模式' : ''}</span>
+          <span className="stage-kicker">{reciteMode ? '背诵助记' : script.scene} · 提词台 {demoMode ? '· 演示模式' : ''}</span>
           <h2 className="stage-script-title" title={script.title}>{script.title}</h2>
         </div>
         <div className="stage-head-right">
+          {reciteMode ? (
+            <button
+              type="button"
+              className={cx('stage-veil-btn', veil && 'is-on')}
+              onClick={onToggleVeil}
+              title={veil ? '临时显示稿件' : '遮住稿件，按记忆背诵'}
+            >
+              {veil ? <Eye size={14} /> : <EyeOff size={14} />}
+              <span>{veil ? '显示稿件' : '遮住稿件'}</span>
+            </button>
+          ) : null}
           <div className="stage-count"><b>{String(cueIndex + 1).padStart(2, '0')}</b><span>/ {totalCues} 句</span></div>
           <div className="stage-overall">
-            <span>整体进度 <b>{pct}%</b></span>
+            <span>{reciteMode ? '背诵进度' : '整体进度'} <b>{pct}%</b></span>
             <div className="stage-overall-track"><i style={{ width: `${pct}%` }} /></div>
           </div>
         </div>
@@ -1490,7 +1678,14 @@ function StageCard({
         </div>
       ) : null}
 
-      <div className="stage-body">
+      <div className={cx('stage-body', veil && 'is-veiled')}>
+        {veil ? (
+          <div className="stage-veil-mask">
+            <span className="stage-veil-icon"><EyeOff size={20} /></span>
+            <b>稿件已遮住</b>
+            <span>按记忆往下背，卡顿时耳朵里会先给一点引子</span>
+          </div>
+        ) : null}
         <div className={cx('stage-prev', !prevCue && 'is-empty')}>
           <span className="stage-label">上一句</span>
           <p>{prevCue ? prevCue.text : '这是开场第一句，从你开口的那刻开始跟读。'}</p>
@@ -1498,17 +1693,19 @@ function StageCard({
 
         <div className="stage-cur">
           <span className="stage-label strong">
-            <i className="stage-label-dot" /> 正在跟读
-            <span className="stage-label-count">已讲 {consumedNorm} / {normLen} 字</span>
+            <i className="stage-label-dot" /> {reciteMode ? '正在背诵' : '正在跟读'}
+            <span className="stage-label-count">已{reciteMode ? '背' : '讲'} {consumedNorm} / {normLen} 字</span>
           </span>
           <p className="stage-cur-text">{spans}</p>
         </div>
 
         <div className="stage-next">
           <span className="stage-label">
-            {nextCue ? '下一句 · 只有卡壳时才会从耳机里提醒' : '最后一句 · 讲完就结束本场'}
+            {nextCue
+              ? (reciteMode ? '下一句 · 忘记时先由耳朵提醒，不用翻书' : '下一句 · 只有卡壳时才会从耳机里提醒')
+              : (reciteMode ? '最后一句 · 背完就结束本场' : '最后一句 · 讲完就结束本场')}
           </span>
-          <p>{nextCue ? nextCue.text : '讲完当前这句，本次提词就完成了。'}</p>
+          <p>{nextCue ? nextCue.text : (reciteMode ? '背完当前这句，本次背诵就完成了。' : '讲完当前这句，本次提词就完成了。')}</p>
         </div>
       </div>
 
@@ -1517,9 +1714,13 @@ function StageCard({
           <i /> {statusHint}
         </span>
         {!session.started ? (
-          <span className="stage-foot-tip">戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。</span>
+          <span className="stage-foot-tip">
+            {reciteMode ? '遮好稿件，点「开始背诵」；忘记时不用翻书，停住就会轻声提醒。' : '戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。'}
+          </span>
         ) : (
-          <span className="stage-foot-tip">听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句</span>
+          <span className="stage-foot-tip">
+            {reciteMode ? '按记忆往下背；停住超过阈值，耳朵里会按「首字引子 → 完整句」提醒' : '听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句'}
+          </span>
         )}
       </footer>
     </section>
@@ -1527,7 +1728,7 @@ function StageCard({
 }
 
 // ------------------------------------------------------------------ 演示注入条
-function DemoStrip({ active, cueIndex, totalCues, onSpeak, onJump, onParaphrase, onVoice }) {
+function DemoStrip({ active, cueIndex, totalCues, reciteMode, onSpeak, onJump, onParaphrase, onVoice }) {
   return (
     <section className="demo-strip">
       <div className="demo-strip-head">
@@ -1549,11 +1750,17 @@ function DemoStrip({ active, cueIndex, totalCues, onSpeak, onJump, onParaphrase,
           <Repeat2 size={14} /> 改口
         </button>
         <span className="demo-sep" />
-        <span className="demo-voice-label">语音指令</span>
+        <span className="demo-voice-label">普通指令</span>
         <span className="demo-voice-group">
           <button type="button" className="demo-chip" onClick={() => onVoice('跳过')} disabled={!active}>「跳过」</button>
           <button type="button" className="demo-chip" onClick={() => onVoice('重来')} disabled={!active}>「重来」</button>
           <button type="button" className="demo-chip" onClick={() => onVoice('停')} disabled={!active}>「停」</button>
+        </span>
+        <span className="demo-voice-label">小爱同学</span>
+        <span className="demo-voice-group">
+          <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，提示一下')} disabled={!active}>「提示一下」</button>
+          <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，重新开始')} disabled={!active}>「重新开始」</button>
+          <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，从第三段开始')} disabled={!active}>「从第三段开始」</button>
         </span>
       </div>
     </section>
@@ -1561,7 +1768,7 @@ function DemoStrip({ active, cueIndex, totalCues, onSpeak, onJump, onParaphrase,
 }
 
 // ------------------------------------------------------------------ 右侧耳返卡
-function WhisperCard({ session, status, threshold, resumeInfo, playerState, onReplay }) {
+function WhisperCard({ session, status, threshold, resumeInfo, playerState, reciteMode, onReplay }) {
   const last = session.last_whisper
   const thinking = !last && !resumeInfo && (session.whisper_pending || status === 'thinking')
   let mode = 'idle'
@@ -1582,7 +1789,10 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
 
   let sourceLabel = '原稿原句直提'
   if (last) {
-    if (last.hint_mode === 'fixed') sourceLabel = `固定 ${last.hint_chars || 16} 字提示`
+    if (last.hint_mode === 'recite') {
+      const attempt = last.recite_attempt ? ` · 第 ${last.recite_attempt}/${last.recite_max_attempts || 2} 次` : ''
+      sourceLabel = `背诵提示 · ${last.recite_label || '原句直提'}${attempt}`
+    } else if (last.hint_mode === 'fixed') sourceLabel = `固定 ${last.hint_chars || 16} 字提示`
     else if (last.hint_mode === 'next_words') sourceLabel = `接下来 ${last.hint_units || last.hint_chars || 16} 词提示`
     else if (last.hint_mode === 'word_by_word') sourceLabel = `逐词提示 · 每次 ${last.hint_units || 2} 词`
     else if (last.hint_mode === 'adaptive') sourceLabel = `语速自适应 · ${last.hint_units || last.hint_chars || 16} 词`
@@ -1603,34 +1813,46 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
 
       {mode === 'idle' ? (
         <div className="whisper-body">
-          <h3>平时闭麦，不打扰</h3>
-          <p>戴上耳机，点「开始提词」正常讲。只有你停住超过 <b>{threshold.toFixed(1)} 秒</b>，这里才会轻轻提醒下一句。</p>
+          <h3>{reciteMode ? '背不出来？耳朵替你翻书' : '平时闭麦，不打扰'}</h3>
+          <p>
+            {reciteMode
+              ? <>点「开始背诵」正常背。忘记或卡住超过 <b>{threshold.toFixed(1)} 秒</b>，耳朵里会先给首字引子，还想不起再补完整句。</>
+              : <>戴上耳机，点「开始提词」正常讲。只有你停住超过 <b>{threshold.toFixed(1)} 秒</b>，这里才会轻轻提醒下一句。</>}
+          </p>
         </div>
       ) : null}
 
       {mode === 'listening' ? (
         <div className="whisper-body">
-          <h3>正在听你说…</h3>
-          <p>讲到哪，跟到哪。没有卡顿，耳朵里就是安静的。当前阈值 <b>{threshold.toFixed(1)} 秒</b>。</p>
+          <h3>{reciteMode ? '正在听你背…' : '正在听你说…'}</h3>
+          <p>
+            {reciteMode
+              ? <>背到哪，跟到哪。记住的部分不会出声；卡顿超过 <b>{threshold.toFixed(1)} 秒</b>，按「首字引子 → 完整句」提醒。</>
+              : <>讲到哪，跟到哪。没有卡顿，耳朵里就是安静的。当前阈值 <b>{threshold.toFixed(1)} 秒</b>。</>}
+          </p>
         </div>
       ) : null}
 
       {mode === 'thinking' ? (
         <div className="whisper-body">
-          <h3>正在组织下一句<span className="whisper-dots"><i /><i /><i /></span></h3>
-          <p>从原稿截取紧接其后的文字，并合成耳语音频。通常不到 1 秒。</p>
+          <h3>{reciteMode ? '正在准备背诵提示' : '正在组织下一句'}<span className="whisper-dots"><i /><i /><i /></span></h3>
+          <p>{reciteMode ? '从你卡住的位置往后取原稿，先给一小段引子，再按需补全。' : '从原稿截取紧接其后的文字，并合成耳语音频。通常不到 1 秒。'}</p>
         </div>
       ) : null}
 
       {mode === 'whisper' && last ? (
         <div className="whisper-body whisper-live">
-          <span className="whisper-eyebrow">{last.is_repeat ? '耳机里再次轻轻传来' : '耳机里轻轻传来'}</span>
+          <span className="whisper-eyebrow">
+            {reciteMode
+              ? (last.is_repeat ? '仍没想起，耳机里补充提示' : '耳机里轻轻提醒')
+              : (last.is_repeat ? '耳机里再次轻轻传来' : '耳机里轻轻传来')}
+          </span>
           <p className="whisper-text">“{last.text}”</p>
           <div className="whisper-tags">
             <span className="whisper-source">{sourceLabel}</span>
             <span className="whisper-metrics">
               {last.is_repeat
-                ? `仍没接上 · 再提醒 ${last.decision_ms} ms`
+                ? `${reciteMode ? '仍没想起' : '仍没接上'} · 再提醒 ${last.decision_ms} ms`
                 : `停顿 ${fmtSeconds(last.stall_seconds)}s 后开口 · 判定→出声 ${last.decision_ms} ms`}
             </span>
           </div>
@@ -1653,18 +1875,18 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
       {mode === 'resumed' && resumeInfo ? (
         <div className="whisper-body whisper-resumed">
           <span className="whisper-eyebrow">RESUME</span>
-          <h3>已接上 · 耳语后 {fmtSeconds((resumeInfo.resumed_after_ms || 0) / 1000)} 秒恢复讲述</h3>
+          <h3>{reciteMode ? '已接上 · 耳语后' : '已接上 · 耳语后'} {fmtSeconds((resumeInfo.resumed_after_ms || 0) / 1000)} 秒恢复{reciteMode ? '背诵' : '讲述'}</h3>
           <p>你重新开口的那一刻，耳语自动收起，不抢话。</p>
           <div className="whisper-resume-meta">
-            此次停顿共 {fmtSeconds((resumeInfo.total_stall_ms || 0) / 1000)} 秒 · 已继续跟读
+            此次停顿共 {fmtSeconds((resumeInfo.total_stall_ms || 0) / 1000)} 秒 · 已继续{reciteMode ? '往下背' : '跟读'}
           </div>
         </div>
       ) : null}
 
       {mode === 'paused' ? (
         <div className="whisper-body">
-          <h3>已暂停，放心聊</h3>
-          <p>评委提问或临时交流时不会提词。点「继续提词」，从刚才的位置接着讲。</p>
+          <h3>{reciteMode ? '已暂停背诵，放心休息' : '已暂停，放心聊'}</h3>
+          <p>{reciteMode ? '点「继续背诵」或按空格，会从刚才卡住的位置接着来。' : '评委提问或临时交流时不会提词。点「继续提词」，从刚才的位置接着讲。'}</p>
         </div>
       ) : null}
 
@@ -1678,7 +1900,7 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, onRe
       {mode === 'finished' ? (
         <div className="whisper-body">
           <h3>耳语已收起</h3>
-          <p>本次演讲完成。可以点「再讲一次」再来一遍，或者回稿本库换一篇稿子。</p>
+          <p>{reciteMode ? '本次背诵完成。可以点「再背一次」巩固一遍，或者回稿本库换一篇材料。' : '本次演讲完成。可以点「再讲一次」再来一遍，或者回稿本库换一篇稿子。'}</p>
         </div>
       ) : null}
 
@@ -1762,7 +1984,7 @@ function EventsCard({ events }) {
 
 // ------------------------------------------------------------------ 底部控制坞
 function ControlDock({
-  session, config, updateConfig, stall, status, requesting, conn,
+  session, config, updateConfig, stall, status, requesting, conn, reciteMode,
   onStart, onPause, onResume, onStop, onHold, onSkip, onRestart,
 }) {
   const threshold = Number(config.threshold) || 2.0
@@ -1775,11 +1997,11 @@ function ControlDock({
   const warm = ratio >= 0.55 && !hot
 
   let primary
-  if (finished) primary = { label: '再讲一次', icon: <RotateCcw size={17} />, onClick: onStart, cls: 'btn-primary' }
-  else if (paused) primary = { label: requesting ? '正在开启麦克风…' : '继续提词', icon: requesting ? <Loader2 size={17} className="spin" /> : <Play size={17} />, onClick: onResume, cls: 'btn-primary' }
+  if (finished) primary = { label: reciteMode ? '再背一次' : '再讲一次', icon: <RotateCcw size={17} />, onClick: onStart, cls: 'btn-primary' }
+  else if (paused) primary = { label: requesting ? '正在开启麦克风…' : (reciteMode ? '继续背诵' : '继续提词'), icon: requesting ? <Loader2 size={17} className="spin" /> : <Play size={17} />, onClick: onResume, cls: 'btn-primary' }
   else if (active) primary = { label: '暂停', icon: <Pause size={17} />, onClick: onPause, cls: 'btn-dark' }
   else primary = {
-    label: requesting ? '正在开启麦克风…' : (!connected ? '连接本地服务中…' : '开始提词'),
+    label: requesting ? '正在开启麦克风…' : (!connected ? '连接本地服务中…' : (reciteMode ? '开始背诵' : '开始提词')),
     icon: requesting ? <Loader2 size={17} className="spin" /> : <Mic size={17} />,
     onClick: onStart,
     cls: 'btn-primary',
@@ -1790,7 +2012,7 @@ function ControlDock({
     ? (finished ? '本场已结束' : '待机')
     : session.holding
       ? '手动停一下'
-      : hot ? '已触发耳语' : warm ? '快到了' : '闭麦监听'
+      : hot ? (reciteMode ? '正在准备提醒' : '已触发耳语') : warm ? '快到了' : '闭麦监听'
 
   return (
     <section className="control-dock">
@@ -1800,7 +2022,7 @@ function ControlDock({
           <kbd className="btn-kbd btn-kbd-inline">空格</kbd>
         </button>
         {(active || paused) ? (
-          <button type="button" className="btn btn-ghost dock-end" onClick={onStop} title="结束本次提词并查看总结（Ctrl/⌘ + Enter）">
+          <button type="button" className="btn btn-ghost dock-end" onClick={onStop} title={`结束本次${reciteMode ? '背诵' : '提词'}并查看总结（Ctrl/⌘ + Enter）`}>
             <Square size={13} /> 结束
             <kbd className="btn-kbd btn-kbd-inline">Ctrl↵</kbd>
           </button>

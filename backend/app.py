@@ -36,6 +36,7 @@ class ScriptCreateBody(BaseModel):
     title: str = Field(default="", max_length=120)
     text: str = Field(min_length=1, max_length=20000)
     scene: str = Field(default="自定义", max_length=20)
+    cue_segments: Optional[list[str]] = Field(default=None, max_length=500)
 
 
 class ScriptUpdateBody(BaseModel):
@@ -247,6 +248,11 @@ async def health():
                 "hint_mode": "resume_stop|fixed|next_words|word_by_word|adaptive",
                 "fixed_hint_chars": True,
                 "keyboard_shortcuts": True,
+                "recite_mode": True,
+                "recite_hint_stages": "first_3|more_8|full_sentence",
+                "voice_assistant": True,
+                "wake_word": "小爱同学",
+                "assistant_commands": "restart_all|restart_cue|seek_from|skip|prev|hint|pause|resume",
             },
         },
         "defaults": {
@@ -256,6 +262,7 @@ async def health():
             "hint_mode": settings.default_hint_mode if settings.default_hint_mode in (
                 "resume_stop", "fixed", "next_words", "word_by_word", "adaptive") else "resume_stop",
             "hint_chars": max(4, min(30, int(settings.default_hint_chars))),
+            "scene_mode": settings.default_scene_mode if settings.default_scene_mode in ("speech", "recite") else "speech",
             "llm_timeout_ms": settings.ollama_timeout_ms,
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
@@ -266,6 +273,11 @@ async def health():
             {"id": "skip", "label": "跳过", "phrases": ["跳过", "下一段", "下一句"]},
             {"id": "restart", "label": "重来", "phrases": ["重来", "重讲", "重新开始"]},
             {"id": "stop", "label": "停", "phrases": ["停", "停下", "暂停"]},
+            {"id": "wake_restart_all", "label": "小爱同学，重新开始", "phrases": ["小爱同学，重新开始", "小爱同学，从头开始", "小爱同学，回到开头"]},
+            {"id": "wake_seek", "label": "小爱同学，从XXX开始", "phrases": ["小爱同学，从第二段开始", "小爱同学，从春天来了开始"]},
+            {"id": "wake_skip", "label": "小爱同学，下一句", "phrases": ["小爱同学，跳过", "小爱同学，下一句", "小爱同学，上一句"]},
+            {"id": "wake_hint", "label": "小爱同学，提示一下", "phrases": ["小爱同学，提示一下", "小爱同学，提醒我"]},
+            {"id": "wake_pause", "label": "小爱同学，暂停", "phrases": ["小爱同学，暂停", "小爱同学，停"]},
         ],
     }
 
@@ -296,7 +308,11 @@ async def create_script(body: ScriptCreateBody):
     scene = (body.scene or "自定义").strip() or "自定义"
     if not raw:
         raise HTTPException(status_code=400, detail="稿子内容不能为空")
-    script = build_script(raw, title=title, scene=scene, source="custom")
+    try:
+        script = build_script(raw, title=title, scene=scene, source="custom",
+                              cue_segments=body.cue_segments)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not script.cues:
         raise HTTPException(status_code=400, detail="没有识别到可朗读的正文，请检查稿子内容")
     app.state.store.save(script)

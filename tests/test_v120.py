@@ -1,0 +1,300 @@
+"""v1.2.0 背诵助记与语音助手「小爱同学」回归测试。"""
+import time
+
+from backend.script_model import SAMPLE_SCRIPTS, build_script
+from backend.session import (
+    RECITE_DEFAULT_THRESHOLD,
+    RECITE_FIRST_UNITS,
+    RECITE_SECOND_UNITS,
+    _parse_cn_number,
+    detect_wake_command,
+    resolve_seek_target,
+)
+from conftest import cue_norm, make_harness, run, sample_script
+
+
+def sample_recitation():
+    item = [x for x in SAMPLE_SCRIPTS if x["id"] == "sample-recitation"][0]
+    return build_script(item["text"], title=item["title"], scene=item["scene"], source="sample", script_id=item["id"])
+
+
+# ------------------------------------------------------------------ 唤醒词与指令解析
+def test_wake_word_detection_and_command_parsing():
+    assert detect_wake_command("小爱同学，重新开始")["action"] == "restart_all"
+    assert detect_wake_command("小爱同学，从头开始")["action"] == "restart_all"
+    assert detect_wake_command("嗯，小爱同学，提示一下")["action"] == "hint"
+    assert detect_wake_command("小爱同学，提示一下")["wake"] == "小爱同学"
+    assert detect_wake_command("小爱，下一句")["action"] == "skip"
+    assert detect_wake_command("小爱同学，暂停")["action"] == "pause"
+    assert detect_wake_command("小爱同学，继续")["action"] == "resume"
+    assert detect_wake_command("小爱同学，重来这句")["action"] == "restart_cue"
+    assert detect_wake_command("小爱同学，上一句")["action"] == "prev"
+
+    seek = detect_wake_command("小爱同学，从第三段开始")
+    assert seek["action"] == "seek" and seek["query"] == "第三段"
+    seek2 = detect_wake_command("小爱同学，从研究背景开始")
+    assert seek2["action"] == "seek" and seek2["query"] == "研究背景"
+    seek3 = detect_wake_command("小爱同学，跳到第二段")
+    assert seek3["action"] == "seek" and seek3["query"] == "第二段"
+    assert detect_wake_command("小爱同学，从开头开始")["action"] == "restart_all"
+
+    # 没有唤醒词或没有动作时不误触发
+    assert detect_wake_command("小爱同学") is None
+    assert detect_wake_command("各位老师好，今天我来汇报") is None
+    assert detect_wake_command("小爱同学，今天天气怎么样") is None
+
+
+def test_parse_cn_number():
+    assert _parse_cn_number("二") == 2
+    assert _parse_cn_number("两") == 2
+    assert _parse_cn_number("二十三") == 23
+    assert _parse_cn_number("一百零二") == 102
+    assert _parse_cn_number("10") == 10
+    assert _parse_cn_number("") is None
+
+
+# ------------------------------------------------------------------ 定位解析
+def test_resolve_seek_target_ordinal_paragraph_and_content():
+    defense = sample_script()
+    assert resolve_seek_target(defense, "第二段")["cue_index"] == 2  # 段落序号 → 该段首句
+    assert resolve_seek_target(defense, "第二句")["cue_index"] == 1
+    assert resolve_seek_target(defense, "第9句")["cue_index"] == 8
+    assert resolve_seek_target(defense, "第1段")["cue_index"] == 0
+    content = resolve_seek_target(defense, "研究背景")
+    assert content is not None and content["cue_index"] == 9 and content["method"] == "content"
+    assert resolve_seek_target(defense, "深度学习")["cue_index"] == 1
+    assert resolve_seek_target(defense, "完全不存在的内容") is None
+
+    recite = sample_recitation()
+    assert resolve_seek_target(recite, "第二段")["cue_index"] == 2
+    assert resolve_seek_target(recite, "第三段")["cue_index"] == 4
+    assert resolve_seek_target(recite, "岳阳楼")["cue_index"] == 2
+
+
+# ------------------------------------------------------------------ 背诵递进提示
+def test_recite_hint_stages_progressive(harness_factory):
+    async def scene():
+        script = sample_recitation()
+        h = harness_factory(config={"scene_mode": "recite", "threshold": 1.0, "repeat_limit": 3}, script=script)
+        s = h.session
+        await s.start()
+        s.whispered_in_excursion = False
+        s.cue_whisper_count = 0
+        idx1, text1, units1, stage1, label1, attempt1, max1 = s._recite_hint_text(0, s.aligner.pos, 3)
+        assert idx1 == 0 and stage1 == 1 and label1 == "首字引子" and units1 == RECITE_FIRST_UNITS
+        assert attempt1 == 1 and max1 == 3 and 0 < len(text1) <= 3
+
+        s.whispered_in_excursion = True
+        s.cue_whisper_count = 1
+        idx2, text2, units2, stage2, label2, attempt2, _ = s._recite_hint_text(0, s.aligner.pos, 3)
+        assert stage2 == 2 and label2 == "补充更多" and units2 == RECITE_SECOND_UNITS and attempt2 == 2
+        assert len(text2) > len(text1) and text2.startswith(text1)
+
+        s.cue_whisper_count = 2
+        idx3, text3, units3, stage3, label3, attempt3, _ = s._recite_hint_text(0, s.aligner.pos, 3)
+        assert stage3 == 3 and label3 == "完整句" and attempt3 == 3
+        assert text3 == script.cues[0].text and len(text3) >= len(text2)
+
+        # 最多两次：首字引子 → 完整句；最多一次：直接完整句
+        s.whispered_in_excursion = False
+        s.cue_whisper_count = 0
+        r2a = s._recite_hint_text(0, s.aligner.pos, 2)
+        assert r2a[3] == 1 and r2a[4] == "首字引子"
+        s.whispered_in_excursion = True
+        s.cue_whisper_count = 1
+        r2b = s._recite_hint_text(0, s.aligner.pos, 2)
+        assert r2b[3] == 3 and r2b[4] == "完整句" and r2b[1] == script.cues[0].text
+        r1 = s._recite_hint_text(0, s.aligner.pos, 1)
+        assert r1[3] == 3 and r1[4] == "完整句" and r1[1] == script.cues[0].text
+
+    run(scene())
+
+
+def test_recite_mode_whisper_event_and_fixed_ignored(harness_factory):
+    async def scene():
+        script = sample_recitation()
+        h = harness_factory(
+            config={"scene_mode": "recite", "threshold": 1.0, "repeat_limit": 3, "hint_mode": "fixed", "hint_chars": 20},
+            script=script,
+        )
+        s = h.session
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        w = await h.wait_type("whisper", timeout=4.0, where=lambda m: m.get("hint_mode") == "recite")
+        assert w is not None
+        assert w["scene_mode"] == "recite"
+        assert w["hint_mode"] == "recite"  # 背诵模式强制原稿直提，不走演讲的固定字数逻辑
+        assert w["recite_stage"] == 1 and w["recite_label"] == "首字引子"
+        assert w["recite_attempt"] == 1 and w["recite_max_attempts"] == 3
+        assert w["hint_units"] == RECITE_FIRST_UNITS
+        assert 0 < len(w["text"]) <= RECITE_FIRST_UNITS
+        assert "背诵" in (w.get("source_label") or "") or w.get("provider") == "script"
+        assert "背诵提醒" in w["event"]["title"]
+        assert "首字引子" in w["event"]["detail"]
+
+        # 切换回演讲模式：固定字数逻辑恢复，背诵提示字段为空
+        await s.set_config({"scene_mode": "speech", "threshold": 1.2, "hint_mode": "fixed", "hint_chars": 6})
+        assert s._scene_mode() == "speech"
+        before = len(h.of("whisper"))
+        await s._generate_whisper(s.whisper_generation, 0, s.last_progress_at, 1.2, 0, time.monotonic(), 0)
+        w2 = h.of("whisper")[before:][-1]
+        assert w2["hint_mode"] == "fixed" and w2["hint_units"] == 6
+        assert w2.get("recite_stage") is None
+
+    run(scene())
+
+
+def test_recite_scene_switch_defaults_and_state_fields(harness_factory):
+    async def scene():
+        h = harness_factory(config={"threshold": 2.0, "repeat_limit": 2, "scene_mode": "speech"})
+        s = h.session
+        await s.start()
+        assert h.of("session_state")[-1]["scene_mode"] == "speech"
+
+        await s.set_config({"scene_mode": "recite"})
+        assert s._scene_mode() == "recite"
+        assert s.config["threshold"] == RECITE_DEFAULT_THRESHOLD
+        assert s.config["repeat_limit"] == 3
+        state = await h.wait_type("session_state", timeout=1.0)
+        assert state is not None and state["scene_mode"] == "recite"
+
+        await s.set_config({"scene_mode": "speech"})
+        assert s._scene_mode() == "speech"
+        await s.stop()
+        assert s.finished is True
+
+    run(scene())
+
+
+# ------------------------------------------------------------------ 语音助手指令
+def test_voice_assistant_restart_seek_hint_skip(harness_factory):
+    async def scene():
+        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1})
+        s = h.session
+        script = sample_script()
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        assert script.cue_index_at(s.aligner.pos) >= 0
+
+        # 小爱同学，重新开始
+        await s.sim_text("小爱同学，重新开始")
+        jump = await h.wait_type("jump", timeout=1.5, where=lambda m: m.get("kind") == "restart_all")
+        assert jump is not None and jump["cue_index"] == 0
+        assert s.aligner.pos == 0
+        cmd = await h.wait_type("command", timeout=1.0, where=lambda m: m.get("action") == "restart_all")
+        assert cmd is not None and cmd["wake"] is True and cmd["wake_word"] == "小爱同学"
+        assert cmd["event"]["title"] == "小爱同学 · 重新开始"
+        ack = await h.wait_type("assistant", timeout=1.0, where=lambda m: m.get("action") == "restart_all")
+        assert ack is not None and ack["text"] == "好的，重新开始"
+
+        # 小爱同学，从第三段开始（按段落序号定位）
+        await s.sim_text("小爱同学，从第三段开始")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "seek" and m.get("query") == "第三段")
+        assert cmd is not None and cmd["cue_index"] == 4
+        assert s.aligner.pos == script.cues[4].char_start
+        ack = await h.wait_type("assistant", timeout=1.0, where=lambda m: m.get("action") == "seek")
+        assert ack is not None and "第3段" in ack["text"]
+
+        # 小爱同学，从“深度学习”开始（按内容关键词定位）
+        await s.sim_text("小爱同学，从深度学习开始")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "seek" and m.get("query") == "深度学习")
+        assert cmd is not None and cmd["cue_index"] == 1
+        assert s.aligner.pos == script.cues[1].char_start
+
+        # 小爱同学，提示一下：立即生成一条耳语
+        before_w = len(h.of("whisper"))
+        await s.sim_text("小爱同学，提示一下")
+        w = await h.wait_type("whisper", timeout=2.0, where=lambda m: m.get("type") == "whisper")
+        assert len(h.of("whisper")) >= before_w
+        assert w is not None and w["text"]
+
+        # 小爱同学，下一句
+        before_cue = script.cue_index_at(s.aligner.pos)
+        await s.sim_text("小爱同学，下一句")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "skip")
+        assert cmd is not None
+        assert script.cue_index_at(s.aligner.pos) > before_cue
+
+        # 找不到的定位：不移动进度，给出失败提示
+        pos_before = s.aligner.pos
+        await s.sim_text("小爱同学，从完全不存在的内容开始")
+        failed = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "seek_failed")
+        assert failed is not None and s.aligner.pos == pos_before
+        ack = await h.wait_type("assistant", timeout=1.0, where=lambda m: m.get("action") == "seek_failed")
+        assert ack is not None and "没有找到" in ack["text"]
+
+    run(scene())
+
+
+def test_voice_assistant_standby_pause_and_resume(harness_factory):
+    async def scene():
+        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1})
+        s = h.session
+        script = sample_script()
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+
+        # 小爱同学，暂停：进入语音待机（麦克风不关，只等唤醒指令）
+        await s.sim_text("小爱同学，暂停")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "pause")
+        assert cmd is not None and cmd["standby"] is True
+        assert s.paused is True and s.voice_standby is True
+        assert s.config.get("whisper_enabled") is True
+        assert h.of("session_state")[-1].get("voice_standby") is True
+
+        # 待机时普通朗读不推进进度，也不触发耳语
+        pos_paused = s.aligner.pos
+        await s.sim_text(cue_norm(script, 3))
+        assert s.aligner.pos == pos_paused and s.paused is True
+
+        # 小爱同学，继续 → 恢复监听
+        await s.sim_text("小爱同学，继续")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "resume")
+        assert cmd is not None
+        assert s.paused is False and s.voice_standby is False
+        ack = await h.wait_type("assistant", timeout=1.0, where=lambda m: m.get("action") == "resume")
+        assert ack is not None and ack["text"] == "好的，继续"
+
+        # 待机时说「从第二段开始」会自动恢复监听并定位
+        await s.sim_text("小爱同学，暂停")
+        await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "pause")
+        assert s.paused is True and s.voice_standby is True
+        await s.sim_text("小爱同学，从第二段开始")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "seek" and m.get("query") == "第二段")
+        assert cmd is not None and cmd["cue_index"] == 2
+        assert s.paused is False and s.voice_standby is False
+        assert s.aligner.pos == script.cues[2].char_start
+
+      # 待机时的原始 ASR 路径也能识别唤醒词（不依赖演示 sim_text）
+        await s.sim_text("小爱同学，暂停")
+        await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "pause")
+        await s._on_asr_update("小爱同学，继续", True, s._now())
+        assert s.paused is False and s.voice_standby is False
+
+        # 手动暂停不是语音待机，普通 sim 文本不会恢复
+        await s.pause()
+        assert s.paused is True and s.voice_standby is False
+        await s.sim_text("小爱同学，继续")
+        assert s.paused is True
+
+    run(scene())
+
+
+def test_voice_assistant_legacy_commands_still_work(harness_factory):
+    async def scene():
+        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1})
+        s = h.session
+        script = sample_script()
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        await s.sim_text("跳过")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("command") == "skip")
+        assert cmd is not None and cmd["wake"] is False
+        await s.sim_text("重来")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("command") == "restart")
+        assert cmd is not None and cmd["wake"] is False
+        await s.sim_text("停")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("command") == "stop")
+        assert cmd is not None and s.paused is True and s.voice_standby is False
+
+    run(scene())

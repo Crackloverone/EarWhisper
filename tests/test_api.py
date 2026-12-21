@@ -25,6 +25,7 @@ def test_samples_and_index(client):
     assert r.status_code == 200
     ids = [s["id"] for s in r.json()["samples"]]
     assert "sample-defense" in ids and "sample-wedding" in ids
+    assert "sample-recitation" in ids
 
     home = client.get("/")
     assert home.status_code == 200
@@ -42,6 +43,11 @@ def test_health_shape(client):
     assert data["defaults"]["threshold"] >= 1.0
     assert "asr" in data["models"] and "tts" in data["models"] and "llm" in data["models"]
     assert data["commands"][0]["label"] == "跳过"
+    assert data["defaults"]["scene_mode"] in ("speech", "recite")
+    features = data["models"]["features"]
+    assert features["recite_mode"] is True
+    assert features["voice_assistant"] is True
+    assert features["wake_word"] == "小爱同学"
 
 
 def test_script_crud_and_sample_protection(client):
@@ -77,6 +83,24 @@ def test_script_validation(client):
     assert client.post("/api/scripts", json={"title": "纯标点", "text": "，。！？……"}).status_code == 400
     assert client.get("/api/scripts/not-exist").status_code == 404
     assert client.put("/api/scripts/not-exist", json={"text": "内容"}).status_code == 404
+
+
+def test_script_creation_preserves_manual_cue_segments(client):
+    response = client.post("/api/scripts", json={
+        "title": "手动分段",
+        "text": "各位老师好，欢迎参加今天的汇报。我们先介绍项目背景。",
+        "cue_segments": ["各位老师好，", "欢迎参加今天的汇报。我们先介绍", "项目背景。"],
+    })
+    assert response.status_code == 200
+    assert [cue["text"] for cue in response.json()["script"]["cues"]] == [
+        "各位老师好，", "欢迎参加今天的汇报。我们先介绍", "项目背景。"
+    ]
+
+    mismatch = client.post("/api/scripts", json={
+        "text": "正文内容足够长，应该正常识别。",
+        "cue_segments": ["这里换成了别的内容。"],
+    })
+    assert mismatch.status_code == 400
 
 
 def test_builtin_sample_accessible_but_readonly(client):

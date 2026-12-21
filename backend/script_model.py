@@ -80,6 +80,18 @@ SAMPLE_SCRIPTS = [
             "我的汇报到这里，谢谢大家。"
         ),
     },
+    {
+        "id": "sample-recitation",
+        "title": "背诵 · 《岳阳楼记》节选",
+        "scene": "背诵",
+        "accent": "sage",
+        "text": (
+            "庆历四年春，滕子京谪守巴陵郡。越明年，政通人和，百废具兴。\n\n"
+            "乃重修岳阳楼，增其旧制，刻唐贤今人诗赋于其上。属予作文以记之。\n\n"
+            "予观夫巴陵胜状，在洞庭一湖。衔远山，吞长江，浩浩汤汤，横无际涯；朝晖夕阴，气象万千。\n\n"
+            "此则岳阳楼之大观也，前人之述备矣。"
+        ),
+    },
 ]
 
 _STAGE_DIRECTION_RE = re.compile(
@@ -415,8 +427,21 @@ def normalize_for_script(text: str, script_language: str) -> str:
 
 
 def build_script(raw_text: str, title: str | None = None, scene: str = "自定义",
-                 source: str = "custom", script_id: str | None = None) -> ScriptModel:
-    paragraphs = parse_paragraphs(raw_text)
+                 source: str = "custom", script_id: str | None = None,
+                 cue_segments: list[str] | None = None) -> ScriptModel:
+    if cue_segments is None:
+        paragraphs = parse_paragraphs(raw_text)
+    else:
+        if len(cue_segments) > 500 or sum(len(part) for part in cue_segments) > 20000:
+            raise ValueError("自定义分段数量或长度超出限制")
+        cleaned_segments = [clean_raw_text(part).replace("\n", " ").strip() for part in cue_segments]
+        cleaned_segments = [part for part in cleaned_segments if normalize_text(part)]
+        script_lang = detect_script_language(raw_text)
+        expected = normalize_for_script(clean_raw_text(raw_text), script_lang)
+        actual = "".join(normalize_for_script(part, script_lang) for part in cleaned_segments)
+        if not cleaned_segments or actual != expected:
+            raise ValueError("分段内容与正文不一致，请重新调整分段")
+        paragraphs = [cleaned_segments]
     script_lang = detect_script_language(raw_text)
     cues: list[Cue] = []
     cursor = 0

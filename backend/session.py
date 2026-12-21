@@ -10,6 +10,7 @@ import re
 import time
 import uuid
 from collections import deque
+from difflib import SequenceMatcher
 from typing import Any, Awaitable, Callable, Optional
 
 import numpy as np
@@ -32,12 +33,223 @@ QUIET_GRACE = 0.32          # 最后一个“有意义的词”之后至少安�
 VOICE_GRACE_CAP = 1.6       # 即使识别一直在吐字，超过阈值这么久无新进度也强制提示
 ACTIVE_VAD_HOLD = 0.36      # VAD 活跃保持时间
 MAX_ALIGN_CHARS = 260
-MAX_REPEATS_PER_CUE = 2
+MAX_REPEATS_PER_CUE = 3
+DEFAULT_REPEATS_PER_CUE = 2
 # 同一轮停顿里两次耳语之间的最小间隔：至少让上一句耳语完整播完，再留一点反应时间。
 # 否则长句会被冷却时间提前打断、不断从开头重播，听起来像反复卡在第一个字。
 MIN_WHISPER_REPEAT_GAP = 4.2
 _SPEECH_CHARS_PER_SEC = 4.5
 _REPEAT_AUDIO_GUARD = 0.8
+
+# 使用场景：演讲/汇报提词 vs 背诵助记
+SCENE_MODES = ("speech", "recite")
+RECITE_DEFAULT_THRESHOLD = 1.5
+RECITE_FIRST_UNITS = 3     # 第一次提醒：只给开头 3 个字/词作为引子
+RECITE_SECOND_UNITS = 8    # 第三次机会前（最多提醒 3 次时）补充到 8 个字/词
+RECITE_FULL_UNITS = 999    # 最后一次提醒：补齐当前句剩余全文
+
+# 语音助手：唤醒词“小爱同学”，唤醒后支持重新开始 / 从 XXX 开始 / 暂停 / 跳过等
+WAKE_WORD = "小爱同学"
+WAKE_ALIASES = ("小爱同学", "小艾同学", "小爱同雪", "小爱")
+_WAKE_PREFIX_FILLERS = set("嗯啊呃额哎唉喂你好那个这那好请")
+_WAKE_LEAD_FILLERS = (
+    "那个", "现在", "麻烦", "帮我", "给我", "请", "把", "嗯", "啊", "呃", "额", "那", "好",
+)
+_ASSISTANT_EXACT_ACTIONS: list[tuple[str, tuple[str, ...]]] = [
+    ("restart_all", ("重新开始", "从头开始", "从头再来", "从头来", "重头开始", "回到开头", "从开头开始", "从现在开始")),
+    ("restart_cue", ("重来", "重讲", "重说", "再来一遍", "再讲一遍", "重来一遍", "重来这句", "重讲这句", "重新讲这句")),
+    ("pause", ("暂停", "先停一下", "停一下", "停下", "停止", "停", "别说了")),
+    ("resume", ("继续", "接着讲", "继续讲", "继续提词", "接着来")),
+    ("prev", ("上一句", "上一段", "前一句", "回到上一句")),
+    ("skip", ("跳过", "下一句", "下一段", "下一部分", "下一个", "跳到下一段", "往后跳", "跳过这句", "跳过这段")),
+    ("hint", ("提示一下", "提示", "提醒我一下", "提醒我", "再提示一遍", "再提示一下", "给点提示", "给我点提示", "帮我提示", "该说什么", "接下来是什么")),
+]
+
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _parse_cn_number(text: str) -> Optional[int]:
+    s = (text or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    total, num = 0, 0
+    for ch in s:
+        if ch in _CN_DIGITS:
+            num = _CN_DIGITS[ch]
+        elif ch == "十":
+            total += (num or 1) * 10
+            num = 0
+        elif ch == "百":
+            total += (num or 1) * 100
+            num = 0
+        else:
+            return None
+    return total + num
+
+
+def _strip_wake_prefix(text: str) -> Optional[tuple[str, str]]:
+    """识别开头的唤醒词；返回 (唤醒词, 剩余指令文本)。支持少量口头前缀和同音误识别。"""
+    norm = normalize_text(text)
+    if not norm:
+        return None
+    best = None
+    for alias in sorted(WAKE_ALIASES, key=len, reverse=True):
+        idx = norm.find(alias)
+        if idx < 0:
+            continue
+        prefix = norm[:idx]
+        if len(prefix) > 4:
+            continue
+        if prefix and any(ch not in _WAKE_PREFIX_FILLERS for ch in prefix):
+            continue
+        if best is None or len(alias) > len(best[0]):
+            best = (alias, norm[idx + len(alias):])
+    return best
+
+
+def _parse_assistant_action(rest: str) -> Optional[dict]:
+    if not rest:
+        return None
+    core = re.sub(r"(?:吧|呀|啊|哦|嘛|好吗|谢谢你|谢谢)$", "", rest) or rest
+    for action, phrases in _ASSISTANT_EXACT_ACTIONS:
+        for phrase in phrases:
+            np_ = normalize_text(phrase)
+            if core == np_ or rest == np_:
+                return {"action": action}
+    # “从 XXX 开始 / 从 XXX 讲起 / 从 XXX 那里开始 / 跳到 XXX / 回到 XXX”
+    patterns = (
+        r"^(?:从|由)(.+)(?:开始讲|开始说|开始背|开始|讲起|说起|背起)$",
+        r"^(?:从)(.+?)(?:那里|那儿|这里|这儿)(?:开始|讲起|说起|背起)?$",
+        r"^(?:跳转到|跳到|转到|回到|定位到|去)(.+?)(?:那里|那儿|这里|这儿)?$",
+    )
+    for pat in patterns:
+        m = re.match(pat, rest)
+        if not m:
+            continue
+        query = (m.group(1) or "").strip()
+        query = re.sub(r"(?:那里|那儿|这里|这儿|那一句|这一句|那句|这句|那一段|这一段)$", "", query) or query
+        if not query or query in ("头", "开头", "开始"):
+            return {"action": "restart_all"}
+        return {"action": "seek", "query": query}
+    return None
+
+
+def detect_wake_command(text: str) -> Optional[dict]:
+    """识别带唤醒词“小爱同学”的语音指令；没有唤醒词或没有匹配到动作时返回 None。"""
+    stripped = _strip_wake_prefix(text)
+    if not stripped:
+        return None
+    wake, rest = stripped
+    rest = (rest or "").strip()
+    if not rest:
+        return None
+    candidates = [rest]
+    cur = rest
+    for _ in range(3):
+        filler = next((f for f in _WAKE_LEAD_FILLERS if cur.startswith(f) and len(cur) > len(f)), None)
+        if not filler:
+            break
+        cur = cur[len(filler):]
+        candidates.append(cur)
+    for cand in candidates:
+        parsed = _parse_assistant_action(cand)
+        if parsed:
+            parsed.update({"wake": wake, "wake_used": True, "raw": text, "norm": normalize_text(text)})
+            return parsed
+    return None
+
+
+def resolve_seek_target(script: ScriptModel, query: str) -> Optional[dict]:
+    """把“从 XXX 开始”里的 XXX 解析成脚本句子：支持第 N 句/第 N 段与内容关键词模糊匹配。"""
+    q = normalize_text(query or "")
+    if not q:
+        return None
+    cues = getattr(script, "cues", []) or []
+    if not cues:
+        return None
+    # 1) 序号：第 2 句 / 第三段 / 第二部分 / 第 4 句
+    m = re.match(r"^第?([0-9零一二两三四五六七八九十百]+)(个?(?:句|段|部分|节|条|页|章))$", q)
+    if m:
+        num = _parse_cn_number(m.group(1))
+        unit = m.group(2)
+        if not num or num < 1:
+            return None
+        is_para = any(u in unit for u in ("段", "部分", "页", "节", "章"))
+        if is_para:
+            paragraphs = sorted({int(c.paragraph) for c in cues})
+            if len(paragraphs) > 1:
+                if num > len(paragraphs):
+                    return None
+                target_p = paragraphs[num - 1]
+                idx = next((c.index for c in cues if int(c.paragraph) == target_p), None)
+                if idx is None:
+                    return None
+                return {
+                    "cue_index": int(idx),
+                    "score": 1.0,
+                    "method": "ordinal",
+                    "query": query,
+                    "ack": f"好的，从第{num}段开始",
+                }
+            if num > len(cues):
+                return None
+            idx = num - 1
+        else:
+            if num > len(cues):
+                return None
+            idx = num - 1
+        label = "段" if is_para and len({int(c.paragraph) for c in cues}) > 1 else "句"
+        return {
+            "cue_index": int(idx),
+            "score": 1.0,
+            "method": "ordinal",
+            "query": query,
+            "ack": f"好的，从第{num}{label}开始",
+        }
+    # 2) 内容关键词：先在句中找原文子串；找不到再做滑窗近似匹配（容忍 ASR 小误差）
+    q_len = len(q)
+    best_idx: Optional[int] = None
+    best_score = 0.0
+    for c in cues:
+        cn = c.norm or ""
+        if not cn:
+            continue
+        pos = cn.find(q)
+        if pos >= 0:
+            score = 0.96 + min(0.03, (q_len / max(1, len(cn))) * 0.03) + (0.01 if pos == 0 else 0.0)
+        elif q_len >= 3:
+            if len(cn) <= q_len + 4:
+                ratio = SequenceMatcher(None, q, cn).ratio()
+            else:
+                ratio = 0.0
+                for start in range(0, len(cn) - q_len + 1):
+                    r = SequenceMatcher(None, q, cn[start:start + q_len]).ratio()
+                    if r > ratio:
+                        ratio = r
+                    if ratio >= 0.98:
+                        break
+            score = ratio * 0.90
+        else:
+            continue
+        if score > best_score + 0.01 or (
+            abs(score - best_score) <= 0.01 and score > 0 and (best_idx is None or c.index < best_idx)
+        ):
+            best_score, best_idx = score, c.index
+    threshold = 0.90 if q_len <= 2 else 0.56
+    if best_idx is None or best_score < threshold:
+        return None
+    return {
+        "cue_index": int(best_idx),
+        "score": round(float(best_score), 3),
+        "method": "content",
+        "query": query,
+        "ack": "好的，从这一句开始",
+    }
 
 
 def whisper_repeat_gap(threshold: float, whisper: Optional[dict] = None) -> float:
@@ -174,9 +386,10 @@ class CoachSession:
             "voice": settings.default_voice if settings.default_voice in VOICE_PROFILES else DEFAULT_VOICE,
             "speed": 0,
             "whisper_enabled": True,
-            "repeat_limit": MAX_REPEATS_PER_CUE,
+            "repeat_limit": DEFAULT_REPEATS_PER_CUE,
             "hint_mode": settings.default_hint_mode if settings.default_hint_mode in HINT_MODES else "resume_stop",
             "hint_chars": max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, int(settings.default_hint_chars))),
+            "scene_mode": settings.default_scene_mode if settings.default_scene_mode in SCENE_MODES else "speech",
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
         }
@@ -194,6 +407,11 @@ class CoachSession:
             self.speaker_gate.set_language(self.script_language)
         if config:
             self._merge_config(config)
+            if ("scene_mode" in (config or {}) and config.get("scene_mode") == "recite"
+                    and "threshold" not in (config or {}) and self.config["threshold"] > 1.6):
+                self.config["threshold"] = RECITE_DEFAULT_THRESHOLD
+            elif self.config.get("scene_mode") == "recite" and "threshold" not in (config or {}) and self.config["threshold"] > 1.6:
+                self.config["threshold"] = RECITE_DEFAULT_THRESHOLD
         self._last_lookahead_key: Optional[tuple] = None
         self._decoder_hotwords_cache: Optional[str] = None
         self._primary_conf_cache: tuple[str, bool] = ("", False)
@@ -238,6 +456,8 @@ class CoachSession:
         # 运行时状态
         self.started = False
         self.paused = False
+        # 语音唤醒暂停后的待机监听：麦克风不关，只识别「小爱同学，继续/重新开始…」等唤醒指令
+        self.voice_standby = False
         self.holding = False
         self.finished = False
         self.started_at: Optional[float] = None
@@ -329,11 +549,36 @@ class CoachSession:
                     self.speaker_gate.set_threshold(th)
             except (TypeError, ValueError):
                 pass
+        if "scene_mode" in data and data["scene_mode"] in SCENE_MODES:
+            cfg["scene_mode"] = data["scene_mode"]
+            # 切到背诵模式且没有同时指定阈值时，默认用更敏感的 1.5s，尽早接住忘词
+            if data["scene_mode"] == "recite" and "threshold" not in data and cfg["threshold"] > 1.6:
+                cfg["threshold"] = RECITE_DEFAULT_THRESHOLD
+            if data["scene_mode"] == "recite" and "repeat_limit" not in data and int(cfg.get("repeat_limit") or 0) == 2:
+                cfg["repeat_limit"] = 3
+
+    def _scene_mode(self) -> str:
+        mode = str(self.config.get("scene_mode") or "speech")
+        return mode if mode in SCENE_MODES else "speech"
 
     async def set_config(self, data: dict) -> None:
         prev_voice = self.config.get("voice")
         prev_speed = self.config.get("speed")
+        prev_scene = self._scene_mode()
         self._merge_config(data or {})
+        mode_changed = self._scene_mode() != prev_scene
+        if mode_changed:
+            # 场景切换后清掉上一场景的耳语与背诵档位，避免旧提示串场
+            self.whisper_generation += 1
+            self.whisper_pending = False
+            self.last_whisper = None
+            self.last_whisper_time = None
+            self.last_whisper_cue = None
+            self.cue_whisper_count = 0
+            self.whispered_in_excursion = False
+            self.partial = ""
+            if hasattr(self, "_reset_utt_buffers"):
+                self._reset_utt_buffers(reset_stream=True)
         if (self.config.get("voice") != prev_voice or self.config.get("speed") != prev_speed):
             self._last_lookahead_key = None
             if self.started and not self.finished:
@@ -461,6 +706,7 @@ class CoachSession:
         now = self._now()
         self.whisper_generation += 1
         self.paused = False
+        self.voice_standby = False
         self.holding = False
         self.hold_started_at = None
         self.finished = False
@@ -523,6 +769,7 @@ class CoachSession:
         if not self.started or self.finished or self.paused:
             return
         self.paused = True
+        self.voice_standby = False
         self.holding = False
         self.hold_started_at = None
         self._cancel_pending(emit=False)
@@ -537,6 +784,7 @@ class CoachSession:
             return
         now = self._now()
         self.paused = False
+        self.voice_standby = False
         self.last_progress_at = now
         self.last_substantive_voice_at = now - 100.0
         self.last_vad_activity = now - 100.0
@@ -559,6 +807,7 @@ class CoachSession:
         now = self._now()
         self.finished = True
         self.paused = False
+        self.voice_standby = False
         self.holding = False
         self.hold_started_at = None
         self.ended_at = now
@@ -608,6 +857,10 @@ class CoachSession:
         res = self.aligner.restart_cue()
         await self._after_manual_jump(res, kind, "已回到当前句开头")
 
+    async def restart_from_start(self, kind: str = "restart_all") -> None:
+        res = self.aligner.seek_cue(0, 0)
+        await self._after_manual_jump(res, kind, "已回到第 1 句，从开头重新开始")
+
     async def step_cue(self, delta: int) -> None:
         res = self.aligner.advance_cue(int(delta))
         await self._after_manual_jump(res, "skip" if delta > 0 else "seek", "已切换句子")
@@ -637,11 +890,12 @@ class CoachSession:
             self.excursion_start = now
             if kind == "skip":
                 self.stats["jump_count"] += 1
-            elif kind == "restart":
+            elif kind in ("restart", "restart_all"):
                 self.stats["restart_count"] += 1
         if res.finished and self.started:
             self.finished = True
             self.paused = False
+            self.voice_standby = False
             self.ended_at = now
             detail = "已到稿末，本次提词完成"
         elif self.started:
@@ -650,6 +904,7 @@ class CoachSession:
         title = {
             "skip": "跳过这一段",
             "restart": "回到句首",
+            "restart_all": "重新开始",
             "seek": "手动定位",
             "prev": "上一句",
         }.get(kind, "切换句子")
@@ -872,10 +1127,12 @@ class CoachSession:
         self._vad_buf = buf[pos:].copy() if pos < len(buf) else np.zeros(0, dtype=np.float32)
 
         # 2) 声纹门控：开局记录讲者声纹，之后非讲者声音不送入 ASR
+        # 语音待机（小爱暂停）时不做声纹拒绝，保证任何情况下都能听到唤醒恢复指令
         gate_event = None
         similarity = None
         chunks: list[np.ndarray] = []
-        if self.speaker_gate is not None:
+        standby_listening = bool(self.paused and self.voice_standby)
+        if self.speaker_gate is not None and not standby_listening:
             g = self.speaker_gate.feed(samples, voiced)
             action = g.get("action")
             gate_event = g.get("event")
@@ -916,7 +1173,8 @@ class CoachSession:
         }
 
     async def feed_audio(self, pcm: bytes) -> None:
-        if self.closed or not self.started or self.paused or self.finished:
+        standby_listening = bool(self.paused and self.voice_standby)
+        if self.closed or not self.started or self.finished or (self.paused and not self.voice_standby):
             return
         if not pcm:
             return
@@ -938,6 +1196,11 @@ class CoachSession:
         self.stats["asr_ms"].append(dec_ms)
         if len(self.stats["asr_ms"]) > 200:
             self.stats["asr_ms"] = self.stats["asr_ms"][-200:]
+
+        if standby_listening:
+            # 待机监听只跑识别与唤醒词，不记进度、不计声纹、不触发卡顿或耳语
+            await self._on_asr_update(res.get("text", ""), bool(res.get("endpoint")), now, alt_text=res.get("alt_text", ""))
+            return
 
         speaker_event = res.get("speaker_event")
         accepted = res.get("accepted") or []
@@ -1162,6 +1425,11 @@ class CoachSession:
         final_text, _ = self._apply_hotwords(final_text, self.aligner.pos)
         self.partial = ""
         if final_text:
+            wake_cmd = detect_wake_command(final_text)
+            if wake_cmd:
+                await self._handle_voice_command(wake_cmd, final_text)
+                self._reset_utt_buffers(reset_stream=True)
+                return
             cmd = detect_voice_command(final_text)
             if cmd:
                 await self._handle_voice_command(cmd, final_text)
@@ -1182,10 +1450,24 @@ class CoachSession:
 
     async def _on_asr_update(self, text: str, endpoint: bool, now: float, alt_text: str = "") -> None:
         raw_text = (text or "").strip()
+        if self.paused and self.voice_standby:
+            if raw_text:
+                wake_cmd = detect_wake_command(raw_text)
+                if wake_cmd:
+                    await self._handle_voice_command(wake_cmd, raw_text)
+                    return
+            if endpoint:
+                self.partial = ""
+                self._reset_utt_buffers(reset_stream=True)
+            return
         text = self._select_ensemble(raw_text, (alt_text or "").strip())
         changed = text != self.partial
 
         if changed and text:
+            wake_cmd = detect_wake_command(text)
+            if wake_cmd:
+                await self._handle_voice_command(wake_cmd, text)
+                return
             cmd = detect_voice_command(text)
             if cmd:
                 await self._handle_voice_command(cmd, text)
@@ -1212,11 +1494,26 @@ class CoachSession:
 
     async def sim_text(self, text: str, final: bool = True) -> None:
         """演示/测试用：直接注入一段“识别结果”，不经过麦克风。"""
-        if self.closed or not self.started or self.paused or self.finished:
+        if self.closed or not self.started or self.finished:
+            return
+        if self.paused:
+            # 语音待机时只接受唤醒指令（例如「小爱同学，继续」），普通文本忽略
+            if not self.voice_standby:
+                return
+            text = (text or "").strip()
+            if not text:
+                return
+            wake_cmd = detect_wake_command(text)
+            if wake_cmd:
+                await self._handle_voice_command(wake_cmd, text)
             return
         now = self._now()
         text = (text or "").strip()
         if not text:
+            return
+        wake_cmd = detect_wake_command(text)
+        if wake_cmd:
+            await self._handle_voice_command(wake_cmd, text)
             return
         cmd = detect_voice_command(text)
         if cmd:
@@ -1247,25 +1544,177 @@ class CoachSession:
         self.last_substantive_voice_at = min(self.last_substantive_voice_at, now - QUIET_GRACE - 0.05)
         self.last_vad_activity = now - 100.0
 
-    async def _handle_voice_command(self, cmd: str, text: str) -> None:
-        if cmd == "stop":
-            ev = self._add_event("command", "语音指令：停", f"识别到「{text}」，已暂停监听")
+    async def _emit_assistant_ack(self, action: str, ack_text: str) -> None:
+        """唤醒指令的短语音确认：合成成功后前端立刻播放，不占用耳语状态。"""
+        voice = self._voice_for_text(ack_text)
+        speed = int(self.config.get("speed") or 0)
+        audio_url = None
+        audio_key = None
+        tts_ms = 0
+        if getattr(self.tts, "available", False):
+            ts = time.perf_counter()
+            try:
+                audio_path = await self.tts.ensure_async(
+                    ack_text, voice, speed, timeout=min(1.6, self._tts_wait_for(voice)), priority=0, lane="main"
+                )
+            except TypeError:
+                try:
+                    audio_path = await self.tts.ensure_async(ack_text, voice, speed, timeout=1.4)
+                except Exception:
+                    audio_path = None
+            except Exception:
+                audio_path = None
+            tts_ms = int((time.perf_counter() - ts) * 1000)
+            if audio_path:
+                try:
+                    audio_url = self.tts.url_for(ack_text, voice, speed)
+                    audio_key = self.tts.cache_key(ack_text, voice, speed)
+                except Exception:
+                    audio_url = None
+                    audio_key = None
+        try:
+            await self._emit({
+                "type": "assistant",
+                "action": action,
+                "text": ack_text,
+                "audio_url": audio_url,
+                "audio_key": audio_key,
+                "voice": voice,
+                "speed": speed,
+                "tts_ms": tts_ms,
+                "at": int(time.time() * 1000),
+            })
+        except Exception:
+            pass
+
+    async def _handle_voice_command(self, cmd, text: str) -> None:
+        wake = isinstance(cmd, dict)
+        if wake:
+            action = str(cmd.get("action") or "")
+            query = str(cmd.get("query") or "")
+            legacy_cmd = None
+        else:
+            legacy_cmd = str(cmd)
+            action = {"stop": "pause", "restart": "restart_cue"}.get(legacy_cmd, legacy_cmd)
+            query = ""
+        prefix = "小爱同学 · " if wake else "语音指令："
+
+        # 语音待机（小爱暂停）中说「从第三段开始 / 重新开始 / 提示一下…」：先自动恢复监听再执行
+        if self.paused and self.voice_standby and action in ("seek", "restart_all", "restart_cue", "skip", "prev", "hint"):
+            await self.resume()
+
+        async def _emit_command(action_name: str, ev: dict, ack: Optional[str] = None, **extra) -> None:
+            payload = {
+                "type": "command",
+                "command": legacy_cmd or action_name,
+                "action": action_name,
+                "wake": wake,
+                "wake_word": cmd.get("wake") if wake else None,
+                "text": text,
+                "event": ev,
+                "stats": self._stats_snapshot(self._now()),
+            }
+            payload.update(extra)
+            await self._emit(payload)
+            if wake and ack:
+                asyncio.create_task(self._emit_assistant_ack(action_name, ack))
+            self.partial = ""
+            self._reset_utt_buffers(reset_stream=True)
+
+        if action == "pause":
+            ev = self._add_event("command", f"{prefix}暂停" if wake else "语音指令：停",
+                                 f"识别到「{text}」，已暂停监听")
+            standby = bool(wake)
             self.paused = True
+            self.voice_standby = standby
             self.holding = False
             self.hold_started_at = None
             self.partial = ""
             self.align_committed = ""
             self._cancel_pending(emit=False)
             self._reset_audio_pipeline(keep_pos=True)
-            await self._emit({"type": "command", "command": "stop", "text": text, "event": ev, "stats": self._stats_snapshot(self._now())})
+            await _emit_command("pause", ev, "好的，已暂停", standby=standby)
             await self.send_state()
             return
-        ev = self._add_event("command", "语音指令：" + ("跳过" if cmd == "skip" else "重来"), f"识别到「{text}」")
-        await self._emit({"type": "command", "command": cmd, "text": text, "event": ev})
-        if cmd == "skip":
-            await self.skip_cue(kind="skip")
-        elif cmd == "restart":
+
+        if action == "resume":
+            was_paused = bool(self.paused)
+            if was_paused:
+                await self.resume()
+            ev = self._add_event("command", f"{prefix}继续" if wake else "语音指令：继续",
+                                 f"识别到「{text}」，已恢复监听" if was_paused else f"识别到「{text}」，当前已在监听")
+            await _emit_command("resume", ev, "好的，继续")
+            return
+
+        if action == "seek":
+            target = resolve_seek_target(self.script, query)
+            if not target:
+                ev = self._add_event("command", f"{prefix}没找到",
+                                     f"没有找到「{query}」对应的内容，请换一种说法")
+                await _emit_command("seek_failed", ev, "没有找到这一句，请再说一次", query=query)
+                return
+            idx = int(target["cue_index"])
+            snippet = (self.script.cues[idx].text or "").strip()
+            if len(snippet) > 26:
+                snippet = snippet[:26] + "…"
+            res = self.aligner.seek_cue(idx, 0)
+            await self._after_manual_jump(res, "seek", f"语音定位：从第 {idx + 1} 句开始 · {snippet}")
+            ev = self._add_event("command", f"{prefix}从第 {idx + 1} 句开始",
+                                 f"识别到「{text}」→ 定位第 {idx + 1} 句「{snippet}」")
+            await _emit_command("seek", ev, target.get("ack") or "好的，从这一句开始",
+                                cue_index=idx, query=query)
+            return
+
+        if action == "hint":
+            if not self.started or self.finished:
+                ev = self._add_event("command", f"{prefix}提示一下", "还没开始或已经结束，暂时不需要提示")
+                await _emit_command("hint", ev, "还没有开始背诵" if wake else None)
+                return
+            if self.paused:
+                ev = self._add_event("command", f"{prefix}提示一下", "当前已暂停，先说“继续”再提示")
+                await _emit_command("hint", ev, "当前已暂停")
+                return
+            if not self.config.get("whisper_enabled", True):
+                ev = self._add_event("command", f"{prefix}提示一下", "耳语提示已关闭，可在设置中重新打开")
+                await _emit_command("hint", ev, "耳语提示已关闭")
+                return
+            now = self._now()
+            self._cancel_pending(emit=False)
+            self.holding = False
+            self.hold_started_at = None
+            self._schedule_whisper(now, max(0.0, now - self.last_progress_at))
+            ev = self._add_event("command", f"{prefix}提示一下", f"识别到「{text}」，已按你的要求立即提示")
+            await _emit_command("hint", ev, None)
+            return
+
+        if action == "restart_all":
+            await self.restart_from_start(kind="restart_all")
+            ev = self._add_event("command", f"{prefix}重新开始", f"识别到「{text}」，已回到第 1 句")
+            await _emit_command("restart_all", ev, "好的，重新开始", cue_index=0)
+            return
+
+        if action == "restart_cue":
             await self.restart_cue(kind="restart")
+            ev = self._add_event("command", f"{prefix}重来这句" if wake else "语音指令：重来",
+                                 f"识别到「{text}」")
+            await _emit_command("restart_cue", ev, "好的，重来这句")
+            return
+
+        if action == "skip":
+            await self.skip_cue(kind="skip")
+            ev = self._add_event("command", f"{prefix}下一句" if wake else "语音指令：跳过",
+                                 f"识别到「{text}」")
+            await _emit_command("skip", ev, "好的，下一句" if wake else None)
+            return
+
+        if action == "prev":
+            await self.step_cue(-1)
+            ev = self._add_event("command", f"{prefix}上一句", f"识别到「{text}」")
+            await _emit_command("prev", ev, "好的，上一句")
+            return
+
+        ev = self._add_event("command", f"{prefix}未识别", f"收到「{text}」，但没有匹配到可执行操作")
+        await _emit_command("unknown", ev, None)
 
     # ------------------------------------------------------------------ 对齐与恢复
     async def _apply_alignment(self, full_text: str, source: str) -> None:
@@ -1420,20 +1869,27 @@ class CoachSession:
             self.stats["resume_ms"].append(inferred_resume_ms)
             self.stats["resume_ms"] = self.stats["resume_ms"][-50:]
             hint_mode = self.config.get("hint_mode", "resume_stop")
+            recite_mode = self._scene_mode() == "recite"
+            keep_fixed_reading = (not recite_mode) and hint_mode == "fixed"
             ev = self._add_event(
                 "resume",
-                "恢复讲述 · 固定提示读完" if hint_mode == "fixed" else "恢复讲述 · 耳语收起",
+                "恢复讲述 · 固定提示读完" if keep_fixed_reading else ("恢复背诵 · 耳语收起" if recite_mode else "恢复讲述 · 耳语收起"),
                 (
                     f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，固定字数提示会继续读完"
-                    if hint_mode == "fixed"
-                    else f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，提词用了 {inferred_resume_ms / 1000:.1f} 秒"
+                    if keep_fixed_reading
+                    else (
+                        f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，继续按记忆往下背"
+                        if recite_mode
+                        else f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，提词用了 {inferred_resume_ms / 1000:.1f} 秒"
+                    )
                 ),
                 cue_index=res.cue_index,
             )
             await self._emit({
                 "type": "resume",
                 "had_whisper": True,
-                "hint_mode": hint_mode,
+                "hint_mode": "recite" if recite_mode else hint_mode,
+                "scene_mode": self._scene_mode(),
                 "cue_index": res.cue_index,
                 "resumed_after_ms": inferred_resume_ms,
                 "total_stall_ms": total_stall_ms,
@@ -1618,6 +2074,32 @@ class CoachSession:
         units = int(round(max(1, int(base_chars)) * factor))
         return max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, units))
 
+    def _recite_hint_text(self, trigger_cue: int, anchor_pos: int, repeat_limit: int = 2):
+        """背诵助记：同一处卡顿按“首字引子 → 补充更多 → 完整句”逐级放宽提示。
+        默认最多提醒 2 次时：首 3 字/词 → 完整句；设置 3 次时：3 → 8 → 完整句。
+        """
+        repeat_limit = max(1, min(MAX_REPEATS_PER_CUE, int(repeat_limit or DEFAULT_REPEATS_PER_CUE)))
+        count = int(self.cue_whisper_count) if self.whispered_in_excursion else 0
+        attempt = min(repeat_limit, count + 1)
+        if repeat_limit <= 1:
+            units: Optional[int] = None
+            stage, label = 3, "完整句"
+        elif count == 0:
+            units = RECITE_FIRST_UNITS
+            stage, label = 1, "首字引子"
+        elif count == 1 and repeat_limit >= 3:
+            units = RECITE_SECOND_UNITS
+            stage, label = 2, "补充更多"
+        else:
+            units = None
+            stage, label = 3, "完整句"
+        limit = RECITE_FULL_UNITS if units is None else units
+        target_idx, text = self._fixed_hint_text(trigger_cue, anchor_pos, limit, cross_cue=False)
+        if not text:
+            target_idx, text = self._resolve_target_local(trigger_cue, anchor_pos)
+        hint_units = units if units is not None else count_fixed_units(text)
+        return target_idx, text, hint_units, stage, label, attempt, repeat_limit
+
     async def _generate_whisper(self, gen: int, anchor_pos: int, anchor_progress_t: float,
                                 threshold_at_trigger: float, trigger_cue: int,
                                 triggered_at: float, triggered_wall: int,
@@ -1626,11 +2108,21 @@ class CoachSession:
         t0 = time.perf_counter()
         cfg = dict(self.config)
         speed = int(cfg["speed"])
-        hint_mode = str(cfg.get("hint_mode") or "resume_stop")
-        direct_mode = hint_mode in SCRIPT_DIRECT_MODES
+        scene_mode = self._scene_mode()
+        recite_mode = scene_mode == "recite"
+        hint_mode = "recite" if recite_mode else str(cfg.get("hint_mode") or "resume_stop")
+        direct_mode = recite_mode or hint_mode in SCRIPT_DIRECT_MODES
         hint: Optional[Hint] = None
         hint_units: Optional[int] = None
-        if hint_mode == "fixed":
+        recite_stage: Optional[int] = None
+        recite_label = ""
+        recite_attempt: Optional[int] = None
+        recite_max_attempts: Optional[int] = None
+        if recite_mode:
+            target_idx, direct_text, hint_units, recite_stage, recite_label, recite_attempt, recite_max_attempts = (
+                self._recite_hint_text(trigger_cue, anchor_pos, int(cfg.get("repeat_limit") or DEFAULT_REPEATS_PER_CUE))
+            )
+        elif hint_mode == "fixed":
             hint_units = int(cfg.get("hint_chars") or 16)
             target_idx, direct_text = self._fixed_hint_text(trigger_cue, anchor_pos, hint_units)
         elif hint_mode == "next_words":
@@ -1806,8 +2298,13 @@ class CoachSession:
             "cue_text": self.script.cues[cue_for_whisper].text,
             "text": hint.text,
             "hint_mode": hint_mode,
+            "scene_mode": scene_mode,
             "hint_chars": int(cfg.get("hint_chars") or 16),
             "hint_units": hint_units,
+            "recite_stage": recite_stage,
+            "recite_label": recite_label,
+            "recite_attempt": recite_attempt,
+            "recite_max_attempts": recite_max_attempts,
             "adaptive_rate": round(float(self._speech_rate_ema), 2) if (hint_mode == "adaptive" and self._speech_rate_ema) else None,
             "provider": hint.provider,
             "model": hint.model,
@@ -1857,18 +2354,34 @@ class CoachSession:
                 "word_by_word": "逐词提示",
                 "adaptive": "语速自适应直提",
             }.get(hint_mode, "原句直提")
+        if recite_mode:
+            source_label = f"背诵提示 · {recite_label or '原句直提'}"
         if is_repeat:
-            ev = self._add_event(
-                "whisper", f"耳语再提醒 · 第 {cue_for_whisper + 1} 句",
-                f"仍没接上，停顿 {stall_seconds:.1f} 秒，{decision_ms}ms 内再次轻声提醒 · {source_label}",
-                text=hint.text,
-            )
+            if recite_mode:
+                ev = self._add_event(
+                    "whisper", f"背诵再提醒 · 第 {cue_for_whisper + 1} 句",
+                    f"仍没接上，停顿 {stall_seconds:.1f} 秒，{recite_label}（第 {recite_attempt}/{recite_max_attempts} 次）· {source_label}",
+                    text=hint.text,
+                )
+            else:
+                ev = self._add_event(
+                    "whisper", f"耳语再提醒 · 第 {cue_for_whisper + 1} 句",
+                    f"仍没接上，停顿 {stall_seconds:.1f} 秒，{decision_ms}ms 内再次轻声提醒 · {source_label}",
+                    text=hint.text,
+                )
         else:
-            ev = self._add_event(
-                "whisper", f"耳语提示 · 第 {cue_for_whisper + 1} 句",
-                f"停顿 {stall_seconds:.1f} 秒，{decision_ms}ms 内出声 · {source_label}",
-                text=hint.text,
-            )
+            if recite_mode:
+                ev = self._add_event(
+                    "whisper", f"背诵提醒 · 第 {cue_for_whisper + 1} 句",
+                    f"停顿 {stall_seconds:.1f} 秒，{recite_label}（第 {recite_attempt}/{recite_max_attempts} 次）· {source_label}",
+                    text=hint.text,
+                )
+            else:
+                ev = self._add_event(
+                    "whisper", f"耳语提示 · 第 {cue_for_whisper + 1} 句",
+                    f"停顿 {stall_seconds:.1f} 秒，{decision_ms}ms 内出声 · {source_label}",
+                    text=hint.text,
+                )
         await self._emit({
             "type": "whisper",
             "event": ev,
@@ -2065,8 +2578,10 @@ class CoachSession:
             "script_id": self.script.id,
             "language": self.script_language,
             "asr_lang": self.asr_lang,
+            "scene_mode": self._scene_mode(),
             "started": self.started,
             "paused": self.paused,
+            "voice_standby": self.voice_standby,
             "holding": self.holding,
             "finished": self.finished,
             "config": dict(self.config),
@@ -2111,8 +2626,10 @@ class CoachSession:
             "script_id": self.script.id,
             "language": self.script_language,
             "asr_lang": self.asr_lang,
+            "scene_mode": self._scene_mode(),
             "started": False,
             "paused": False,
+            "voice_standby": False,
             "holding": False,
             "finished": False,
             "config": dict(self.config),
