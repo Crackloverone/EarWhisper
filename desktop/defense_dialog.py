@@ -101,7 +101,8 @@ class DefenseDialog(QDialog):
                  is_connected: Callable[[], bool],
                  start_mic: Callable[[], bool],
                  stop_mic: Callable[[], None],
-                 parent: Optional[QWidget] = None):
+                 parent: Optional[QWidget] = None,
+                 attached: bool = False):
         super().__init__(parent)
         self.api = api
         self.script_id = script_id
@@ -110,6 +111,7 @@ class DefenseDialog(QDialog):
         self._is_connected = is_connected
         self._start_mic = start_mic
         self._stop_mic = stop_mic
+        self._attached = bool(attached)
         self._tasks: list[AsyncTask] = []
         self._sid = ""
         self._recording = False
@@ -217,9 +219,35 @@ class DefenseDialog(QDialog):
     def is_recording(self) -> bool:
         return bool(self._recording or self._starting)
 
+    def attach_session(self, sid: str, phase: str, started_at: float,
+                       presenter: Optional[dict[str, Any]] = None) -> None:
+        """接管主窗口已开启的答辩录音（汇报已结束，进入提问/点评环节，不重复开麦）。"""
+        self._attached = True
+        self._sid = str(sid or "")
+        self._recording = True
+        self._starting = False
+        self._ending = False
+        self._started_at = float(started_at or time.time())
+        self.consent_cb.setChecked(True)
+        self._timer.start()
+        self._tick()
+        idx = next((i for i, (pid, _label) in enumerate(PHASE_LABELS) if pid == (phase or "qa")), 1)
+        self.phase_combo.blockSignals(True)
+        self.phase_combo.setCurrentIndex(idx)
+        self.phase_combo.blockSignals(False)
+        self._update_prompt()
+        if isinstance(presenter, dict) and presenter.get("locked"):
+            self._presenter_locked = True
+            self.voiceprint_label.setText("主讲人声纹：已锁定（答辩环节自动区分主讲人与其他人）")
+            self.voiceprint_label.setStyleSheet("color: #2f6b3f;")
+        else:
+            self.voiceprint_label.setText("主讲人声纹：沿用汇报阶段声纹，区分主讲人与其他人")
+        self._set_status("答辩提问与点评 · 录音继续中，结束后自动生成纪要", "ok")
+        self._update_buttons()
+
     def _update_buttons(self) -> None:
         consent = self.consent_cb.isChecked()
-        self.start_btn.setEnabled(consent and not self._recording and not self._starting and not self._ending)
+        self.start_btn.setEnabled(consent and not self._attached and not self._recording and not self._starting and not self._ending)
         self.stop_btn.setEnabled(self._recording and not self._ending)
         self.latest_btn.setEnabled(not self._recording and not self._ending and not self._starting)
         self.phase_combo.setEnabled(self._recording and not self._ending)

@@ -51,6 +51,7 @@ RECITE_FULL_UNITS = 999    # 最后一次提醒：补齐当前句剩余全文
 # 语音助手：唤醒词“小爱同学”，唤醒后支持重新开始 / 从 XXX 开始 / 暂停 / 跳过等
 WAKE_WORD = "小爱同学"
 WAKE_ALIASES = ("小爱同学", "小艾同学", "小爱同雪", "小爱")
+_AI4_CHAR_CACHE: dict[str, bool] = {}
 _WAKE_PREFIX_FILLERS = set("嗯啊呃额哎唉喂你好那个这那好请")
 _WAKE_LEAD_FILLERS = (
     "那个", "现在", "麻烦", "帮我", "给我", "请", "把", "嗯", "啊", "呃", "额", "那", "好",
@@ -59,7 +60,7 @@ _ASSISTANT_EXACT_ACTIONS: list[tuple[str, tuple[str, ...]]] = [
     ("restart_all", ("重新开始", "从头开始", "从头再来", "从头来", "重头开始", "回到开头", "从开头开始", "从现在开始")),
     ("restart_cue", ("重来", "重讲", "重说", "再来一遍", "再讲一遍", "重来一遍", "重来这句", "重讲这句", "重新讲这句")),
     ("pause", ("暂停", "先停一下", "停一下", "停下", "停止", "停", "别说了")),
-    ("resume", ("继续", "接着讲", "继续讲", "继续提词", "接着来")),
+    ("resume", ("开始背诵", "开始背", "开始讲", "开始演讲", "开始提词", "开始", "开讲", "继续", "接着讲", "继续讲", "继续提词", "接着来", "继续背")),
     ("prev", ("上一句", "上一段", "前一句", "回到上一句")),
     ("skip", ("跳过", "下一句", "下一段", "下一部分", "下一个", "跳到下一段", "往后跳", "跳过这句", "跳过这段")),
     ("hint", ("提示一下", "提示", "提醒我一下", "提醒我", "再提示一遍", "再提示一下", "给点提示", "给我点提示", "帮我提示", "该说什么", "接下来是什么")),
@@ -92,23 +93,70 @@ def _parse_cn_number(text: str) -> Optional[int]:
     return total + num
 
 
+def _is_ai4_char(ch: str) -> bool:
+    """判断单字拼音是否满足「(声母 +) ai、第四声」，例如 爱/艾/赖/菜/蔡/太/代。"""
+    if ch in _AI4_CHAR_CACHE:
+        return _AI4_CHAR_CACHE[ch]
+    ok = False
+    try:
+        from pypinyin import Style, lazy_pinyin
+        tones = lazy_pinyin(ch, style=Style.TONE3, neutral_tone_with_five=True, errors="ignore")
+        if tones:
+            py = str(tones[0]).lower()
+            if py.endswith("4"):
+                base = py[:-1]
+                ok = len(base) >= 2 and base.endswith("ai")
+    except Exception:
+        ok = False
+    _AI4_CHAR_CACHE[ch] = ok
+    return ok
+
+
+def _fuzzy_wake_at(norm: str, idx: int) -> Optional[str]:
+    """匹配「小 + 任意读 (X+ai) 第四声的字 + 同学/同雪」的误识别唤醒词。"""
+    if idx < 0 or idx + 3 >= len(norm) + 0:
+        return ""
+    if norm[idx] != "小":
+        return ""
+    if norm[idx + 2:idx + 4] not in ("同学", "同雪"):
+        return ""
+    if not _is_ai4_char(norm[idx + 1]):
+        return ""
+    return norm[idx:idx + 4]
+
+
 def _strip_wake_prefix(text: str) -> Optional[tuple[str, str]]:
-    """识别开头的唤醒词；返回 (唤醒词, 剩余指令文本)。支持少量口头前缀和同音误识别。"""
+    """识别开头的唤醒词；返回 (唤醒词, 剩余指令文本)。支持口头前缀和多种同音误识别。"""
     norm = normalize_text(text)
     if not norm:
         return None
     best = None
-    for alias in sorted(WAKE_ALIASES, key=len, reverse=True):
-        idx = norm.find(alias)
-        if idx < 0:
+    # 固定别名 + 拼音规则：任何「小 + [X+ai 第四声] + 同学」都算唤醒（小赖/小菜/小艾/小爱…）
+    candidates: list[tuple[str, int]] = []
+    for alias in WAKE_ALIASES:
+        candidates.append((alias, 0))
+    for idx in range(0, min(4, max(0, len(norm) - 4) + 1)):
+        if norm[idx:idx + 1] != "小":
             continue
-        prefix = norm[:idx]
+        candidates.append(("", idx))
+    for alias, idx in candidates:
+        if alias:
+            pos = norm.find(alias, idx)
+            if pos < 0:
+                continue
+            hit = alias
+        else:
+            pos = idx
+            hit = _fuzzy_wake_at(norm, idx)
+            if not hit:
+                continue
+        prefix = norm[:pos]
         if len(prefix) > 4:
             continue
         if prefix and any(ch not in _WAKE_PREFIX_FILLERS for ch in prefix):
             continue
-        if best is None or len(alias) > len(best[0]):
-            best = (alias, norm[idx + len(alias):])
+        if best is None or len(hit) > len(best[0]):
+            best = (hit, norm[pos + len(hit):])
     return best
 
 
@@ -557,6 +605,11 @@ class CoachSession:
                 cfg["threshold"] = RECITE_DEFAULT_THRESHOLD
             if data["scene_mode"] == "recite" and "repeat_limit" not in data and int(cfg.get("repeat_limit") or 0) == 2:
                 cfg["repeat_limit"] = 3
+            if self.speaker_gate is not None:
+                # 背诵模式开口即自动收集声纹，无需等待稿件对齐到第 4 个字
+                self.speaker_gate.set_require_script_match(
+                    cfg["scene_mode"] != "recite" and bool(settings.speaker_require_script_match)
+                )
 
     def _scene_mode(self) -> str:
         mode = str(self.config.get("scene_mode") or "speech")
@@ -742,6 +795,9 @@ class CoachSession:
             self.speaker_gate.set_enabled(bool(self.config.get("speaker_enabled", True)))
             self.speaker_gate.set_threshold(float(self.config.get("speaker_threshold", settings.speaker_threshold)))
             self.speaker_gate.set_language(self.script_language)
+            self.speaker_gate.set_require_script_match(
+                self._scene_mode() != "recite" and bool(settings.speaker_require_script_match)
+            )
             self.speaker_gate.reset()
         self._speaker_snapshot = self._take_speaker_snapshot()
         self._semantic_generation += 1
@@ -778,14 +834,19 @@ class CoachSession:
         if not self.started or self.finished or self.paused:
             return
         self.paused = True
-        self.voice_standby = False
+        # 背诵模式暂停后仍保持音频接收与唤醒监听：小爱同学不依赖手动继续按钮即可恢复
+        self.voice_standby = self._scene_mode() == "recite"
         self.holding = False
         self.hold_started_at = None
         self._cancel_pending(emit=False)
         self.partial = ""
         self.align_committed = ""
         self._reset_audio_pipeline(keep_pos=True)
-        self._add_event("pause", "暂停耳语", "已暂停监听与提示")
+        self._add_event(
+            "pause",
+            "暂停背诵",
+            "已暂停耳语提醒，仍可语音唤醒：小爱同学，开始背诵 / 继续 / 从第 N 句开始" if self.voice_standby else "已暂停监听与提示",
+        )
         await self.send_state()
 
     async def resume(self) -> None:
@@ -1639,8 +1700,8 @@ class CoachSession:
 
         if action == "pause":
             ev = self._add_event("command", f"{prefix}暂停" if wake else "语音指令：停",
-                                 f"识别到「{text}」，已暂停监听")
-            standby = bool(wake)
+                                 f"识别到「{text}」，已暂停提醒" + ("，仍保持语音待机监听" if self._scene_mode() == "recite" else ""))
+            standby = bool(wake) or self._scene_mode() == "recite"
             self.paused = True
             self.voice_standby = standby
             self.holding = False
@@ -1649,7 +1710,7 @@ class CoachSession:
             self.align_committed = ""
             self._cancel_pending(emit=False)
             self._reset_audio_pipeline(keep_pos=True)
-            await _emit_command("pause", ev, "好的，已暂停", standby=standby)
+            await _emit_command("pause", ev, "好的，已暂停，随时叫我开始背诵" if standby else "好的，已暂停", standby=standby)
             await self.send_state()
             return
 
@@ -1657,9 +1718,10 @@ class CoachSession:
             was_paused = bool(self.paused)
             if was_paused:
                 await self.resume()
-            ev = self._add_event("command", f"{prefix}继续" if wake else "语音指令：继续",
+            started_wording = any(k in (text or "") for k in ("开始", "开讲"))
+            ev = self._add_event("command", f"{prefix}开始背诵" if (wake and started_wording) else (f"{prefix}继续" if wake else "语音指令：继续"),
                                  f"识别到「{text}」，已恢复监听" if was_paused else f"识别到「{text}」，当前已在监听")
-            await _emit_command("resume", ev, "好的，继续")
+            await _emit_command("resume", ev, "好的，开始背诵" if started_wording else "好的，继续")
             return
 
         if action == "seek":

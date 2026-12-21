@@ -272,11 +272,21 @@ def test_voice_assistant_standby_pause_and_resume(harness_factory):
         await s._on_asr_update("小爱同学，继续", True, s._now())
         assert s.paused is False and s.voice_standby is False
 
-        # 手动暂停不是语音待机，普通 sim 文本不会恢复
+        # 背诵模式手动暂停也保持语音待机（麦克风不关），可以用「小爱同学，开始背诵」恢复
         await s.pause()
-        assert s.paused is True and s.voice_standby is False
-        await s.sim_text("小爱同学，继续")
-        assert s.paused is True
+        assert s.paused is True and s.voice_standby is True
+        n_assistant = len(h.of("assistant"))
+        await s.sim_text("小爱同学，开始背诵")
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "resume")
+        assert cmd is not None
+        assert s.paused is False and s.voice_standby is False
+        ack = await h.wait(lambda hh: next((m for m in hh.of("assistant")[n_assistant:]
+                                           if m.get("action") == "resume" and m.get("text") == "好的，开始背诵"), None), timeout=1.5)
+        assert ack is not None and ack["text"] == "好的，开始背诵"
+        # 待机时普通朗读不会恢复或推进进度
+        await s.pause()
+        await s.sim_text(cue_norm(script, 3))
+        assert s.paused is True and s.voice_standby is True
 
     run(scene())
 
@@ -296,9 +306,48 @@ def test_voice_assistant_legacy_commands_still_work(harness_factory):
         assert cmd is not None and cmd["wake"] is False
         await s.sim_text("停")
         cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("command") == "stop")
-        assert cmd is not None and s.paused is True and s.voice_standby is False
+        # 背诵场景下「停」也保持语音待机，等待唤醒继续
+        assert cmd is not None and cmd.get("standby") is True
+        assert s.paused is True and s.voice_standby is True
 
     run(scene())
+
+
+def test_recite_fuzzy_wake_words_cover_ai4_variants():
+    from backend.session import detect_wake_command
+
+    for phrase in ("小赖同学，开始背诵", "小菜同学，继续", "小艾同学，暂停", "小蔡同学，从第二段开始"):
+        cmd = detect_wake_command(phrase)
+        assert cmd is not None and bool(cmd.get("wake")), phrase
+    # 非第四声 / 非 ai 韵母不应误唤醒
+    assert detect_wake_command("小海同学，继续") is None
+    assert detect_wake_command("小大同学，继续") is None
+    assert detect_wake_command("小爱同学，开始背诵")["action"] == "resume"
+    assert detect_wake_command("小赖同学，开始背诵")["action"] == "resume"
+
+
+def test_speaker_gate_can_auto_enroll_without_script_match():
+    import numpy as np
+    from backend.speaker import SpeakerGate
+
+    class _Verifier:
+        available = True
+
+        def embed(self, x):
+            return np.ones(64, dtype=np.float32) / 8.0
+
+    gate = SpeakerGate(verifier=_Verifier(), enabled=True, enroll_seconds=0.5,
+                       require_script_match=True, use_saved_profile=False)
+    assert gate.status == "waiting_script"
+    gate.set_require_script_match(False)
+    assert gate.status == "enrolling"
+    # 开口说话即可自动累积并锁定声纹，无需先等稿件对齐
+    event = None
+    for _ in range(4):
+        state = gate.feed(np.ones(4000, dtype=np.float32) * 0.02, True)
+        event = state.get("event") or event
+    assert event == "enrolled"
+    assert gate.enrolled is True and gate.status == "verified"
 
 def test_wake_word_only_active_in_recite_mode(harness_factory):
     async def scene():

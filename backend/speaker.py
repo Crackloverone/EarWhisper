@@ -257,6 +257,28 @@ class SpeakerGate:
             else:
                 self.status = "waiting_script" if self.require_script_match and not self.script_matched else "enrolling"
 
+    def set_require_script_match(self, required: bool) -> None:
+        """切换“是否必须等稿件对齐后才锁定讲者声纹”。
+
+        背诵模式在演讲稿阶段就允许自动采集本人声纹：开口背诵即开始累计，
+        约 2 秒完成锁定；锁定后相似度不足的他人声音会被拒绝，不再送入识别。
+        """
+        required = bool(required)
+        if required == self.require_script_match:
+            return
+        self.require_script_match = required
+        if required:
+            if not self.enrolled:
+                self.script_matched = False
+                self.enroll_buf = []
+                self.enroll_len = 0
+                if self.enabled:
+                    self.status = "waiting_script"
+        else:
+            self.script_matched = True
+            if self.enabled and not self.enrolled and self.status == "waiting_script":
+                self.status = "enrolling"
+
     def _compute_threshold(self) -> float:
         return max(0.15, min(0.75, round(float(self.base_threshold) * float(self.lang_factor), 3)))
 

@@ -202,6 +202,10 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const [editorOpen, setEditorOpen] = useState(false)
   const [drawer, setDrawer] = useState(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [defense, setDefense] = useState(() => ({
+    sid: '', phase: 'presentation', presenter: null,
+    ended: false, endedInfo: null, autoNotice: '', startAt: 0,
+  }))
 
   const playerState = useWhisperPlayer()
 
@@ -215,6 +219,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const finishedRef = useRef(false)
   const holdingRef = useRef(false)
   const sessionRef = useRef(session)
+  const defenseRef = useRef(defense)
   const onMessageRef = useRef(null)
   const whisperRecvRef = useRef({ id: null, at: 0 })
   const lastVolumeRef = useRef(0.85)
@@ -239,6 +244,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     })
   }, [uiPrefs])
   useEffect(() => { sessionRef.current = session }, [session])
+  useEffect(() => {
+    defenseRef.current = defense
+  }, [defense])
 
   const sendWs = useCallback((payload) => {
     const ws = wsRef.current
@@ -318,6 +326,38 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     switch (msg.type) {
       case 'session_state': {
         applyState(msg)
+        break
+      }
+      case 'defense_state': {
+        const nextPhase = msg.phase || ''
+        setDefense((prev) => {
+          const next = {
+            ...prev,
+            sid: msg.session_id || prev.sid,
+            phase: nextPhase || prev.phase,
+            presenter: (msg.presenter_voiceprint && msg.presenter_voiceprint.locked)
+              ? msg.presenter_voiceprint : prev.presenter,
+            autoNotice: msg.message || prev.autoNotice,
+            ended: msg.ended ? true : prev.ended,
+            endedInfo: msg.ended ? {
+              session_id: msg.session_id,
+              duration_ms: msg.duration_ms || 0,
+              recording_status: msg.recording_status || {},
+            } : prev.endedInfo,
+          }
+          defenseRef.current = next
+          return next
+        })
+        if (msg.ended) {
+          finishedRef.current = true
+          stopCapture()
+          whisperPlayer.stop()
+        } else if (nextPhase === 'qa' || nextPhase === 'feedback') {
+          whisperPlayer.stop()
+          if (msg.message) notify(msg.message, 'ok')
+          else notify('汇报结束，已进入答辩提问与点评环节（录音继续）', 'ok')
+        }
+        if (msg.error) notify(msg.error, 'error')
         break
       }
       case 'tick': {
@@ -503,16 +543,17 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           }))
         }
         if (action === 'stop' || action === 'pause') {
-          const standby = wake && msg.standby !== false
+          const reciteNow = normalizeSceneMode(configRef.current.scene_mode) === 'recite'
+          const standby = msg.standby !== undefined ? !!msg.standby : (wake || reciteNow)
           standbyRef.current = standby
           pausedRef.current = true
           if (!standby) stopCapture()
           whisperPlayer.stop()
-          setMicLevel(0)
+          if (!standby) setMicLevel(0)
           setSession((prev) => ({ ...prev, paused: true, whisper_pending: false }))
           notify(wake
-            ? (standby ? '小爱同学：已暂停，说「小爱同学，继续」或「小爱同学，从第三段开始」恢复' : '小爱同学：已暂停监听')
-            : '已识别语音指令「停」，耳语已暂停', 'ok')
+            ? (standby ? '小爱同学：已暂停，说「小爱同学，继续」或「小爱同学，开始背诵」恢复' : '小爱同学：已暂停监听')
+            : (standby ? '已暂停背诵，麦克风仍在待机：说「小爱同学，开始背诵」即可继续' : '已识别语音指令「停」，耳语已暂停'), 'ok')
         } else if (action === 'resume') {
           if (pausedRef.current) {
             if (standbyRef.current) {
@@ -687,7 +728,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   useEffect(() => {
     if (session.paused) {
       // 小爱语音暂停时保持麦克风待机，只等服务端听唤醒指令；手动暂停才真正关麦
-      if (!standbyRef.current) {
+      // 答辩汇报结束进入提问/点评时后端会暂停提词对齐，但整场录音必须继续，不能关麦
+      const defenseActive = normalizeSceneMode(configRef.current.scene_mode) === 'defense' && !defenseRef.current.ended
+      if (!standbyRef.current && !defenseActive) {
         stopCapture()
         setMicLevel(0)
       }
@@ -697,9 +740,12 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
 
   useEffect(() => {
     if (session.finished && session.started) {
-      stopCapture()
       whisperPlayer.stop()
-      setSummaryOpen(true)
+      // 答辩汇报阶段结束后不弹演讲总结，保留麦克风继续录音并进入答辩环节
+      if (normalizeSceneMode(configRef.current.scene_mode) !== 'defense') {
+        stopCapture()
+        setSummaryOpen(true)
+      }
     }
   }, [session.finished, session.started, stopCapture])
 
@@ -707,9 +753,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const handleChunk = useCallback((buf) => {
     const ws = wsRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN) return
-    if (!startedRef.current || finishedRef.current) return
-    if (pausedRef.current && !standbyRef.current) return
-    if (uiPrefsRef.current.demoMode) return
+    const d = defenseRef.current
+    const defenseRecording = normalizeSceneMode(configRef.current.scene_mode) === 'defense'
+      && d.startAt > 0 && !d.ended
+    if (!startedRef.current && !defenseRecording) return
+    if (finishedRef.current && !defenseRecording) return
+    if (pausedRef.current && !standbyRef.current && !defenseRecording) return
+    if (uiPrefsRef.current.demoMode && !defenseRecording) return
     try { ws.send(buf) } catch (e) { /* ignore */ }
   }, [])
 
@@ -734,7 +784,12 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       notify('本地服务还没连上，请稍等一下再试', 'error')
       return
     }
+    const isDefense = normalizeSceneMode(configRef.current.scene_mode) === 'defense'
     if (uiPrefsRef.current.demoMode) {
+      if (isDefense) {
+        notify('答辩模式需要真实麦克风录音，请先关闭演示模式再开始', 'info')
+        return
+      }
       startedRef.current = true
       finishedRef.current = false
       pausedRef.current = false
@@ -752,7 +807,23 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       })
       await cap.start(stream)
       captureRef.current = cap
-      if (!sendWs({ type: 'start', config: pickServerConfig(configRef.current) })) {
+      let ok = false
+      if (isDefense) {
+        const nextDefense = {
+          sid: '', phase: 'presentation', presenter: null,
+          ended: false, endedInfo: null, autoNotice: '', startAt: Date.now(),
+        }
+        defenseRef.current = nextDefense
+        setDefense(nextDefense)
+        ok = sendWs({
+          type: 'defense_session', action: 'start',
+          recording_enabled: true, consent_ok: true,
+          title: `${script.title} · 答辩`,
+        })
+      } else {
+        ok = sendWs({ type: 'start', config: pickServerConfig(configRef.current) })
+      }
+      if (!ok) {
         stopCapture()
         throw new Error('与本地服务的连接已断开，请稍后重试')
       }
@@ -764,7 +835,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     } finally {
       setRequesting(false)
     }
-  }, [handleChunk, notify, sendWs, stopCapture])
+  }, [handleChunk, notify, sendWs, stopCapture, script.title])
 
   const startSession = useCallback(() => {
     if (countdownTimerRef.current) return
@@ -799,13 +870,28 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   }, [launchSession, notify])
 
   const pauseSession = useCallback(() => {
+    const mode = normalizeSceneMode(configRef.current.scene_mode)
+    if (mode === 'defense') {
+      notify('答辩录音进行中，结束时请点「结束汇报」或按空格进入答辩环节', 'info')
+      return
+    }
+    if (mode === 'recite') {
+      // 背诵暂停不关麦：保持音频接收，随时可用「小爱同学，开始背诵 / 继续 / 从第 N 句开始」恢复
+      standbyRef.current = true
+      pausedRef.current = true
+      whisperPlayer.stop()
+      sendWs({ type: 'pause' })
+      setSession((prev) => ({ ...prev, paused: true, whisper_pending: false }))
+      notify('已暂停背诵，麦克风保持待机：说「小爱同学，开始背诵」即可继续', 'ok')
+      return
+    }
     standbyRef.current = false
     stopCapture()
     whisperPlayer.stop()
     pausedRef.current = true
     sendWs({ type: 'pause' })
     setSession((prev) => ({ ...prev, paused: true, whisper_pending: false }))
-  }, [sendWs, stopCapture])
+  }, [sendWs, stopCapture, notify])
 
   const resumeSession = useCallback(async () => {
     setMicError('')
@@ -889,6 +975,20 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     sendWs({ type: 'stop' })
   }, [sendWs, stopCapture])
 
+  const finishDefensePresentation = useCallback(() => {
+    if (!sendWs({ type: 'defense_session', action: 'phase', phase: 'qa' })) {
+      notify('本地服务未连接，暂时无法进入答辩环节', 'error')
+      return
+    }
+    setDefense((prev) => {
+      const next = { ...prev, phase: 'qa', autoNotice: '已结束汇报，进入答辩提问与点评环节（录音继续）' }
+      defenseRef.current = next
+      return next
+    })
+    whisperPlayer.stop()
+    notify('已结束汇报，进入答辩提问与点评环节（录音继续）', 'ok')
+  }, [sendWs, notify])
+
   const toggleHold = useCallback(() => {
     const next = !holdingRef.current
     holdingRef.current = next
@@ -969,6 +1069,11 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
 
   const switchSceneMode = useCallback((mode) => {
     const next = normalizeSceneMode(mode)
+    const d = defenseRef.current
+    if (d.startAt > 0 && !d.ended && next !== 'defense') {
+      notify('答辩录制进行中，请先结束答辩再切换场景', 'info')
+      return
+    }
     if (next === normalizeSceneMode(configRef.current.scene_mode)) return
     if (countdownTimerRef.current) cancelCountdown(true)
     const patch = sceneModePatch(next, configRef.current)
@@ -1019,7 +1124,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
 
       if (mod && key === 'Enter') {
         e.preventDefault()
-        if (normalizeSceneMode(configRef.current.scene_mode) === 'defense') return
+        if (normalizeSceneMode(configRef.current.scene_mode) === 'defense') {
+          const d = defenseRef.current
+          if (startedRef.current && !finishedRef.current && d.startAt > 0 && !d.ended && d.phase === 'presentation') {
+            finishDefensePresentation()
+          }
+          return
+        }
         if (startedRef.current && !finishedRef.current) {
           finishSession()
           notify('已结束本次提词', 'ok')
@@ -1029,6 +1140,18 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       if (mod || e.altKey) return
       const curMode = normalizeSceneMode(configRef.current.scene_mode)
       if (curMode === 'defense') {
+        if (key === ' ' || e.code === 'Space') {
+          e.preventDefault()
+          if (requesting) return
+          const d = defenseRef.current
+          if (d.ended || d.phase !== 'presentation') return
+          if (!startedRef.current || finishedRef.current) {
+            if (!d.startAt) startSession()
+          } else if (startedRef.current && !finishedRef.current) {
+            finishDefensePresentation()
+          }
+          return
+        }
         if (key === 'd' || key === 'D') { switchSceneMode('speech'); return }
         if (key === 'b' || key === 'B') { switchSceneMode('speech'); return }
         if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
@@ -1091,7 +1214,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
     countdown, cancelCountdown, shortcutsOpen, settingsOpen, editorOpen, summaryOpen, drawer, requesting,
-    startSession, pauseSession, resumeSession, finishSession, toggleHold,
+    startSession, pauseSession, resumeSession, finishSession, finishDefensePresentation, toggleHold,
     skipCue, restartCue, stepCue, replayWhisper, toggleMute, toggleFullscreen,
     adjustThreshold, switchSceneMode, notify,
   ])
@@ -1221,6 +1344,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
 
   const threshold = Number(config.threshold) || 2.0
   const defenseMode = normalizeSceneMode(config.scene_mode) === 'defense'
+  const defensePanelOpen = defenseMode && (defense.phase === 'qa' || defense.phase === 'feedback' || defense.ended)
   const reciteMode = normalizeSceneMode(config.scene_mode) === 'recite'
   const reciteVeil = reciteMode && uiPrefs.reciteVeil !== false
   const active = session.started && !session.paused && !session.finished
@@ -1329,19 +1453,17 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         </div>
 
         <div className="top-right">
-          {defenseMode ? (
-            <span className="top-status tone-ok"><i /> 答辩模式 · 本地离线</span>
-          ) : (
-            <>
-              <span className={cx('top-status', `tone-${statusMeta.tone}`)}>
-                <i /> {statusMeta.text}
-              </span>
-              <span className={cx('top-model', !modelChip.ok && 'is-fallback')} title="当前提词大脑">
-                <Cpu size={13} /> {modelChip.text}
-              </span>
-              <span className="top-offline"><i /> 本地离线</span>
-            </>
-          )}
+          <span className={cx('top-status', `tone-${defenseMode && (defense.startAt > 0 || statusMeta.tone !== 'idle') ? 'ok' : statusMeta.tone}`)}>
+            <i /> {defenseMode
+              ? (defense.phase === 'presentation'
+                ? (statusMeta.text === '准备就绪' ? '答辩汇报 · 准备开始' : `答辩汇报 · ${statusMeta.text}`)
+                : '答辩环节 · 录音中')
+              : statusMeta.text}
+          </span>
+          <span className={cx('top-model', !modelChip.ok && 'is-fallback')} title="当前提词大脑">
+            <Cpu size={13} /> {modelChip.text}
+          </span>
+          <span className="top-offline"><i /> 本地离线</span>
           <button type="button" className="icon-btn top-mobile-btn top-mobile-cues" onClick={() => setDrawer('cues')} aria-label="打开提词稿">
             <ListMusic size={18} />
           </button>
@@ -1362,9 +1484,43 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         </div>
       </header>
 
-      {defenseMode ? (
+      {defensePanelOpen ? (
         <main className="console-main defense-main">
-          <DefenseMode script={script} onToast={notify} />
+          <DefenseMode
+            script={script}
+            onToast={notify}
+            attached
+            attachedPhase={defense.phase}
+            attachedSid={defense.sid}
+            attachedEnded={defense.ended}
+            attachedEndedInfo={defense.endedInfo}
+            attachedPresenter={defense.presenter}
+            attachedStartedAtMs={defense.startAt}
+            attachedAutoNotice={defense.autoNotice}
+            attachedLevel={micLevel}
+            attachedLastWhisper={session.last_whisper}
+            attachedCues={cues}
+            attachedAlign={session.align}
+            onAttachedPhase={(p) => {
+              if (sendWs({ type: 'defense_session', action: 'phase', phase: p })) {
+                setDefense((prev) => ({ ...prev, phase: p }))
+              } else {
+                notify('本地服务未连接，暂时无法切换答辩阶段', 'error')
+              }
+            }}
+            onAttachedEnd={() => {
+              if (!sendWs({ type: 'defense_session', action: 'end' })) {
+                notify('本地服务未连接，无法结束答辩录音', 'error')
+              }
+            }}
+            onAttachedRestart={() => {
+              setDefense({
+                sid: '', phase: 'presentation', presenter: null,
+                ended: false, endedInfo: null, autoNotice: '', startAt: 0,
+              })
+              startSession()
+            }}
+          />
         </main>
       ) : (
       <main className="console-main">
@@ -1388,6 +1544,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             onStart={() => startSession()}
             requesting={requesting}
             reciteMode={reciteMode}
+            defenseMode={defenseMode}
             veil={reciteVeil}
             onToggleVeil={() => updateUiPrefs({ reciteVeil: !reciteVeil })}
           />
@@ -1426,10 +1583,11 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             requesting={requesting}
             conn={conn}
             reciteMode={reciteMode}
+            defenseMode={defenseMode}
             onStart={() => startSession()}
             onPause={pauseSession}
             onResume={resumeSession}
-            onStop={finishSession}
+            onStop={defenseMode ? finishDefensePresentation : finishSession}
             onHold={toggleHold}
             onSkip={skipCue}
             onRestart={restartCue}
@@ -1697,11 +1855,23 @@ function CueList({ script, cueIndex, pos, overall, interactive, reciteMode, onSe
 function StageCard({
   script, session, cue, prevCue, nextCue, cueIndex, consumedNorm, totalCues,
   status, demoMode, micError, onRetryMic, onUseDemo, onStart, requesting,
-  reciteMode, veil, onToggleVeil,
+  reciteMode, defenseMode, veil, onToggleVeil,
 }) {
   const pct = Math.round((session.align.overall_progress || 0) * 100)
 
   if (session.finished && session.started) {
+    if (defenseMode) {
+      return (
+        <section className="stage-card stage-complete">
+          <div className="stage-complete-inner">
+            <div className="stage-complete-mark"><Check size={30} /></div>
+            <span className="section-kicker">PRESENTATION FINISHED</span>
+            <h2>汇报结束，<em>进入答辩环节。</em></h2>
+            <p>录音不中断，正在切换到答辩提问、老师点评与智能纪要模块…</p>
+          </div>
+        </section>
+      )
+    }
     return (
       <section className="stage-card stage-complete">
         <div className="stage-complete-inner">
@@ -1747,7 +1917,7 @@ function StageCard({
             : status === 'holding'
               ? '你自己按了停一下，不会被提示'
               : status === 'paused'
-                ? (reciteMode ? '已暂停背诵，可以放心休息' : '已暂停：评委提问时可以放心聊')
+                ? (reciteMode ? '已暂停背诵，仍可语音待命：说「小爱同学，开始背诵」' : '已暂停：评委提问时可以放心聊')
                 : '准备就绪'
 
   return (
@@ -1828,11 +1998,15 @@ function StageCard({
         </span>
         {!session.started ? (
           <span className="stage-foot-tip">
-            {reciteMode ? '遮好稿件，点「开始背诵」；忘记时不用翻书，停住就会轻声提醒。' : '戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。'}
+            {defenseMode
+              ? '戴好耳机，点「开始答辩」；汇报阶段与演讲模式一样的提词器，讲完自动进入答辩提问、纪要与复盘。'
+              : (reciteMode ? '遮好稿件，点「开始背诵」；忘记时不用翻书，停住就会轻声提醒。' : '戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。')}
           </span>
         ) : (
           <span className="stage-foot-tip">
-            {reciteMode ? '按记忆往下背；停住超过阈值，耳朵里会按「首字引子 → 完整句」提醒' : '听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句'}
+            {defenseMode
+              ? '汇报阶段正常看题词；讲完最后一句或说出「我的汇报到此结束」会自动进入答辩环节，录音不中断。'
+              : (reciteMode ? '按记忆往下背；停住超过阈值，耳朵里会按「首字引子 → 完整句」提醒' : '听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句')}
           </span>
         )}
       </footer>
@@ -2101,7 +2275,7 @@ function EventsCard({ events }) {
 
 // ------------------------------------------------------------------ 底部控制坞
 function ControlDock({
-  session, config, updateConfig, stall, status, requesting, conn, reciteMode,
+  session, config, updateConfig, stall, status, requesting, conn, reciteMode, defenseMode,
   onStart, onPause, onResume, onStop, onHold, onSkip, onRestart,
 }) {
   const threshold = Number(config.threshold) || 2.0
@@ -2114,16 +2288,18 @@ function ControlDock({
   const warm = ratio >= 0.55 && !hot
 
   let primary
-  if (finished) primary = { label: reciteMode ? '再背一次' : '再讲一次', icon: <RotateCcw size={17} />, onClick: onStart, cls: 'btn-primary' }
+  if (finished) primary = { label: defenseMode ? '汇报已结束' : (reciteMode ? '再背一次' : '再讲一次'), icon: <RotateCcw size={17} />, onClick: onStart, cls: 'btn-primary' }
   else if (paused) primary = { label: requesting ? '正在开启麦克风…' : (reciteMode ? '继续背诵' : '继续提词'), icon: requesting ? <Loader2 size={17} className="spin" /> : <Play size={17} />, onClick: onResume, cls: 'btn-primary' }
-  else if (active) primary = { label: '暂停', icon: <Pause size={17} />, onClick: onPause, cls: 'btn-dark' }
+  else if (active) primary = defenseMode
+    ? { label: '结束汇报 · 进入答辩', icon: <Check size={17} />, onClick: onStop, cls: 'btn-dark' }
+    : { label: '暂停', icon: <Pause size={17} />, onClick: onPause, cls: 'btn-dark' }
   else primary = {
-    label: requesting ? '正在开启麦克风…' : (!connected ? '连接本地服务中…' : (reciteMode ? '开始背诵' : '开始提词')),
+    label: requesting ? '正在开启麦克风…' : (!connected ? '连接本地服务中…' : (defenseMode ? '开始答辩' : (reciteMode ? '开始背诵' : '开始提词'))),
     icon: requesting ? <Loader2 size={17} className="spin" /> : <Mic size={17} />,
     onClick: onStart,
     cls: 'btn-primary',
   }
-  const primaryDisabled = requesting || !connected
+  const primaryDisabled = requesting || !connected || (finished && defenseMode)
 
   const gaugeState = !active
     ? (finished ? '本场已结束' : '待机')
@@ -2138,7 +2314,7 @@ function ControlDock({
           {primary.icon} {primary.label}
           <kbd className="btn-kbd btn-kbd-inline">空格</kbd>
         </button>
-        {(active || paused) ? (
+        {(active || paused) && !defenseMode ? (
           <button type="button" className="btn btn-ghost dock-end" onClick={onStop} title={`结束本次${reciteMode ? '背诵' : '提词'}并查看总结（Ctrl/⌘ + Enter）`}>
             <Square size={13} /> 结束
             <kbd className="btn-kbd btn-kbd-inline">Ctrl↵</kbd>
