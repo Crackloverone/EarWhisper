@@ -54,7 +54,12 @@ WAKE_ALIASES = (
     "小爱同学", "小艾同学", "小爱同雪", "小艾同雪",
     "小爱童鞋", "小艾童鞋", "小哎同学", "小哎同雪", "小爱",
 )
+# 背诵模式解码期热词：让流式模型优先正确识别唤醒词和常用指令，减少“小爱同学曾/提示意”这类截断误识
+WAKE_DECODER_TERMS = (
+    "小爱同学", "小艾同学", "开始背诵", "继续", "暂停", "提示一下", "重新开始", "下一句", "上一句",
+)
 _AI4_CHAR_CACHE: dict[str, bool] = {}
+_PINYIN_SEQ_CACHE: dict[str, tuple[str, ...]] = {}
 _WAKE_PREFIX_FILLERS = set("嗯啊呃额哎唉欸诶喂你好那个这那好请")
 _WAKE_LEAD_FILLERS = (
     "那个", "现在", "麻烦", "帮我", "给我", "请", "把", "嗯", "啊", "呃", "额", "诶", "欸", "那", "好",
@@ -117,52 +122,135 @@ def _is_ai4_char(ch: str) -> bool:
     return ok
 
 
-def _fuzzy_wake_at(norm: str, idx: int) -> Optional[str]:
-    """匹配「小 + 任意读 (X+ai) 第四声的字 + 同学/同雪/童鞋」的误识别唤醒词。"""
-    if idx < 0 or idx + 4 > len(norm):
-        return ""
-    if norm[idx] != "小":
-        return ""
-    if norm[idx + 2:idx + 4] not in ("同学", "同雪", "童鞋"):
-        return ""
-    if not _is_ai4_char(norm[idx + 1]):
-        return ""
-    return norm[idx:idx + 4]
+def _pinyin_sequence(text: str) -> tuple[str, ...]:
+    """无声调拼音序列，用于唤醒指令的同音容错（提示意≈提示一下、重新开≈重新开始）。"""
+    key = normalize_text(text)
+    if not key:
+        return ()
+    cached = _PINYIN_SEQ_CACHE.get(key)
+    if cached is not None:
+        return cached
+    seq: tuple[str, ...] = ()
+    try:
+        from pypinyin import lazy_pinyin
+        seq = tuple(str(x).lower() for x in lazy_pinyin(key, errors="ignore") if str(x).strip())
+    except Exception:
+        seq = ()
+    if len(_PINYIN_SEQ_CACHE) > 4096:
+        _PINYIN_SEQ_CACHE.clear()
+    _PINYIN_SEQ_CACHE[key] = seq
+    return seq
 
 
-def _strip_wake_prefix(text: str) -> Optional[tuple[str, str]]:
-    """识别开头的唤醒词；返回 (唤醒词, 剩余指令文本)。支持口头前缀和多种同音误识别。"""
+def _is_wake_head_char(ch: str) -> bool:
+    if ch in ("小", "我"):
+        return True
+    seq = _pinyin_sequence(ch)
+    return bool(seq) and seq[0] == "xiao"
+
+
+def _fuzzy_wake_at(norm: str, idx: int) -> str:
+    """匹配「小 + 任意读 (X+ai) 第四声的字 + 同学/同雪/童鞋」的误识别唤醒词。
+    兼容首字同音误识（晓/笑/肖…）、“我爱同学”这类小爱误识，以及流式 ASR 末尾截断（小爱同 / 小爱）。"""
+    if idx < 0 or idx + 1 >= len(norm):
+        return ""
+    first = norm[idx]
+    ch1 = norm[idx + 1]
+    if first == "我":
+        # 离线/合成音常把“小爱同学”识别成“我爱同学”；只认完整四字，避免“我爱…”误唤醒
+        if ch1 != "爱" or norm[idx + 2:idx + 4] not in ("同学", "同雪", "童鞋"):
+            return ""
+        return norm[idx:idx + 4]
+    if first != "小" and not _is_wake_head_char(first):
+            return ""
+    if not _is_ai4_char(ch1):
+        return ""
+    tail = norm[idx + 2:]
+    for suffix in ("同学", "同雪", "童鞋"):
+        if tail.startswith(suffix):
+            return norm[idx:idx + 4]
+    if tail.startswith("同"):
+        return norm[idx:idx + 3]
+    return norm[idx:idx + 2]
+
+
+def _strip_wake_prefix(text: str, anywhere: bool = False) -> Optional[tuple[str, str]]:
+    """识别唤醒词；返回 (唤醒词, 剩余指令文本)。支持口头前缀和多种同音误识别。
+    anywhere=True 时允许唤醒词前面带有上一句 ASR 残留文本（流式未及时端点），只在末尾 96 字内查找。"""
     norm = normalize_text(text)
     if not norm:
         return None
-    best = None
-    # 固定别名 + 拼音规则：任何「小 + [X+ai 第四声] + 同学」都算唤醒（小赖/小菜/小艾/小爱…）
-    candidates: list[tuple[str, int]] = []
-    for alias in WAKE_ALIASES:
-        candidates.append((alias, 0))
-    for idx in range(0, min(4, max(0, len(norm) - 4) + 1)):
-        if norm[idx:idx + 1] != "小":
-            continue
-        candidates.append(("", idx))
-    for alias, idx in candidates:
-        if alias:
-            pos = norm.find(alias, idx)
-            if pos < 0:
+    if anywhere and len(norm) > 96:
+        norm = norm[-96:]
+
+    def prefix_ok(prefix: str) -> bool:
+        if anywhere:
+            return True
+        return len(prefix) <= 4 and all(ch in _WAKE_PREFIX_FILLERS for ch in prefix)
+
+    raw_hits: list[tuple[int, str]] = []
+    if anywhere:
+        for alias in WAKE_ALIASES:
+            start = 0
+            while True:
+                pos = norm.find(alias, start)
+                if pos < 0:
+                    break
+                if prefix_ok(norm[:pos]):
+                    raw_hits.append((pos, alias))
+                start = pos + 1
+        for idx, ch in enumerate(norm):
+            if not _is_wake_head_char(ch):
                 continue
-            hit = alias
-        else:
-            pos = idx
             hit = _fuzzy_wake_at(norm, idx)
-            if not hit:
+            if hit and prefix_ok(norm[:idx]):
+                raw_hits.append((idx, hit))
+    else:
+        for alias in WAKE_ALIASES:
+            pos = norm.find(alias, 0, 6)
+            if pos >= 0 and prefix_ok(norm[:pos]):
+                raw_hits.append((pos, alias))
+        for idx in range(0, min(5, max(0, len(norm) - 2) + 1)):
+            if not _is_wake_head_char(norm[idx]):
                 continue
-        prefix = norm[:pos]
-        if len(prefix) > 4:
-            continue
-        if prefix and any(ch not in _WAKE_PREFIX_FILLERS for ch in prefix):
-            continue
-        if best is None or len(hit) > len(best[0]):
-            best = (hit, norm[pos + len(hit):])
-    return best
+            hit = _fuzzy_wake_at(norm, idx)
+            if hit and prefix_ok(norm[:idx]):
+                raw_hits.append((idx, hit))
+
+    best: Optional[tuple[int, str, str]] = None
+    for pos, hit in raw_hits:
+        # 最长唤醒词优先；同长度取靠后的出现位置（通常才是刚说出的唤醒词）
+        if best is None or (len(hit), pos) >= (len(best[1]), best[0]):
+            best = (pos, hit, norm[pos + len(hit):])
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _fuzzy_action_by_pinyin(core: str) -> Optional[str]:
+    """唤醒词之后的指令做无声调拼音匹配，容忍 ASR 少最后一字/同音错字。"""
+    cs = _pinyin_sequence(core)
+    if not cs or len(cs) < 2:
+        return None
+    best: Optional[tuple[int, str]] = None
+    for action, phrases in _ASSISTANT_EXACT_ACTIONS:
+        for phrase in phrases:
+            ps = _pinyin_sequence(phrase)
+            if not ps or len(ps) < 2:
+                continue
+            score = 0
+            if cs == ps:
+                score = 100 + len(ps)
+            elif len(cs) < len(ps) and len(ps) - len(cs) <= 1 and len(cs) >= 3 and cs == ps[:len(cs)]:
+                # 末尾截断：提示意(ti shi yi) → 提示一下(ti shi yi xia)；重新开 → 重新开始
+                score = 80 + len(cs)
+            if not score and len(cs) == len(ps) == 2 and cs[1] == ps[1]:
+                sim = SequenceMatcher(None, "".join(cs), "".join(ps)).ratio()
+                if sim >= 0.62:
+                    score = int(sim * 60)
+            if score and (best is None or score > best[0]):
+                best = (score, action)
+    return best[1] if best else None
 
 
 def _parse_assistant_action(rest: str) -> Optional[dict]:
@@ -185,6 +273,8 @@ def _parse_assistant_action(rest: str) -> Optional[dict]:
         r"^(?:从|由)(.+)(?:开始讲起|开始讲|开始说|开始背|开始背起|开始|讲起|说起|背起)$",
         r"^(?:从)(.+?)(?:那里|那儿|这里|这儿)(?:开始|讲起|说起|背起)?$",
         r"^(?:跳转到|跳到|转到|回到|定位到|翻到|去)(.+?)(?:那里|那儿|这里|这儿)?$",
+        # 流式 ASR 有时会吞掉末尾“开始”：小爱同学，从第五段 → 直接按序号定位
+        r"^(?:从|由)(第[0-9零一二两三四五六七八九十百]+个?(?:句|段|部分|节|条|页|章))$",
     )
     for pat in patterns:
         m = re.match(pat, core)
@@ -195,6 +285,9 @@ def _parse_assistant_action(rest: str) -> Optional[dict]:
         if not query or query in ("头", "开头", "开始"):
             return {"action": "restart_all"}
         return {"action": "seek", "query": query}
+    fuzzy_action = _fuzzy_action_by_pinyin(core)
+    if fuzzy_action:
+        return {"action": fuzzy_action}
     return None
 
 
@@ -218,9 +311,10 @@ def _parse_armed_command(text: str) -> Optional[dict]:
     return None
 
 
-def detect_wake_command(text: str, allow_bare: bool = False) -> Optional[dict]:
-    """识别带唤醒词“小爱同学”的语音指令；没有唤醒词或没有匹配到动作时返回 None。"""
-    stripped = _strip_wake_prefix(text)
+def detect_wake_command(text: str, allow_bare: bool = False, anywhere: bool = False) -> Optional[dict]:
+    """识别带唤醒词“小爱同学”的语音指令；没有唤醒词或没有匹配到动作时返回 None。
+    anywhere=True 支持从带上一句残留的流式文本中定位唤醒词。"""
+    stripped = _strip_wake_prefix(text, anywhere=anywhere)
     if not stripped:
         return None
     wake, rest = stripped
@@ -496,6 +590,7 @@ class CoachSession:
                 self.config["threshold"] = RECITE_DEFAULT_THRESHOLD
         self._last_lookahead_key: Optional[tuple] = None
         self._decoder_hotwords_cache: Optional[str] = None
+        self._last_wake_probe: str = ""
         self._primary_conf_cache: tuple[str, bool] = ("", False)
 
         self.events: deque[dict] = deque(maxlen=40)
@@ -653,11 +748,12 @@ class CoachSession:
         mode = str(self.config.get("scene_mode") or "speech")
         return mode if mode in SCENE_MODES else "speech"
 
-    def _detect_wake(self, text: str, allow_bare: bool = False) -> Optional[dict]:
-        """语音唤醒（小爱同学）仅在背诵模式生效，演讲/答辩模式不响应唤醒词。"""
+    def _detect_wake(self, text: str, allow_bare: bool = False, anywhere: bool = False) -> Optional[dict]:
+        """语音唤醒（小爱同学）仅在背诵模式生效，演讲/答辩模式不响应唤醒词。
+        anywhere=True 可从流式 ASR 残留的前文里定位唤醒词，避免上一句未端点时唤醒词不在开头。"""
         if self._scene_mode() != "recite":
             return None
-        return detect_wake_command(text, allow_bare=allow_bare)
+        return detect_wake_command(text, allow_bare=allow_bare, anywhere=anywhere)
 
     async def set_config(self, data: dict) -> None:
         prev_voice = self.config.get("voice")
@@ -677,7 +773,11 @@ class CoachSession:
             self.cue_whisper_count = 0
             self.whispered_in_excursion = False
             self.partial = ""
-            if hasattr(self, "_reset_utt_buffers"):
+            # 场景切换会改变解码热词（背诵模式额外带唤醒词/指令偏置），必须重建流
+            self._decoder_hotwords_cache = None
+            if hasattr(self, "_reset_audio_pipeline"):
+                self._reset_audio_pipeline(keep_pos=True)
+            elif hasattr(self, "_reset_utt_buffers"):
                 self._reset_utt_buffers(reset_stream=True)
         if (self.config.get("voice") != prev_voice or self.config.get("speed") != prev_speed):
             self._last_lookahead_key = None
@@ -1037,10 +1137,24 @@ class CoachSession:
             return self._decoder_hotwords_cache
         encoded = ""
         try:
-            if (self.hotwords is not None and getattr(settings, "asr_hotwords_decode", True)
-                    and callable(getattr(self.engine, "encode_hotwords", None))):
-                phrases = self.hotwords.decoder_terms(56)
-                encoded = self.engine.encode_hotwords(phrases, self.asr_lang) or ""
+            if getattr(settings, "asr_hotwords_decode", True) and callable(getattr(self.engine, "encode_hotwords", None)):
+                base_phrases = list(self.hotwords.decoder_terms(56)) if self.hotwords is not None else []
+                phrases: list[str] = []
+                seen: set[str] = set()
+                if self._scene_mode() == "recite":
+                    # 背诵模式给唤醒词与常用指令留出优先偏置位，降低流式 ASR 把指令吞字的概率
+                    for term in WAKE_DECODER_TERMS:
+                        if term not in seen:
+                            seen.add(term)
+                            phrases.append(term)
+                budget = 56
+                for term in base_phrases:
+                    if len(phrases) >= budget:
+                        break
+                    if term not in seen:
+                        seen.add(term)
+                        phrases.append(term)
+                encoded = self.engine.encode_hotwords(phrases[:budget], self.asr_lang) or ""
         except Exception:
             encoded = ""
         self._decoder_hotwords_cache = encoded
@@ -1308,7 +1422,18 @@ class CoachSession:
             self.stats["asr_ms"] = self.stats["asr_ms"][-200:]
 
         if standby_listening:
-            # 待机监听只跑识别与唤醒词，不记进度、不计声纹、不触发卡顿或耳语
+            # 待机监听只跑识别与唤醒词，不记进度、不计声纹、不触发卡顿或耳语。
+            # 仍需累积本句音频，端点时交给离线 Paraformer 二次识别，避免流式吞字导致「继续/暂停」听不出来。
+            accepted = res.get("accepted") or []
+            for chunk in accepted:
+                if chunk is None or not len(chunk):
+                    continue
+                self._utt_audio.append(chunk)
+                self._utt_audio_len += int(chunk.size)
+                if self._utt_audio_len > 16000 * 20:
+                    while self._utt_audio and self._utt_audio_len > 16000 * 15:
+                        old = self._utt_audio.pop(0)
+                        self._utt_audio_len -= int(old.size)
             await self._on_asr_update(res.get("text", ""), bool(res.get("endpoint")), now, alt_text=res.get("alt_text", ""))
             return
 
@@ -1438,6 +1563,7 @@ class CoachSession:
         self._last_applied_partial_norm = ""
         self._ensemble_source = "primary"
         self._primary_conf_cache = ("", False)
+        self._last_wake_probe = ""
         if reset_stream and not self.closed:
             self._engine_reset_stream()
 
@@ -1498,25 +1624,42 @@ class CoachSession:
         })
         await self.send_state()
 
-    async def _refine_utterance(self, streaming_text: str) -> str:
-        """端点两遍识别：离线 Paraformer 重解当前句，再按稿本匹配度择优融合。"""
+    async def _offline_refined_text(self, streaming_text: str) -> str:
+        """端点离线 Paraformer 重解当前句，返回原始二次识别文本（不做稿本筛选，唤醒指令优先使用）。"""
         text = (streaming_text or "").strip()
         if not settings.asr_second_pass or not text:
-            return text
+            return ""
         info = getattr(self.engine, "info", None)
         if not (info is not None and getattr(info, "final_ready", False)):
-            return text
+            return ""
         if not self._utt_audio or not hasattr(self.engine, "refine"):
-            return text
+            return ""
         try:
             audio = np.concatenate(self._utt_audio)
+            # 去掉首尾静音再送离线模型：端点等待的尾部静音/上一句残留会影响 Paraformer，trim 后更稳定
+            frame = 320  # 20ms @16k
+            if audio.size >= frame * 4:
+                rms = np.sqrt(np.mean(audio[: (audio.size // frame) * frame].reshape(-1, frame) ** 2, axis=1))
+                peak = float(np.max(rms)) if rms.size else 0.0
+                if peak > 0.004:
+                    thresh = max(0.0025, min(0.02, peak * 0.06))
+                    voiced = np.where(rms >= thresh)[0]
+                    if voiced.size:
+                        start = max(0, int(voiced[0]) * frame - frame * 2)
+                        end = min(audio.size, (int(voiced[-1]) + 1) * frame + frame * 5)
+                        audio = audio[start:end]
             try:
                 refined = await asyncio.to_thread(self.engine.refine, audio, text, lang=self.asr_lang)
             except TypeError:
                 refined = await asyncio.to_thread(self.engine.refine, audio, text)
-            refined = (refined or "").strip()
+            return (refined or "").strip()
         except Exception:
-            return text
+            return ""
+
+    def _choose_refined_text(self, streaming_text: str, refined: str) -> str:
+        """按稿本匹配度决定是否用离线二次结果替换流式结果（普通稿件内容路径）。"""
+        text = (streaming_text or "").strip()
+        refined = (refined or "").strip()
         if not refined or refined == text:
             return text
         ns, nr = normalize_text(text), normalize_text(refined)
@@ -1534,25 +1677,42 @@ class CoachSession:
             return refined
         return text
 
+    async def _refine_utterance(self, streaming_text: str) -> str:
+        """端点两遍识别：离线 Paraformer 重解当前句，再按稿本匹配度择优融合。"""
+        refined = await self._offline_refined_text(streaming_text)
+        return self._choose_refined_text(streaming_text, refined)
+
+    async def _try_voice_assistant(self, text: str, allow_bare: bool, now: float, anywhere: bool = False) -> bool:
+        """先查唤醒指令，再查已唤醒窗口内的跟随指令；命中即执行并返回 True。"""
+        text = (text or "").strip()
+        if not text:
+            return False
+        wake_cmd = self._detect_wake(text, allow_bare=allow_bare, anywhere=anywhere)
+        if wake_cmd:
+            await self._handle_voice_command(wake_cmd, text)
+            return True
+        if now < self.wake_armed_until:
+            armed = _parse_armed_command(text)
+            if armed:
+                self.wake_armed_until = 0.0
+                await self._handle_voice_command(armed, text)
+                return True
+        return False
+
     async def _finalize_utterance(self, streaming_text: str) -> None:
-        final_text = await self._refine_utterance(streaming_text)
+        streaming_text = (streaming_text or "").strip()
+        refined_raw = await self._offline_refined_text(streaming_text)
+        # 唤醒指令必须在稿本匹配筛选与热词纠错之前判断：
+        # 流式 14M 模型常吞掉指令末尾（提示意/重新开/从第五段），离线 Paraformer 的完整结果才是可靠输入。
+        for candidate in (refined_raw, streaming_text):
+            if candidate and await self._try_voice_assistant(candidate, allow_bare=True, now=self._now(), anywhere=True):
+                self.partial = ""
+                self._reset_utt_buffers(reset_stream=True)
+                return
+        final_text = self._choose_refined_text(streaming_text, refined_raw)
         final_text, _ = self._apply_hotwords(final_text, self.aligner.pos)
         self.partial = ""
         if final_text:
-            wake_cmd = self._detect_wake(final_text, allow_bare=True)
-            if wake_cmd:
-                if str(wake_cmd.get("action") or "") == "wake":
-                    self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
-                await self._handle_voice_command(wake_cmd, final_text)
-                self._reset_utt_buffers(reset_stream=True)
-                return
-            if self._now() < self.wake_armed_until:
-                armed = _parse_armed_command(final_text)
-                if armed:
-                    self.wake_armed_until = 0.0
-                    await self._handle_voice_command(armed, final_text)
-                    self._reset_utt_buffers(reset_stream=True)
-                    return
             cmd = detect_voice_command(final_text)
             if cmd:
                 await self._handle_voice_command(cmd, final_text)
@@ -1573,36 +1733,43 @@ class CoachSession:
 
     async def _on_asr_update(self, text: str, endpoint: bool, now: float, alt_text: str = "") -> None:
         raw_text = (text or "").strip()
+        alt_raw = (alt_text or "").strip()
+        prev_partial = self.partial
         if self.paused and self.voice_standby:
-            if raw_text:
-                wake_cmd = self._detect_wake(raw_text, allow_bare=bool(endpoint))
-                if wake_cmd:
-                    await self._handle_voice_command(wake_cmd, raw_text)
-                    return
-                if now < self.wake_armed_until:
-                    armed = _parse_armed_command(raw_text)
-                    if armed:
-                        self.wake_armed_until = 0.0
-                        await self._handle_voice_command(armed, raw_text)
+            # 待机时流式仍可能吞字：端点用离线二次识别结果再查一次唤醒/指令
+            stream_text = raw_text or prev_partial
+            if endpoint:
+                refined = await self._offline_refined_text(stream_text)
+                for candidate in (refined, stream_text, alt_raw):
+                    if candidate and await self._try_voice_assistant(candidate, allow_bare=True, now=now, anywhere=True):
                         return
+            else:
+                probe = raw_text + "\x1f" + alt_raw
+                if probe != getattr(self, "_last_wake_probe", ""):
+                    self._last_wake_probe = probe
+                    for candidate in (raw_text, alt_raw):
+                        if candidate and await self._try_voice_assistant(candidate, allow_bare=False, now=now, anywhere=True):
+                            return
             if endpoint:
                 self.partial = ""
                 self._reset_utt_buffers(reset_stream=True)
             return
-        text = self._select_ensemble(raw_text, (alt_text or "").strip())
+
+        # 先对原始流式结果查唤醒：必须在热词纠错/稿本双引擎择优之前，
+        # 且允许唤醒词前面带上一句未端点的残留文本（anywhere=True）。
+        probe = raw_text + "\x1f" + alt_raw
+        if probe != getattr(self, "_last_wake_probe", ""):
+            self._last_wake_probe = probe
+            for candidate in (raw_text, alt_raw):
+                if candidate and await self._try_voice_assistant(candidate, allow_bare=False, now=now, anywhere=True):
+                    return
+
+        text = self._select_ensemble(raw_text, alt_raw)
         changed = text != self.partial
 
         if changed and text:
-            wake_cmd = self._detect_wake(text)
-            if wake_cmd:
-                await self._handle_voice_command(wake_cmd, text)
+            if await self._try_voice_assistant(text, allow_bare=False, now=now, anywhere=True):
                 return
-            if now < self.wake_armed_until:
-                armed = _parse_armed_command(text)
-                if armed:
-                    self.wake_armed_until = 0.0
-                    await self._handle_voice_command(armed, text)
-                    return
             cmd = detect_voice_command(text)
             if cmd:
                 await self._handle_voice_command(cmd, text)
@@ -1624,8 +1791,9 @@ class CoachSession:
             # 空结果：不推进，也不重置任何计时
 
         if endpoint:
-            # 先把当前端点的完整识别结果复核、提交，再重置流
-            final_text = text or self.partial
+            # 先把当前端点的完整识别结果复核、提交，再重置流；
+            # 若引擎在端点帧返回空文本，仍要用端点前保留的 partial 做二次识别，不能把它清掉。
+            final_text = text or prev_partial
             await self._finalize_utterance(final_text)
 
     async def sim_text(self, text: str, final: bool = True) -> None:
@@ -1639,10 +1807,8 @@ class CoachSession:
             text = (text or "").strip()
             if not text:
                 return
-            wake_cmd = self._detect_wake(text, allow_bare=True)
+            wake_cmd = self._detect_wake(text, allow_bare=True, anywhere=True)
             if wake_cmd:
-                if str(wake_cmd.get("action") or "") == "wake":
-                    self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
                 await self._handle_voice_command(wake_cmd, text)
                 return
             if self._now() < self.wake_armed_until:
@@ -1655,10 +1821,8 @@ class CoachSession:
         text = (text or "").strip()
         if not text:
             return
-        wake_cmd = self._detect_wake(text, allow_bare=True)
+        wake_cmd = self._detect_wake(text, allow_bare=True, anywhere=True)
         if wake_cmd:
-            if str(wake_cmd.get("action") or "") == "wake":
-                self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
             await self._handle_voice_command(wake_cmd, text)
             return
         if now < self.wake_armed_until:

@@ -25,7 +25,7 @@ def _fake_response(payload: dict) -> mock.MagicMock:
 def _valid_health() -> dict:
     return {
         "ok": True,
-        "version": "1.6.4",
+        "version": "1.6.5",
         "models": {"asr": {"ready": True}, "tts": {"available": True}},
     }
 
@@ -151,7 +151,7 @@ def test_load_dotenv_file(tmp_path: Path, monkeypatch):
 def test_probe_health_accepts_earwhisper_payload():
     with mock.patch("desktop.runtime.urlopen", return_value=_fake_response(_valid_health())):
         payload = runtime.probe_health(8000, timeout=0.2)
-    assert payload is not None and payload["version"] == "1.6.4"
+    assert payload is not None and payload["version"] == "1.6.5"
 
 
 def test_probe_health_rejects_other_service_payload():

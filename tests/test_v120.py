@@ -326,6 +326,112 @@ def test_recite_fuzzy_wake_words_cover_ai4_variants():
     assert detect_wake_command("小赖同学，开始背诵")["action"] == "resume"
 
 
+def test_wake_asr_truncation_homophones_and_anywhere_prefix():
+    from backend.session import detect_wake_command
+
+    # 流式 14M 模型常见吞字/同音误识：能直接识别，不必等离线二次识别
+    assert detect_wake_command("小爱同学暂停")["action"] == "pause"
+    assert detect_wake_command("小爱同学提示意")["action"] == "hint"
+    assert detect_wake_command("小爱同学重新开")["action"] == "restart_all"
+    truncated_seek = detect_wake_command("小爱同学从第五段")
+    assert truncated_seek["action"] == "seek" and truncated_seek["query"] == "第五段"
+    assert detect_wake_command("小艾同学曾庭")["action"] == "pause"  # ceng-ting ≈ zan-ting
+    assert detect_wake_command("我爱同学暂停")["action"] == "pause"  # 小爱 → 我爱 的离线误识
+    assert detect_wake_command("晓爱同学继续")["action"] == "resume"  # 首字同音
+
+    # 上一句 ASR 残留未端点时，唤醒词不在开头也要能找到
+    anywhere = detect_wake_command("前面已经读了一大段话没有停顿小爱同学继续", anywhere=True)
+    assert anywhere is not None and anywhere["action"] == "resume"
+    assert detect_wake_command("前面已经读了一大段话小爱同学继续") is None
+
+    # 已唤醒后的近音跟随指令
+    from backend.session import _parse_armed_command
+
+    armed = _parse_armed_command("从第五段")
+    assert armed is not None and armed["action"] == "seek" and armed["query"] == "第五段"
+
+
+def test_wake_raw_check_runs_before_hotword_and_hotwords_bias_wake_terms(harness_factory):
+    async def scene():
+        captured = {}
+
+        class _HotwordEngine:
+            def encode_hotwords(self, phrases, lang="zh"):
+                captured["phrases"] = list(phrases)
+                return "hw"
+
+        h = harness_factory(config={"scene_mode": "recite", "threshold": 1.5, "repeat_limit": 1})
+        s = h.session
+        s.engine = _HotwordEngine()
+        s._decoder_hotwords_cache = None
+        encoded = s._decoder_hotwords()
+        assert encoded == "hw" and "小爱同学" in captured.get("phrases", [])
+        # 在 start() 前换回轻量替身，避免假引擎影响启动
+        from conftest import DummyEngine
+
+        s.engine = DummyEngine()
+        s._decoder_hotwords_cache = None
+        await s.start()
+        # 热词纠错若把“小爱”改坏，也不能影响原始流式结果的唤醒判断
+        s._apply_hotwords = lambda text, pos=None: ("自然规律与客观规律", True)
+        await s._on_asr_update("前面读了一大段小艾同学曾庭", False, s._now())
+        assert s.paused is True and s.voice_standby is True
+
+    run(scene())
+
+
+def test_wake_endpoint_offline_refine_and_standby_paths(harness_factory):
+    import numpy as np
+
+    async def scene():
+        # 1) 激活状态端点：流式“小爱同学曾”无法解析，离线二次识别出“暂停”，必须绕过稿本匹配筛选命中
+        h = harness_factory(config={"scene_mode": "recite", "threshold": 1.5, "repeat_limit": 1})
+        s = h.session
+        await s.start()
+        s._utt_audio = [np.full(1280, 0.05, dtype=np.float32)]
+        refined_calls = []
+
+        async def fake_refine(text):
+            refined_calls.append(text)
+            return "小爱同学暂停"
+
+        s._offline_refined_text = fake_refine
+        await s._finalize_utterance("小爱同学曾")
+        assert refined_calls == ["小爱同学曾"]
+        assert s.paused is True and s.voice_standby is True
+
+        # 2) 语音待机端点：流式吞字时同样用离线二次识别恢复“继续”
+        async def fake_refine_standby(text):
+            return "小爱同学继续"
+
+        s._offline_refined_text = fake_refine_standby
+        s._utt_audio = [np.full(1280, 0.05, dtype=np.float32)]
+        await s._on_asr_update("小爱同学曾", True, s._now())
+        assert s.paused is False and s.voice_standby is False
+
+        # 3) 待机 feed_audio 必须先把音频累积进 _utt_audio，端点离线复核才有音频可用
+        await s.pause()
+        assert s.paused is True and s.voice_standby is True
+        seen_audio = []
+
+        def fake_process(samples, now):
+            return {"text": "小爱同学曾", "alt_text": "", "endpoint": True,
+                    "accepted": [np.full(640, 0.05, dtype=np.float32)],
+                    "speaker_event": None, "similarity": None, "voiced": True, "action": "pass"}
+
+        async def fake_refine_feed(text):
+            seen_audio.append(len(s._utt_audio))
+            return "小爱同学继续"
+
+        s._process_audio_sync = fake_process
+        s._offline_refined_text = fake_refine_feed
+        await s.feed_audio(b"\x00\x00" * 640)
+        assert seen_audio and seen_audio[0] >= 1
+        assert s.paused is False and s.voice_standby is False
+
+    run(scene())
+
+
 def test_speaker_gate_can_auto_enroll_without_script_match():
     import numpy as np
     from backend.speaker import SpeakerGate

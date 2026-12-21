@@ -38,14 +38,44 @@ function Open-BrowserLater([string]$url) {
   } -ArgumentList $url | Out-Null
 }
 
+function Test-PortListening([int]$p) {
+  $conn = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  return [bool]$conn
+}
+
+# 读取当前代码版本，用于识别端口上是否还挂着升级前的旧版后端
+$localVersion = ''
+$cfgPath = Join-Path $Root 'backend\config.py'
+if (Test-Path -LiteralPath $cfgPath) {
+  $m = Select-String -LiteralPath $cfgPath -Pattern '^\s*version:\s*str\s*=\s*"([^"]+)"' | Select-Object -First 1
+  if ($m) { $localVersion = $m.Matches[0].Groups[1].Value }
+}
+
 # ---------- 1. 服务是否已经在运行 ----------
 try {
   $h = Invoke-RestMethod -Uri "$base/api/health" -TimeoutSec 1
   # 只有确认是耳语提词本体的服务才视为“已在运行”，避免把占用同端口的其他项目误认成自己
   if ($h.ok -and $h.version -and $h.models -and $h.models.asr) {
-    Write-Host "耳语提词已在运行：$base" -ForegroundColor Green
-    if (-not $NoBrowser) { Start-Process $base }
-    exit 0
+    $runningVersion = [string]$h.version
+    if ($localVersion -and $runningVersion -ne $localVersion) {
+      $owner = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+      $pidText = if ($owner) { "（PID=$($owner.OwningProcess)）" } else { "" }
+      Write-Host "检测到端口 $Port 上运行的是旧版 EarWhisper v$runningVersion$pidText，当前代码为 v$localVersion。" -ForegroundColor Yellow
+      Write-Host "已忽略旧服务，将自动换一个端口启动新版本；想继续用 $Port 请先关闭旧后端窗口/进程。" -ForegroundColor Yellow
+      $picked = $false
+      for ($p = $Port + 1; $p -le [Math]::Min($Port + 30, 65535); $p++) {
+        if (-not (Test-PortListening $p)) { $Port = $p; $base = "http://127.0.0.1:$Port"; $picked = $true; break }
+      }
+      if (-not $picked) {
+        Write-Host '附近端口均被占用，请用 -Port 指定其他端口。' -ForegroundColor Red
+        exit 1
+      }
+      Write-Host "新版本将使用：$base" -ForegroundColor Green
+    } else {
+      Write-Host "耳语提词已在运行：$base（v$runningVersion）" -ForegroundColor Green
+      if (-not $NoBrowser) { Start-Process $base }
+      exit 0
+    }
   }
 } catch {}
 
