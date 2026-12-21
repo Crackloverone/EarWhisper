@@ -24,6 +24,7 @@
 ### 3. 验证与版本
 
 - `tests/test_desktop_native.py` 10 项通过，全量测试 **113 passed**；源码启动界面截图与真实演示会话截图均确认三栏布局、文案与交互状态正常。
+- 打包 exe 已重新生成并独立启动自检：`version=1.4.2`（367.1 MB，不含模型），演示会话注入首句后正常收到耳语并截图验证；右侧信息栈支持滚动查看全部卡片。
 - 后端 `backend/config.py`、`frontend/package.json`、`frontend/package-lock.json` 版本号统一更新为 `1.4.2`；`README_SETUP.md` 对应版本同步更新。
 
 ---
