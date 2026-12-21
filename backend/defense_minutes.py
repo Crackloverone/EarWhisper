@@ -138,7 +138,13 @@ def _normalize_llm_obj(obj: dict) -> dict:
     }
 
 
-def build_prompt(segments: list[dict], script_text: str, terms: list[str]) -> str:
+TRANSCRIPT_CHAR_LIMIT = 12000
+SCRIPT_CHAR_LIMIT = 6000
+CHUNK_TRANSCRIPT_LIMIT = 9000
+
+
+def _render_transcript(segments: list[dict]) -> str:
+    """把转写分段渲染成带时间戳/说话人的文本（保留原始顺序）。"""
     lines = []
     for seg in segments:
         text = (seg.get("text") or "").strip()
@@ -147,8 +153,12 @@ def build_prompt(segments: list[dict], script_text: str, terms: list[str]) -> st
         label = seg.get("speaker_label") or _role_label(seg.get("role") or "unknown")
         role = _role_label(seg.get("role") or "unknown")
         lines.append(f"[{_fmt_ms(seg.get('start_ms'))}][{label}·{role}] {text}")
-    transcript = "\n".join(lines)[:12000] or "（无可用转写）"
-    script = (script_text or "（未提供答辩稿）").strip()[:6000]
+    return "\n".join(lines)
+
+
+def build_prompt(segments: list[dict], script_text: str, terms: list[str], *, transcript_limit: int = TRANSCRIPT_CHAR_LIMIT) -> str:
+    transcript = _render_transcript(segments)[:transcript_limit] or "（无可用转写）"
+    script = (script_text or "（未提供答辩稿）").strip()[:SCRIPT_CHAR_LIMIT]
     term_text = "、".join([t for t in (terms or []) if t][:120]) or "（未提供术语库）"
     return (
         "【答辩稿（参考主题与术语）】\n" + script + "\n\n"
@@ -156,6 +166,57 @@ def build_prompt(segments: list[dict], script_text: str, terms: list[str]) -> st
         "【答辩现场原始转写】\n" + transcript + "\n\n"
         "请输出严格符合要求的 JSON 答辩纪要："
     )
+
+
+def split_segments_for_chunks(segments: list[dict], limit: int = CHUNK_TRANSCRIPT_LIMIT) -> list[list[dict]]:
+    """长转写按渲染后字符数切块（长答辩可能超过单次 prompt 上限，避免后半段被直接截断）。"""
+    chunks: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_len = 0
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        line_len = len(text) + 32
+        if cur and cur_len + line_len > limit:
+            chunks.append(cur)
+            cur = []
+            cur_len = 0
+        cur.append(seg)
+        cur_len += line_len
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _dedupe_append(base: list, extra: list, cap: int) -> list:
+    seen = {json.dumps(x, ensure_ascii=False, sort_keys=True) for x in base}
+    for item in extra:
+        key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        base.append(item)
+        if len(base) >= cap:
+            break
+    return base
+
+
+def _merge_chunk_results(parts: list[dict]) -> dict:
+    merged = {"summary": "", "corrections": [], "presentation": [], "questions": [],
+              "suggestions": [], "todos": []}
+    summaries: list[str] = []
+    for idx, part in enumerate(parts, 1):
+        summary = (part.get("summary") or "").strip()
+        if summary and summary not in summaries:
+            summaries.append(summary if len(parts) == 1 else f"【第 {idx} 段】{summary}")
+        _dedupe_append(merged["corrections"], part.get("corrections") or [], 60)
+        _dedupe_append(merged["presentation"], part.get("presentation") or [], 40)
+        _dedupe_append(merged["questions"], part.get("questions") or [], 80)
+        _dedupe_append(merged["suggestions"], part.get("suggestions") or [], 40)
+        _dedupe_append(merged["todos"], part.get("todos") or [], 40)
+    merged["summary"] = "\n".join(summaries)[:4000]
+    return merged
 
 
 def save_minutes(run_id: str, payload: dict) -> dict:
@@ -184,7 +245,8 @@ async def generate_minutes(offline, llm, run_id: str, script_text: str = "", *, 
     title = session.get("title") or "答辩"
     if not force:
         cached = load_minutes(run_id)
-        if cached and cached.get("status") == "ok" and cached.get("llm_used"):
+        if cached and cached.get("status") == "ok" and (cached.get("llm_used") or llm is None):
+            # 大模型生成的纪要直接复用；纯规则版纪要在之后仍没有大模型时也复用
             out = dict(cached)
             out["reused"] = True
             return out
@@ -206,20 +268,54 @@ async def generate_minutes(offline, llm, run_id: str, script_text: str = "", *, 
     }
     if llm is not None:
         try:
-            prompt = build_prompt(segments, script_text, terms)
-            raw, model, provider = await llm.complete(SYSTEM_PROMPT, prompt, timeout_s=90.0,
-                                                       temperature=0.1, max_tokens=1600)
-            obj = _extract_json(raw)
-            if obj is not None:
-                norm = _normalize_llm_obj(obj)
-                payload.update(norm)
-                payload["llm_used"] = True
-                payload["provider"] = provider
-                payload["model"] = model
-                payload["algorithm"] = "llm_correction_with_script_and_terms"
+            chunks = split_segments_for_chunks(segments)
+            if len(chunks) <= 1:
+                # 常规长度：单次调用（与原有行为一致）
+                prompt = build_prompt(segments, script_text, terms)
+                raw, model, provider = await llm.complete(SYSTEM_PROMPT, prompt, timeout_s=90.0,
+                                                           temperature=0.1, max_tokens=1600)
+                obj = _extract_json(raw)
+                if obj is not None:
+                    norm = _normalize_llm_obj(obj)
+                    payload.update(norm)
+                    payload["llm_used"] = True
+                    payload["provider"] = provider
+                    payload["model"] = model
+                    payload["algorithm"] = "llm_correction_with_script_and_terms"
+                else:
+                    payload["error"] = "大模型返回内容不是合法 JSON，已使用确定性规则整理"
+                    payload["algorithm"] = "deterministic_fallback"
             else:
-                payload["error"] = "大模型返回内容不是合法 JSON，已使用确定性规则整理"
-                payload["algorithm"] = "deterministic_fallback"
+                # 长答辩：分块 map-reduce，逐块生成结构化纪要后按字段合并去重，避免超出单次 prompt 被截断
+                parts: list[dict] = []
+                errors: list[str] = []
+                provider = model = ""
+                for idx, chunk in enumerate(chunks, 1):
+                    try:
+                        prompt = build_prompt(chunk, script_text, terms, transcript_limit=CHUNK_TRANSCRIPT_LIMIT)
+                        raw, model_i, provider_i = await llm.complete(SYSTEM_PROMPT, prompt, timeout_s=90.0,
+                                                                       temperature=0.1, max_tokens=1600)
+                        obj = _extract_json(raw)
+                        if obj is None:
+                            errors.append(f"第 {idx} 块返回不是合法 JSON")
+                            continue
+                        parts.append(_normalize_llm_obj(obj))
+                        if not provider:
+                            provider, model = provider_i, model_i
+                    except Exception as exc:
+                        errors.append(f"第 {idx} 块失败：{type(exc).__name__}: {exc}")
+                if parts:
+                    payload.update(_merge_chunk_results(parts))
+                    payload["llm_used"] = True
+                    payload["provider"] = provider
+                    payload["model"] = model
+                    payload["chunks"] = len(chunks)
+                    payload["algorithm"] = "llm_chunked_correction_with_script_and_terms"
+                    if errors:
+                        payload["error"] = "部分分块大模型校正失败，已合并其余分块结果：" + "；".join(errors)
+                else:
+                    payload["error"] = "大模型分块校正全部失败：" + "；".join(errors)
+                    payload["algorithm"] = "deterministic_fallback"
         except Exception as exc:
             payload["error"] = f"大模型校正失败：{type(exc).__name__}: {exc}"
             payload["algorithm"] = "deterministic_fallback"

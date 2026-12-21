@@ -109,6 +109,12 @@ class Settings:
         "EAR_ASR_FINAL_DIR",
         str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-paraformer-zh-small-2024-03-09"),
     )))
+    # 英文第二遍离线复核（可选）：Sherpa-ONNX Whisper-tiny.en，缺失时自动跳过，不影响英文流式识别
+    asr_final_en_dir: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_ASR_FINAL_EN_DIR",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-whisper-tiny.en"),
+    )))
+    asr_final_en_threads: int = field(default_factory=lambda: max(1, _env_int("EAR_ASR_FINAL_EN_THREADS", 2)))
     # 双语语音识别：英文/中英混合稿本自动切换到本地双语流式模型
     asr_bilingual_enabled: bool = field(default_factory=lambda: os.getenv("EAR_ASR_BILINGUAL_ENABLED", "1") not in ("0", "false", "False"))
     asr_bilingual_threads: int = field(default_factory=lambda: _env_int("EAR_ASR_BILINGUAL_THREADS", 2))

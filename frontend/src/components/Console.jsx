@@ -1197,6 +1197,17 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     )
   }, [cancelCountdown, notify, updateConfig])
 
+  // B 键三模式循环，与桌面端 switch_scene 逻辑保持一致：
+  // 答辩中 或 背诵进行中 → 回到演讲；演讲 → 背诵；其余（背诵未开始）→ 答辩
+  const cycleSceneMode = useCallback(() => {
+    const cur = normalizeSceneMode(configRef.current.scene_mode)
+    const active = startedRef.current && !finishedRef.current
+    let next = 'defense'
+    if (cur === 'defense' || (cur === 'recite' && active)) next = 'speech'
+    else if (cur === 'speech') next = 'recite'
+    switchSceneMode(next)
+  }, [switchSceneMode])
+
   // ---------- 全局快捷键 ----------
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -1248,10 +1259,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       }
       if (mod || e.altKey) return
       const curMode = normalizeSceneMode(configRef.current.scene_mode)
-      if (curMode === 'defense') {
-        if (key === ' ' || e.code === 'Space') {
-          e.preventDefault()
-          if (requesting) return
+
+      if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
+      if (key === ' ' || e.code === 'Space') {
+        e.preventDefault()
+        if (requesting) return
+        if (curMode === 'defense') {
+          // 答辩模式：空格开始答辩录制 / 结束汇报进入答辩问答环节（再按 Ctrl+Enter 才彻底结束）
           const d = defenseRef.current
           if (d.ended || d.phase !== 'presentation') return
           if (!startedRef.current || finishedRef.current) {
@@ -1261,17 +1275,6 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           }
           return
         }
-        if (key === 'd' || key === 'D') { switchSceneMode('speech'); return }
-        if (key === 'b' || key === 'B') { switchSceneMode('speech'); return }
-        if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
-        if (key === 'f' || key === 'F') { toggleFullscreen(); return }
-        return
-      }
-
-      if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
-      if (key === ' ' || e.code === 'Space') {
-        e.preventDefault()
-        if (requesting) return
         if (!startedRef.current || finishedRef.current) startSession()
         else if (pausedRef.current) resumeSession()
         else pauseSession()
@@ -1280,16 +1283,12 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       if (e.repeat) return
       if (key === 'f' || key === 'F') { toggleFullscreen(); return }
       if (key === 'm' || key === 'M') { toggleMute(); return }
-      if (key === 'b' || key === 'B') {
-        const cur = normalizeSceneMode(configRef.current.scene_mode)
-        switchSceneMode(cur === 'speech' ? 'recite' : 'speech')
-        return
-      }
+      if (key === 'b' || key === 'B') { cycleSceneMode(); return }
       if (key === 'd' || key === 'D') {
-        switchSceneMode(normalizeSceneMode(configRef.current.scene_mode) === 'defense' ? 'speech' : 'defense')
+        switchSceneMode(curMode === 'defense' ? 'speech' : 'defense')
         return
       }
-      if (normalizeSceneMode(configRef.current.scene_mode) === 'defense') return
+      // 以下按键在三种模式下通用（答辩汇报阶段同样可用：H 停顿、S 跳句、R 重讲、P 重播、←/→ 切句、[ ] 调阈值）
       if (key === '[') { adjustThreshold(-0.1); return }
       if (key === ']') { adjustThreshold(0.1); return }
 
@@ -1325,7 +1324,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     countdown, cancelCountdown, shortcutsOpen, settingsOpen, editorOpen, summaryOpen, drawer, requesting,
     startSession, pauseSession, resumeSession, finishSession, finishDefensePresentation, toggleHold,
     skipCue, restartCue, stepCue, replayWhisper, toggleMute, toggleFullscreen,
-    adjustThreshold, switchSceneMode, notify,
+    adjustThreshold, switchSceneMode, cycleSceneMode, notify,
   ])
 
   const handleUseDemo = useCallback(() => {
@@ -1783,14 +1782,14 @@ const SHORTCUT_GROUPS = [
   {
     title: '提词控制',
     items: [
-      { keys: ['空格'], label: '开始提词 / 暂停 / 继续' },
+      { keys: ['空格'], label: '开始提词 / 暂停 / 继续（答辩模式：开始录制 / 结束汇报）' },
       { keys: ['S'], label: '跳过当前句' },
       { keys: ['R'], label: '回到当前句开头重讲' },
       { keys: ['←', '→'], label: '上一句 / 下一句' },
       { keys: ['H'], label: '我自己停一下（暂停耳语，再按恢复）' },
-      { keys: ['B'], label: '切换 演讲提词 / 答辩 / 背诵 三模式' },
-      { keys: ['D'], label: '进入 / 退出答辩模式' },
-      { keys: ['Ctrl/⌘', 'Enter'], label: '结束本次提词并查看总结' },
+      { keys: ['B'], label: '三模式循环：演讲 → 背诵 → 答辩（与桌面端一致）' },
+      { keys: ['D'], label: '快速进入 / 退出答辩模式' },
+      { keys: ['Ctrl/⌘', 'Enter'], label: '结束本次提词并查看总结（答辩模式：结束整场答辩）' },
     ],
   },
   {

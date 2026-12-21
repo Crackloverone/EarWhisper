@@ -71,16 +71,24 @@ _EN_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 
 
 def _english_lexicon() -> Optional[set[str]]:
-    """加载英文 Piper 共用的 lexicon-en-us.txt 词表，用于识别 OOV 词并按词根拆分。"""
+    """加载英文 Piper 共用的 lexicon-en-us.txt 词表，用于识别 OOV 词并按词根拆分。
+
+    未下载英文模型时并入仓库内置的常用词表兜底（至少保证生词拆分与缩写朗读不失效）。
+    """
     global _EN_LEXICON, _EN_LEXICON_FAILED
     if _EN_LEXICON is not None or _EN_LEXICON_FAILED:
         return _EN_LEXICON
     with _EN_LEXICON_LOCK:
         if _EN_LEXICON is not None or _EN_LEXICON_FAILED:
             return _EN_LEXICON
+        words: set[str] = set()
+        try:
+            from .phonetics import bundled_lexicon_words
+            words.update(bundled_lexicon_words())
+        except Exception:
+            pass
         try:
             path = Path(settings.models_dir) / "vits-piper-en_US-lessac-medium" / "lexicon.txt"
-            words: set[str] = set()
             with open(path, "r", encoding="utf-8") as fh:
                 for line in fh:
                     if not line or line.startswith("#") or " " not in line:
@@ -88,8 +96,11 @@ def _english_lexicon() -> Optional[set[str]]:
                     w = line.split(" ", 2)[0].strip().lower()
                     if w and " " not in w:
                         words.add(w)
-            _EN_LEXICON = words
         except Exception:
+            pass
+        if words:
+            _EN_LEXICON = words
+        else:
             _EN_LEXICON_FAILED = True
             _EN_LEXICON = None
     return _EN_LEXICON
@@ -134,6 +145,10 @@ def prepare_english_tts_text(text: str) -> str:
     def repl(match: re.Match) -> str:
         token = match.group(0)
         low = token.lower()
+        # 全大写技术缩写（ASR / GPU / FPS → A S R …）：即使小写拼写碰巧在常用词表里，
+        # 英文 TTS 也应逐字母读而不是当成普通单词读（如 fps 读成 "fps" 一个词）。
+        if token.isupper() and 2 <= len(token) <= 5 and all(ch.isalpha() for ch in token) and all(ch.lower() in lexicon for ch in token):
+            return " ".join(token)
         if low in lexicon:
             return token
         if low.endswith("'s") and low[:-2] in lexicon:
@@ -141,9 +156,6 @@ def prepare_english_tts_text(text: str) -> str:
         parts = _split_oov_word(low, lexicon)
         if parts:
             return " ".join(parts)
-        # 全大写技术缩写：A S R → 逐个字母读
-        if token.isupper() and 2 <= len(token) <= 5 and all(ch.lower() in lexicon for ch in token):
-            return " ".join(token)
         return token
 
     return _EN_WORD_RE.sub(repl, text)

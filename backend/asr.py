@@ -130,6 +130,9 @@ class EngineInfo:
     final_ready: bool = False
     final_model: str = ""
     final_load_ms: int = 0
+    final_en_ready: bool = False
+    final_en_model: str = ""
+    final_en_load_ms: int = 0
     bilingual_ready: bool = False
     bilingual_model: str = ""
     bilingual_type: str = ""
@@ -149,6 +152,9 @@ class EngineInfo:
             "final_ready": self.final_ready,
             "final_model": self.final_model,
             "final_load_ms": self.final_load_ms,
+            "final_en_ready": self.final_en_ready,
+            "final_en_model": self.final_en_model,
+            "final_en_load_ms": self.final_en_load_ms,
             "bilingual_ready": self.bilingual_ready,
             "bilingual_model": self.bilingual_model,
             "bilingual_type": self.bilingual_type,
@@ -244,6 +250,8 @@ class SpeechEngine:
         self._hotword_encode_cache: dict[tuple, str] = {}
         self.offline = None
         self._offline_lock = None
+        self.offline_en = None
+        self._offline_en_lock = None
         self.vad: Optional[SileroVAD] = None
         self._load()
 
@@ -379,6 +387,46 @@ class SpeechEngine:
         finally:
             self.info.final_load_ms = int((time.perf_counter() - t0) * 1000)
 
+    def _load_final_en_recognizer(self) -> None:
+        """加载英文第二遍离线复核模型（Whisper-tiny.en，可选）。目录/文件缺失时静默跳过。"""
+        if not self.cfg.asr_second_pass or not getattr(self.cfg, "asr_final_en_dir", None):
+            return
+        t0 = time.perf_counter()
+        try:
+            d = Path(self.cfg.asr_final_en_dir)
+            if not d.is_dir():
+                return
+            files = [p for p in d.iterdir() if p.is_file() and p.suffix == ".onnx"]
+            enc = next((p for p in files if "encoder" in p.name.lower()), None)
+            dec = next((p for p in files if "decoder" in p.name.lower()), None)
+            tokens = next((p for p in d.iterdir() if p.is_file() and p.name.endswith("tokens.txt")), None)
+            if not (enc and dec and tokens):
+                return
+            from_whisper = getattr(self._sherpa.OfflineRecognizer, "from_whisper", None)
+            if from_whisper is None:
+                return
+            import threading
+            self.offline_en = from_whisper(
+                encoder=str(enc),
+                decoder=str(dec),
+                tokens=str(tokens),
+                language="en",
+                task="transcribe",
+                num_threads=max(1, int(getattr(self.cfg, "asr_final_en_threads", 2))),
+                decoding_method="greedy_search",
+                provider="cpu",
+            )
+            self._offline_en_lock = threading.Lock()
+            self.info.final_en_ready = True
+            self.info.final_en_model = f"whisper-en ({enc.name}/{dec.name})"
+        except Exception as exc:
+            self.offline_en = None
+            self._offline_en_lock = None
+            self.info.final_en_ready = False
+            self.info.error = (self.info.error + "；" if self.info.error else "") + f"英文二次识别模型不可用：{exc}"
+        finally:
+            self.info.final_en_load_ms = int((time.perf_counter() - t0) * 1000)
+
     def _load(self) -> None:
         models_dir = Path(self.cfg.models_dir)
         t0 = time.perf_counter()
@@ -452,6 +500,8 @@ class SpeechEngine:
 
         # 第二遍：离线 Paraformer（端点/静音后只重解当前句，约 60–120 ms）
         self._load_final_recognizer()
+        # 第二遍（英文，可选）：离线 Whisper-tiny.en，提升英文句子收句准确率
+        self._load_final_en_recognizer()
 
         # VAD
         tv = time.perf_counter()
@@ -547,16 +597,23 @@ class SpeechEngine:
     def refine(self, audio: np.ndarray, fallback: str = "", lang: str = "zh") -> str:
         """第二遍离线复核：用更稳的离线模型重解当前整句；失败返回流式结果。
 
-        中文稿与双语稿里的中文句子使用中文离线 Paraformer 复核；
-        英文句子没有对应离线模型时直接返回双语流式结果，避免被中文模型误改。
+        中文句子用中文离线 Paraformer 复核；英文句子（或双语稿里的英文句）
+        在已下载可选的 Whisper-tiny.en 时用它复核，否则保持流式结果不变。
         """
-        if self.offline is None or self._offline_lock is None or audio is None:
-            return fallback
+        use_en = lang == "en"
         if lang == "bilingual":
             from .lang import detect_script_language
-            # 仅当流式结果明显是中文句子时才用中文离线模型复核
-            if detect_script_language(fallback or "") != "zh":
+            det = detect_script_language(fallback or "")
+            if det == "zh":
+                use_en = False
+            elif det == "en":
+                use_en = True
+            else:
                 return fallback
+        rec = self.offline_en if use_en else self.offline
+        lock = self._offline_en_lock if use_en else self._offline_lock
+        if rec is None or lock is None or audio is None:
+            return fallback
         try:
             x = np.asarray(audio, dtype=np.float32).reshape(-1)
             if x.size < 3200:  # < 0.2s 不值得复核
@@ -564,10 +621,10 @@ class SpeechEngine:
             max_samples = 16000 * 20
             if x.size > max_samples:
                 x = x[-max_samples:]
-            with self._offline_lock:
-                stream = self.offline.create_stream()
+            with lock:
+                stream = rec.create_stream()
                 stream.accept_waveform(16000, np.ascontiguousarray(x))
-                self.offline.decode_stream(stream)
+                rec.decode_stream(stream)
                 text = (stream.result.text or "").strip()
             return text or fallback
         except Exception:

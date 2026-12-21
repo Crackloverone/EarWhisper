@@ -22,6 +22,7 @@
 | 英文/双语 ASR（主） | 英文稿建议 | `sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20`（约 189 MB） | 英文稿无法启用主双语引擎 |
 | 英文/双语 ASR（备路） | 英文稿可选 | `sherpa-onnx-streaming-paraformer-bilingual-zh-en`（约 226 MB） | 英文低置信度时无双引擎备路 |
 | 英文音色 Lessac | 英文稿建议 | `vits-piper-en_US-lessac-medium`（约 67 MB） | 英文句子不会自动切英文音色 |
+| 英文二遍复核（可选） | 可选增强 | `sherpa-onnx-whisper-tiny.en`（int8 约 99 MB） | 英文仍走双语流式识别，只是没有离线整句复核 |
 | 音色·小语（可选） | 可选 | `vits-melo-tts-zh_en`（约 182 MB） | 设置页少一个更细腻音色 |
 | 提词大脑 | 可选 | Ollama + `qwen2.5:3b` | 自动回退「原句直提」，仍可正常提词 |
 | 英文语义兜底 | 可选增强 | Ollama + `bge-m3` | 英文改述/漏词时只靠字面与音素匹配 |
@@ -83,6 +84,31 @@ Set-Location ..
 ---
 
 ## 2. 下载本地模型（复制即用）
+
+### 2.0 一键下载脚本（推荐）
+
+在 **项目根目录** 执行 `setup_models.ps1`（Windows 也可直接双击或在 cmd 里用 `setup_models.bat` 包装）：
+
+```powershell
+# 中文核心模型（约 180 MB）：中文流式 ASR + 二遍复核 + VAD + 声纹 + 小雅音色
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\setup_models.ps1
+
+# 中文 + 英文/双语模型 + 英文二遍复核 Whisper-tiny.en（约 760 MB）
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\setup_models.ps1 -Preset en
+
+# 全部：再加中文语义兜底 bge-small-zh-v1.5 与小语音色 MeloTTS
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\setup_models.ps1 -Preset all -Semantic -Melo
+
+# 只检查已下载文件是否齐全/完整（不联网）
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\setup_models.ps1 -Check
+```
+
+- 默认走 `https://hf-mirror.com`，可用 `-Mirror https://huggingface.co` 切换；GitHub Releases 上的 VAD / 声纹 / 英文词典在国内可先设 `$env:HTTPS_PROXY = 'http://127.0.0.1:7890'` 再运行（脚本也会用 `-Proxy` 参数）。
+- 使用 `curl.exe -C -` 断点续传：下载中断后重新运行同一命令即可续传；已完整的文件自动跳过。
+- 不想下 Whisper-tiny.en 时加 `-SkipWhisperEn`（不影响流式英文识别）。
+- 模型目录默认 `<项目根>/models`，可用 `-ModelsDir D:\models` 或环境变量 `EAR_MODELS_DIR` 指定。
+
+下面 2.1–2.4 是最小化手动下载命令（脚本内部使用的就是同一批 URL），按需复制执行。
 
 在 **项目根目录** 打开 PowerShell 7（Win10/11 自带 `curl.exe`），整段复制执行。脚本只下载运行必需的文件（不下载官方仓库里用不到的 fp32 大文件、测试音频等），并按后端约定的目录与文件名放好。
 
@@ -154,6 +180,8 @@ Get-ModelFile 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-model
 ```
 
 > 英文 Piper 仓库中的 `espeak-ng-data/` 在当前 sherpa-onnx 2.x 下用不到，可不下。缺少英文模型时中文版仍可正常运行；`/api/health` 的 `models.asr.bilingual_ready` 会显示 `false`。
+>
+> **可选·英文二遍复核**：`setup_models.ps1 -Preset en` 会顺便下载 `sherpa-onnx-whisper-tiny.en`（int8 约 99 MB）；手动下载只需三个文件到 `models/sherpa-onnx-whisper-tiny.en/`：`tiny.en-encoder.int8.onnx`、`tiny.en-decoder.int8.onnx`、`tiny.en-tokens.txt`（均来自 `$HF/csukuangfj/sherpa-onnx-whisper-tiny.en/resolve/main/`）。有它时，英文句子在端点后用离线 Whisper 重解一遍并按稿本贴合度择优；没有则 `models.asr.final_en_ready=false`，继续用双语流式结果。
 
 ### 2.3 语义兜底模型（可选增强）
 
@@ -316,7 +344,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_gui.ps1
 ```powershell
 $h = Invoke-RestMethod http://127.0.0.1:8000/api/health
 $h.ok
-$h.models.asr          | Format-List asr_ready, final_ready, bilingual_ready, bilingual_alt_ready, vad_ready, error
+$h.models.asr          | Format-List asr_ready, final_ready, final_en_ready, bilingual_ready, bilingual_alt_ready, vad_ready, error
 $h.models.tts.voices   | Format-Table id, name, style
 $h.models.llm          | Format-List available, error
 $h.models.semantic     | Format-List available, error, multilingual_available, multilingual_error
@@ -329,6 +357,7 @@ $h.models.speaker      | Format-List available, enabled, error
 | --- | --- | --- |
 | `ok` | `true` | 服务就绪 |
 | `models.asr.asr_ready` / `final_ready` / `vad_ready` | `true` | 中文主 ASR / 二遍复核 / VAD 已加载 |
+| `models.asr.final_en_ready` | 下载 2.2 + Whisper-tiny.en 后 `true` | 英文离线二遍复核已加载（可选，缺失为 `false` 不影响使用） |
 | `models.asr.bilingual_ready` | 下载 2.2 后 `true` | 双语主引擎已加载（懒加载，必要时连接一次英文稿会话触发） |
 | `models.asr.bilingual_alt_ready` | 下载 2.2 后 `true` | 双语备路 Paraformer |
 | `models.tts.voices` | 至少含 `xiaoya`；下载英文/小语后含 `en_lessac` / `xiaoyu` | 有可用音色才能本地耳语 |
@@ -343,7 +372,7 @@ $h.models.speaker      | Format-List available, enabled, error
 python -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-预期 `118 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
+预期 `114 passed`（测试使用临时目录与合成数据，不依赖真实模型文件；`tests/test_desktop*.py` 需要 PyQt5，可按需单独运行）。无桌面环境的 CI 使用 `.github/workflows/ci.yml` 自动执行后端测试与前端构建。
 
 ---
 
@@ -363,4 +392,4 @@ python -X utf8 -m pytest tests -q -p no:cacheprovider
 
 ---
 
-*最后更新：2026-12-21 · 对应版本：EarWhisper v1.5.0（轻量化仓库，模型仍需按本文自行下载）*
+*最后更新：2026-12-22 · 对应版本：EarWhisper v1.6.3 + 本地优化（轻量化仓库，模型仍需按本文自行下载；推荐用 `setup_models.ps1` 一键下载）*

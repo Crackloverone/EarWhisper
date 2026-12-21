@@ -30,11 +30,19 @@ _EN_LEXICON_WORDS: Optional[set[str]] = None
 
 
 def _english_lexicon() -> set[str]:
-    """用本地英文 Piper 发音词典做常用词判定：真实英文词不轻易改，只纠正非词/技术术语。"""
+    """用本地英文 Piper 发音词典做常用词判定：真实英文词不轻易改，只纠正非词/技术术语。
+
+    未下载英文模型时并入仓库内置常用词表兜底，避免把 lines 之类的正常英文词误纠成稿本术语。
+    """
     global _EN_LEXICON_WORDS
     if _EN_LEXICON_WORDS is not None:
         return _EN_LEXICON_WORDS
     words: set[str] = set()
+    try:
+        from .phonetics import bundled_lexicon_words
+        words.update(bundled_lexicon_words())
+    except Exception:
+        pass
     try:
         from .config import ROOT_DIR
         path = ROOT_DIR / "models" / "vits-piper-en_US-lessac-medium" / "lexicon.txt"

@@ -34,6 +34,33 @@ def _lexicon_path() -> Path:
     return Path(settings.models_dir) / "vits-piper-en_US-lessac-medium" / "lexicon.txt"
 
 
+_BUNDLED_WORDS_PATH = Path(__file__).resolve().parent / "resources" / "en_common_words.txt"
+_BUNDLED_WORDS: Optional[frozenset[str]] = None
+_BUNDLED_LOCK = threading.Lock()
+
+
+def bundled_lexicon_words() -> frozenset[str]:
+    """内置的常用英文词表（无需下载模型）：用于热词纠错保护与 TTS 生词拆分兜底。"""
+    global _BUNDLED_WORDS
+    if _BUNDLED_WORDS is not None:
+        return _BUNDLED_WORDS
+    with _BUNDLED_LOCK:
+        if _BUNDLED_WORDS is not None:
+            return _BUNDLED_WORDS
+        words: set[str] = set()
+        try:
+            with _BUNDLED_WORDS_PATH.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    w = line.strip().lower()
+                    if not w or w.startswith("#") or not w.isalpha():
+                        continue
+                    words.add(w)
+        except Exception:
+            words = set()
+        _BUNDLED_WORDS = frozenset(words)
+        return _BUNDLED_WORDS
+
+
 def _load_lexicon() -> dict[str, str]:
     global _LEXICON, _LEXICON_FAILED
     if _LEXICON is not None or _LEXICON_FAILED:
@@ -60,7 +87,15 @@ def _load_lexicon() -> dict[str, str]:
                             table[word] = phones
         except Exception:
             table = {}
+        # 没下载模型词典时退回内置常用词表（用保守发音骨架补音素），保证音素匹配/热词保护仍可用
+        if len(table) < 1000:
+            for word in bundled_lexicon_words():
+                if word not in table:
+                    code = _heuristic_code(word)
+                    if code:
+                        table[word] = code
         _LEXICON = table
+        _PHONE_CACHE.clear()
         if not table:
             _LEXICON_FAILED = True
     return _LEXICON or {}

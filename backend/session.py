@@ -497,6 +497,10 @@ class CoachSession:
         self._last_lookahead_key: Optional[tuple] = None
         self._decoder_hotwords_cache: Optional[str] = None
         self._primary_conf_cache: tuple[str, bool] = ("", False)
+        # 闲时预取：讲者平稳讲述时提前请求 LLM 生成提词并预热 TTS，卡壳瞬间直接命中
+        self._hint_prefetch_task: Optional[asyncio.Task] = None
+        self._hint_prefetch_token: int = 0
+        self._hint_prefetch: Optional[dict] = None
 
         self.events: deque[dict] = deque(maxlen=40)
         self.stats: dict[str, Any] = {
@@ -521,6 +525,8 @@ class CoachSession:
             "phonetic_matches": 0,
             "speaker_borderline": 0,
             "cpu_percent": None,
+            "hint_prefetch_count": 0,
+            "hint_prefetch_hits": 0,
         }
         # 性能观测：进程 CPU 采样器（psutil 可用时）
         self._psutil_proc = None
@@ -664,6 +670,8 @@ class CoachSession:
         prev_speed = self.config.get("speed")
         prev_scene = self._scene_mode()
         self._merge_config(data or {})
+        if any(k in (data or {}) for k in ("llm_mode", "hint_mode", "hint_chars", "voice", "speed", "scene_mode")):
+            self._clear_hint_prefetch()
         mode_changed = self._scene_mode() != prev_scene
         if self._scene_mode() != "recite" and self.voice_standby:
             self.voice_standby = False
@@ -1205,8 +1213,118 @@ class CoachSession:
         was_pending = self.whisper_pending
         self.whisper_generation += 1
         self.whisper_pending = False
+        self._clear_hint_prefetch()
         if emit and was_pending:
             asyncio.create_task(self._emit({"type": "whisper_cancel", "reason": "state_change"}))
+
+    # ---------- 闲时预取 LLM 提词 ----------
+    def _clear_hint_prefetch(self) -> None:
+        self._hint_prefetch_token += 1
+        self._hint_prefetch = None
+        task = self._hint_prefetch_task
+        self._hint_prefetch_task = None
+        if task is not None and not task.done():
+            try:
+                task.cancel()
+            except Exception:
+                pass
+
+    def _hint_prefetch_enabled(self) -> bool:
+        """只有非直接截取模式、LLM 可用且讲者平稳讲述时才值得闲时预取。"""
+        if self.closed or not self.started or self.paused or self.holding or self.finished:
+            return False
+        if self._scene_mode() == "recite":
+            return False
+        cfg = self.config
+        if str(cfg.get("hint_mode") or "resume_stop") in SCRIPT_DIRECT_MODES:
+            return False
+        if str(cfg.get("llm_mode") or "script") == "script":
+            return False
+        status_fn = getattr(self.llm, "status", None)
+        if not callable(status_fn):
+            return False
+        try:
+            st = status_fn() or {}
+        except Exception:
+            return False
+        return bool(st.get("available"))
+
+    def _schedule_hint_prefetch(self, cue_index: int, pos: int) -> None:
+        if not self._hint_prefetch_enabled():
+            self._clear_hint_prefetch()
+            return
+        mode = str(self.config.get("llm_mode") or "auto")
+        key = (int(cue_index), int(pos), mode)
+        cached = self._hint_prefetch
+        if cached is not None and cached.get("key") == key:
+            return
+        delay = max(0.15, min(0.45, float(self.config.get("threshold") or settings.default_threshold) * 0.25))
+        self._clear_hint_prefetch()
+        token = self._hint_prefetch_token
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._hint_prefetch_task = loop.create_task(
+            self._run_hint_prefetch(token, key, int(cue_index), int(pos), mode, delay)
+        )
+
+    async def _run_hint_prefetch(self, token: int, key: tuple, cue_index: int, pos: int,
+                                 mode: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            if token != self._hint_prefetch_token or not self._hint_prefetch_enabled():
+                return
+            if self.aligner.pos != pos:
+                return
+            try:
+                hint = await self.llm.suggest(
+                    self.script, cue_index, pos, mode=mode, timeout_ms=settings.ollama_timeout_ms
+                )
+            except Exception:
+                return
+            if token != self._hint_prefetch_token or hint is None:
+                return
+            if getattr(hint, "provider", "") != "llm" or not (hint.text or "").strip():
+                return
+            if not self._hint_prefetch_enabled() or self.aligner.pos != pos:
+                return
+            self._hint_prefetch = {"key": key, "hint": hint, "at": time.monotonic()}
+            self.stats["hint_prefetch_count"] = int(self.stats.get("hint_prefetch_count") or 0) + 1
+            text = hint.text.strip()
+            voice = self._voice_for_text(text)
+            speed = int(self.config.get("speed") or 0)
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._warm_hint_tts(text, voice, speed))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    async def _warm_hint_tts(self, text: str, voice: str, speed: int) -> None:
+        """后台把预取到的提词句提前合成进 TTS 缓存（失败静默，不影响正式提词）。"""
+        try:
+            await self.tts.ensure_async(
+                text, voice, speed, timeout=self._tts_wait_for(voice), priority=1, lane="main"
+            )
+        except TypeError:
+            try:
+                await self.tts.ensure_async(text, voice, speed, timeout=self._tts_wait_for(voice))
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _consume_hint_prefetch(self, cue_index: int, pos: int, mode: str) -> Optional[Hint]:
+        cached = self._hint_prefetch
+        if cached is None:
+            return None
+        key = (int(cue_index), int(pos), str(mode))
+        if cached.get("key") != key:
+            return None
+        self._hint_prefetch = None
+        self.stats["hint_prefetch_hits"] = int(self.stats.get("hint_prefetch_hits") or 0) + 1
+        return cached.get("hint")
 
     def _vad_active(self, now: float) -> bool:
         return (now - self.last_vad_activity) < ACTIVE_VAD_HOLD
@@ -1504,7 +1622,7 @@ class CoachSession:
         if not settings.asr_second_pass or not text:
             return text
         info = getattr(self.engine, "info", None)
-        if not (info is not None and getattr(info, "final_ready", False)):
+        if not (info is not None and (getattr(info, "final_ready", False) or getattr(info, "final_en_ready", False))):
             return text
         if not self._utt_audio or not hasattr(self.engine, "refine"):
             return text
@@ -2091,6 +2209,9 @@ class CoachSession:
         # 滑动前瞻预合成：趁讲者平稳讲述时在后台预合成下 1–2 句，卡壳时直接命中缓存
         if not res.finished:
             self._schedule_lookahead(cue_index=res.cue_index)
+            if res.jump in ("skip", "restart"):
+                self._clear_hint_prefetch()
+            self._schedule_hint_prefetch(res.cue_index, res.pos)
 
         auto_event = None
         if res.jump == "skip":
@@ -2330,6 +2451,15 @@ class CoachSession:
                 except Exception:
                     can_parallel = False
 
+        prefetched_used = False
+        if not direct_mode and cfg["llm_mode"] != "script":
+            # 闲时已预取到同一位置/同一模式的 LLM 提词：直接命中，省去卡壳时的 LLM 等待
+            hint = self._consume_hint_prefetch(trigger_cue, anchor_pos, str(cfg["llm_mode"]))
+            if hint is not None:
+                prefetched_used = True
+                hint.text = hint.text.strip()
+                can_parallel = False
+
         if can_parallel:
             parallel_used = True
             direct_was_cached = bool(getattr(self.tts, "is_cached", lambda *a: False)(direct_text, direct_voice, speed))
@@ -2406,6 +2536,9 @@ class CoachSession:
                     fallback_reason="",
                     target_cue=target_idx,
                 )
+            elif prefetched_used and hint is not None:
+                # 命中闲时预取：不再等待 LLM，仅确保 TTS（多数已在预取时预热到磁盘缓存）
+                pass
             else:
                 try:
                     hint = await self.llm.suggest(
@@ -2491,6 +2624,7 @@ class CoachSession:
             "tts_ms": tts_ms,
             "tts_cached": tts_cached,
             "parallel_tts": parallel_used,
+            "prefetched": prefetched_used,
             "created_at": triggered_wall,
             "emitted_at": int(time.time() * 1000),
             "triggered_at_mono": triggered_at,
@@ -2575,6 +2709,7 @@ class CoachSession:
         self.closed = True
         self.whisper_generation += 1
         self.whisper_pending = False
+        self._clear_hint_prefetch()
         if self._tick_task is not None:
             self._tick_task.cancel()
             self._tick_task = None

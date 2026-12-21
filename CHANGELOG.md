@@ -4,6 +4,48 @@
 
 ---
 
+## 本地优化 —— 2026-12-22（UTC+8，基于 v1.6.3）
+
+**版本定位**：不改动核心交互协议的前提下，落地可靠性、可测性、英文识别与提词响应速度的一组改进。
+
+### 1. 快捷键与文档 / 桌面端统一
+- Web `Console.jsx`：`B` 改为与原生 GUI 一致的**三模式循环**（演讲 → 背诵 → 答辩；答辩中或背诵进行中按 `B` 回到演讲，背诵未开始时按 `B` 进入答辩）；`D` 仍作为快速进入 / 退出答辩。
+- Web 答辩模式不再吞掉其他快捷键：汇报阶段可用 `S / R / H / P / ← → / [ ] / F / M / ?`，`空格` 开始录制 / 结束汇报，`Ctrl+Enter` 结束整场答辩。
+- 重新执行 `npm run build` 更新 `frontend/dist`；`使用手册.md` 第 6 / 7 / 8 节同步更新。
+
+### 2. 测试去模型依赖 + CI
+- 新增 `backend/resources/en_common_words.txt`（由 MIT 许可的 wordninja 高频词表派生，约 4 万词，含单字母与 tele / prompting 等词根，故意不含 `asr` / `teleprompting` 以便缩写拆分与生词拆分仍生效）。
+- `phonetics.py`：模型词典缺失或过小时自动并入内置词表并用发音启发式补音素，`lexicon_size() > 1000`，英文音素评分与热词保护在无模型时可工作。
+- `tts.py`：`_english_lexicon()` 并入内置词表；全大写技术缩写（ASR / FPS / GPU）即使小写拼写在词表里也逐字母朗读。
+- `hotwords.py`：`_english_lexicon()` 并入内置词表，`lines` 等正常英文词不再被误纠成稿本术语。
+- `offline_core.py`：`_asr_model_files()` 优先返回 `model.int8.onnx` 路径（仅当 int8 不存在且 fp32 存在时回退），与 README 下载清单一致。
+- 新增 `.github/workflows/ci.yml`：Python 3.10 跑后端 pytest（排除原生 GUI 测试）；Node 22 跑 `npm ci && npm run build` 并检查 `dist/index.html`。
+- `build_gui.ps1`：PyInstaller 增加 `--add-data backend/resources;backend/resources`，打包 exe 也带内置词表。
+
+### 3. 一键模型下载脚本
+- 新增 `setup_models.ps1` / `setup_models.bat`：`-Preset zh|en|all`、`-Semantic`、`-Melo`、`-SkipWhisperEn`、`-Check`、`-Mirror`、`-ModelsDir`、`-Proxy`；`curl.exe -C -` 断点续传（服务端不支持时自动整文件重下）、已完整文件跳过、下载后按体积校验并汇总失败清单。
+- `README_SETUP.md` 新增 2.0 节与 Whisper-tiny.en 说明；`使用手册.md` 常见问题补充一键下载。
+
+### 4. 英文句子离线二遍复核（可选）
+- `config.py`：新增 `asr_final_en_dir`（默认 `models/sherpa-onnx-whisper-tiny.en`）、`asr_final_en_threads`（默认 2）。
+- `asr.py`：`EngineInfo` 新增 `final_en_ready / final_en_model / final_en_load_ms`（随 `/api/health` 的 `models.asr` 输出）；`SpeechEngine` 按文件名通配加载 Whisper-tiny.en（`OfflineRecognizer.from_whisper(language="en", task="transcribe", greedy_search)`），模型缺失或加载失败静默跳过。
+- `refine()`：中文句继续走 Paraformer，英文句（或双语稿判定为英文的句子）在有 `offline_en` 时走 Whisper；`session._refine_utterance()` 门控改为 `final_ready or final_en_ready`，仍按稿本贴合度择优替换，不达标保持流式结果。
+
+### 5. 闲时预取 LLM 提词并预热 TTS
+- `session.py`：讲者平稳推进且 LLM 可用（非 `script` 模式、非直接截取类 hint_mode、非背诵模式）时，经 0.15–0.45s debounce 在后台按当前 `(cue_index, pos, llm_mode)` 请求 `llm.suggest`；成功且位置仍一致时缓存 `Hint` 并后台 `tts.ensure_async(priority=1)` 预热。
+- 卡壳触发耳语时若 `(trigger_cue, anchor_pos, llm_mode)` 完全命中，则跳过 LLM 等待直接合成 / 命中 TTS 缓存；whisper 事件新增 `prefetched` 字段，`stats` 新增 `hint_prefetch_count / hint_prefetch_hits`。
+- 暂停 / 停止 / 结束 / 切句跳转 / 关键配置变更 / `close()` 均通过 `_clear_hint_prefetch()` 取消任务并清空缓存。
+
+### 6. 答辩纪要长转写分块
+- `defense_minutes.py`：长转写（渲染后超过 9000 字符）按段切块分别调用大模型，字段合并去重（`summary` 分块标注、列表去重并设上限），结果标记 `chunks` 与 `algorithm="llm_chunked_correction_with_script_and_terms"`；短转写保持原有单次调用路径不变。
+- 缓存复用：大模型版纪要直接复用；纯规则版纪要在后续仍没有大模型时也复用，之后接上大模型再次生成会重新调用。
+
+### 7. 验证
+- 新增 `tests/test_optimizations.py`（9 条）：内置词表兜底与 TTS 缩写 / 生词拆分、int8 模型路径优先、英文 Whisper 复核加载与择优门控、闲时预取命中（仅 1 次 LLM 调用且 `prefetched=true`）、LLM 不可用不预取与配置变更清缓存、长答辩分块合并与缓存复用。
+- 全量后端测试（排除需 PyQt5 的 `tests/test_desktop*.py`）：`114 passed`；`frontend` 构建成功，`frontend/dist` 已更新。
+
+---
+
 ## v1.6.3 —— 2026-12-21（UTC+8）
 
 **版本定位**：修复首次开讲倒计时语音播报错位、串音与起播延迟问题。

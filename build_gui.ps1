@@ -74,6 +74,7 @@ if ($Clean) {
 $AddDataFrontend = "$FrontendDist;frontend/dist"
 $AddDataIcon = "$Icon;desktop"
 $AddDataIconPng = "$(Join-Path $Root 'desktop\icon.png');desktop"
+$AddDataResources = "$(Join-Path $Root 'backend\resources');backend/resources"
 $PyInstallerArgs = @(
     "-m", "PyInstaller",
     "--noconfirm", "--clean", "--windowed",
@@ -85,6 +86,7 @@ $PyInstallerArgs = @(
     "--add-data", $AddDataFrontend,
     "--add-data", $AddDataIcon,
     "--add-data", $AddDataIconPng,
+    "--add-data", $AddDataResources,
     "--collect-all", "sounddevice",
     "--hidden-import", "websocket",
     "--hidden-import", "PyQt5.sip",

@@ -144,7 +144,8 @@ class TimelineMap:
 def _asr_model_files(root: Path) -> tuple[Path, Path]:
     d = root / "sherpa-onnx-paraformer-zh-small-2024-03-09"
     model = d / "model.int8.onnx"
-    if not model.exists():
+    # 下载清单默认提供 int8 权重；仅当 int8 不存在而仓库式 fp32 权重存在时才回退 fp32
+    if not model.exists() and (d / "model.onnx").exists():
         model = d / "model.onnx"
     return model, d / "tokens.txt"
 
