@@ -36,6 +36,12 @@
 - 新增 `tests/test_defense_mode.py`（答辩会话生命周期、16k WAV 录音器、离线 sherpa 配置、纪要规则兜底 + 大模型结构化生成与持久化）。
 - 全量测试 **118 passed**；Web 前端 `npm run build` 成功；`backend/config.py`、`frontend/package.json`、`frontend/package-lock.json` 与桌面测试版本断言统一更新为 `1.5.0`。
 
+### 6. 演示前修复与上手文档
+
+- **英文流式识别收句修复**：`backend/session.py` 在每轮识别重置时同步清空 VAD 活跃时间戳；防抖静音收句要求本轮 VAD 命中且 ASR 文本停止刷新，双语/英文稿静音窗口提高到至少 0.9 秒，避免流式 partial 刷新较慢时在英文逗号停顿处把一句话拦腰截断。实机英文 TTS 识别单句完整、对齐推进至句末并正确提示下一句。
+- **快捷键帮助补全**：Web 快捷键面板补充 `B` 为演讲/答辩/背诵三模式循环、`D` 进入/退出答辩模式，并重新构建 `frontend/dist`。
+- **上手文档**：新增根目录 [使用手册.md](使用手册.md)，覆盖克隆、依赖与模型准备、Web/GUI 启动自检、三模式操作、唤醒词指令、快捷键、耳机媒体键、答辩纪要复盘与常见问题；同步修正 README / README_SETUP 的克隆分支说明（最新完整版本在 `bilingual`，`main` 为 v1.3.0 备份）。
+
 ---
 
 ---

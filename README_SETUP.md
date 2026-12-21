@@ -36,9 +36,10 @@
 ### 1.1 获取代码
 
 ```powershell
-git clone https://github.com/Crackloverone/EarWhisper.git
+git clone -b bilingual https://github.com/Crackloverone/EarWhisper.git
 Set-Location .\EarWhisper
-# 当前双语版本在 main / bilingual 分支（两者同步），无需切换；也可 git checkout bilingual
+# 最新完整版本（v1.5.0，含答辩模式）在 bilingual 分支；
+# main 为早期 v1.3.0 备份，直接默认克隆不会得到最新功能。
 ```
 
 ### 1.2 创建 Python 3.10 虚拟环境并安装基础依赖
@@ -342,7 +343,7 @@ $h.models.speaker      | Format-List available, enabled, error
 python -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-预期 `113 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
+预期 `118 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
 
 ---
 

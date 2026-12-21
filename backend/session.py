@@ -466,6 +466,7 @@ class CoachSession:
         self.last_progress_at: float = 0.0
         self.last_substantive_voice_at: float = -1e9
         self.last_vad_activity: float = -1e9
+        self._last_asr_change_at: float = 0.0
         self.excursion_start: float = 0.0
 
         self.partial = ""
@@ -1327,6 +1328,10 @@ class CoachSession:
         self._utt_audio = []
         self._utt_audio_len = 0
         self._utt_started_at = None
+        # 新的一轮识别必须以“本轮真实检测到语音活动”为前提才允许按静音收句，
+        # 否则 VAD 尚未命中时（如英文 TTS/轻声起句）去抖收句会把一句话拦腰截断。
+        self.last_vad_activity = self._now() - 100.0
+        self._last_asr_change_at = 0.0
         self._pending_partial = ""
         self._pending_partial_count = 0
         self._last_applied_partial_norm = ""
@@ -1485,6 +1490,7 @@ class CoachSession:
             if text:
                 if self._partial_stable_ready(text, endpoint):
                     self.partial = text
+                    self._last_asr_change_at = now
                     self._last_applied_partial_norm = normalize_text(text)
                     self._pending_partial = ""
                     self._pending_partial_count = 0
@@ -2428,6 +2434,10 @@ class CoachSession:
         """
         if not self.partial:
             return
+        # VAD 在本轮从未命中（时间戳仍是重置时的 now-100）：不凭静音收句，
+        # 交给流式引擎端点或后续真实语音活动判断，避免英文句首被过早截断。
+        if (now - self.last_vad_activity) >= 90.0:
+            return
         silence_needed = 0.50
         if self._utt_started_at is not None:
             elapsed = max(0.4, now - self._utt_started_at)
@@ -2438,7 +2448,15 @@ class CoachSession:
                 silence_needed = 0.58
             else:
                 silence_needed = 0.49
+        if self.asr_lang == "bilingual":
+            # 双语/英文稿的流式 partial 刷新粒度更粗（约 0.5s），静音收句窗口适当放大，
+            # 给半句一个自然完成的机会，避免在英文逗号停顿处被拦腰截断。
+            silence_needed = max(silence_needed, 0.9)
         if (now - self.last_vad_activity) < silence_needed:
+            return
+        # 识别文本仍在持续刷新时，说明说话还在继续（VAD 对英文/轻声可能漏检），
+        # 不能仅凭 VAD 静音把一句话中途截断；文本停更超过静音窗口才收句。
+        if self._last_asr_change_at <= 0.0 or (now - self._last_asr_change_at) < silence_needed:
             return
         final_text = self.partial.strip()
         await self._finalize_utterance(final_text)
