@@ -3,7 +3,7 @@
 > **只在卡壳时，才轻轻说下一句。**  
 > 把稿子交给电脑或手机，戴上任意一副带麦克风的耳机；系统实时听你讲到哪，平时闭麦，你停顿超过 2 秒，才在耳边小声提下一句——不看屏、不占手、不打断眼神交流。
 
-> **刚 clone / 下载本仓库？** 最新完整版本在 `bilingual` 分支：`git clone -b bilingual https://github.com/Crackloverone/EarWhisper.git`。首次上手请先看 **[使用手册.md](使用手册.md)**；本仓库是轻量化代码仓库，`models/` 不随 Git 下发（`.gitignore` 忽略），模型下载与配置见 **[README_SETUP.md](README_SETUP.md)**。
+> **刚 clone / 下载本仓库？** 最新最终版已同步到 `main` 与 `bilingual` 分支：`git clone https://github.com/Crackloverone/EarWhisper.git`（也可显式 `-b bilingual`）。首次上手请先看 **[使用手册.md](使用手册.md)**；本仓库是轻量化代码仓库，`models/` 不随 Git 下发（`.gitignore` 忽略），模型下载与配置见 **[README_SETUP.md](README_SETUP.md)**。
 
 答辩、面试、婚礼致辞、工作汇报都怕同一个瞬间：背到一半大脑空白。耳语提词把「听你讲到哪 → 发现你卡住 → 只补下一句 → 你一开口立刻收声」做成了一个完整闭环：不注册、不训练声音、不需要提词器硬件，打开就能用。
 

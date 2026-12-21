@@ -36,10 +36,10 @@
 ### 1.1 获取代码
 
 ```powershell
-git clone -b bilingual https://github.com/Crackloverone/EarWhisper.git
+git clone https://github.com/Crackloverone/EarWhisper.git
 Set-Location .\EarWhisper
-# 最新完整版本（v1.5.0，含答辩模式）在 bilingual 分支；
-# main 为早期 v1.3.0 备份，直接默认克隆不会得到最新功能。
+# main 与 bilingual 均已同步到最新最终版（v1.5.0 + 演示前修复 + 使用手册）；
+# 也可以显式指定：git clone -b bilingual https://github.com/Crackloverone/EarWhisper.git
 ```
 
 ### 1.2 创建 Python 3.10 虚拟环境并安装基础依赖
