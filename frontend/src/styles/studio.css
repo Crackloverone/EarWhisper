@@ -1070,6 +1070,7 @@
 }
 
 .col-center {
+  position: relative;
   min-height: 0;
   min-width: 0;
   display: flex;
@@ -4155,4 +4156,71 @@
   .stage-veil-btn span { display: none; }
   .stage-veil-btn { padding: 0 8px; }
   .scene-mode-grid { grid-template-columns: 1fr; }
+}
+.countdown-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  border-radius: 22px;
+  background: rgba(250, 247, 240, 0.82);
+  backdrop-filter: blur(14px) saturate(1.1);
+  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+}
+
+.countdown-card {
+  width: min(420px, 92%);
+  padding: 30px 30px 24px;
+  border-radius: 24px;
+  border: 1px solid rgba(130, 96, 54, 0.18);
+  background: #fffdf8;
+  box-shadow: 0 28px 60px -30px rgba(48, 34, 16, 0.45), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+  text-align: center;
+}
+
+.countdown-kicker {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #9a6a2f;
+}
+
+.countdown-number {
+  margin: 8px 0 4px;
+  font-size: clamp(84px, 13vw, 130px);
+  line-height: 1;
+  font-weight: 800;
+  color: #20180f;
+  font-variant-numeric: tabular-nums;
+  animation: countdown-pop 0.95s ease both;
+}
+
+.countdown-title {
+  display: block;
+  font-size: 18px;
+  color: #2a2117;
+}
+
+.countdown-card p {
+  margin: 10px 0 18px;
+  font-size: 13px;
+  color: #7b6c5a;
+}
+
+.countdown-card kbd {
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(67, 53, 36, 0.2);
+  background: #f5efe3;
+  font-size: 11px;
+}
+
+@keyframes countdown-pop {
+  0% { transform: scale(0.72); opacity: 0.4; }
+  45% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
 }

@@ -130,6 +130,9 @@ def test_media_key_listener_start_stop(qapp):
         assert listener.hook_installed is True
     listener.set_enabled(True)
     assert listener.enabled is True
+    assert listener.exclusive_mode is True
+    listener.set_enabled(False)
+    assert listener.exclusive_mode is False
     listener.stop()
     assert listener.hook_installed is False
 
@@ -140,6 +143,10 @@ def test_window_media_key_pauses_and_resumes(qapp, tmp_path: Path):
     window.pause_session = lambda: (calls.append("pause"), window.session.update({"paused": True}))[0]
     window.resume_session = lambda: (calls.append("resume"), window.session.update({"paused": False}))[0]
     try:
+        window._apply_ui_patch({"start_countdown": 99})
+        assert window.ui_prefs["start_countdown"] == 10
+        window._apply_ui_patch({"start_countdown": -3})
+        assert window.ui_prefs["start_countdown"] == 0
         # 未开始时不响应媒体键
         window._on_media_key("toggle")
         assert calls == []

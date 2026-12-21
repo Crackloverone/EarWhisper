@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from PyQt5.QtCore import QEvent, QPoint, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
@@ -47,6 +47,7 @@ DEFAULT_UI: dict[str, Any] = {
     "auto_whisper": True,
     "demo_mode": False,
     "recite_veil": True,
+    "start_countdown": 3,
     "whisper_volume": 0.85,
     "whisper_pan": "both",
     "mic_device": None,
@@ -304,6 +305,12 @@ class MainWindow(QMainWindow):
         self._mic_level = 0.0
         self._defense_dialog: Optional[DefenseDialog] = None
         self._bootstrap_tries = 0
+        self._countdown_left = 0
+        self._countdown_total = 0
+        self._countdown_action: Optional[Callable[[], None]] = None
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._on_countdown_tick)
 
         self._load_settings()
 
@@ -382,6 +389,10 @@ class MainWindow(QMainWindow):
         ui["auto_whisper"] = bool(ui.get("auto_whisper", True))
         ui["demo_mode"] = bool(ui.get("demo_mode", False))
         ui["recite_veil"] = bool(ui.get("recite_veil", True))
+        try:
+            ui["start_countdown"] = max(0, min(10, int(round(float(ui.get("start_countdown", 3) or 0)))))
+        except (TypeError, ValueError):
+            ui["start_countdown"] = 3
         try:
             ui["whisper_volume"] = max(0.0, min(1.0, float(ui.get("whisper_volume", 0.85))))
         except (TypeError, ValueError):
@@ -720,6 +731,7 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.stage_stack, 1)
 
         body_page = QWidget()
+        self.body_page = body_page
         bl = QVBoxLayout(body_page)
         bl.setContentsMargins(24, 14, 24, 10)
         bl.setSpacing(10)
@@ -800,6 +812,37 @@ class MainWindow(QMainWindow):
         veil_layout.addStretch(1)
         self.stage_stack.addWidget(veil_page)
         self.veil_page = veil_page
+
+        countdown_page = QWidget()
+        countdown_layout = QVBoxLayout(countdown_page)
+        countdown_layout.setContentsMargins(30, 20, 30, 24)
+        countdown_layout.addStretch(1)
+        countdown_card = QFrame()
+        countdown_card.setObjectName("VeilCard")
+        cc = QVBoxLayout(countdown_card)
+        cc.setContentsMargins(28, 26, 28, 26)
+        cc.setSpacing(8)
+        cd_kicker = QLabel("准备开讲")
+        cd_kicker.setAlignment(Qt.AlignCenter)
+        cd_kicker.setStyleSheet("font-size: 12px; font-weight: 700; letter-spacing: 1px; color: #9a6a2f; background: transparent;")
+        cc.addWidget(cd_kicker)
+        self.countdown_number = QLabel("3")
+        self.countdown_number.setAlignment(Qt.AlignCenter)
+        self.countdown_number.setStyleSheet(
+            "font-size: 88px; font-weight: 800; color: #20180f; background: transparent;"
+        )
+        cc.addWidget(self.countdown_number)
+        cd_title = QLabel("倒计时结束后自动开始")
+        cd_title.setAlignment(Qt.AlignCenter)
+        cd_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #2a2117; background: transparent;")
+        cc.addWidget(cd_title)
+        self.countdown_desc = _hint("", "Muted")
+        self.countdown_desc.setAlignment(Qt.AlignCenter)
+        cc.addWidget(self.countdown_desc)
+        countdown_layout.addWidget(countdown_card)
+        countdown_layout.addStretch(1)
+        self.stage_stack.addWidget(countdown_page)
+        self.countdown_page = countdown_page
 
         # 舞台底部提示条
         foot = QFrame()
@@ -1420,6 +1463,8 @@ class MainWindow(QMainWindow):
     def _select_script(self, script_id: str, force: bool = False) -> None:
         if not script_id:
             return
+        if self._countdown_left > 0:
+            self._cancel_countdown(silent=True)
         if self._session_active():
             if not force:
                 self._sync_header_scripts()
@@ -2122,6 +2167,25 @@ class MainWindow(QMainWindow):
             self._pending_start = True
             self.show_toast("正在连接本地服务，连上后会自动开始提词", "info")
             return
+        if self._countdown_left > 0:
+            return
+        try:
+            seconds = max(0, min(10, int(round(float(self.ui_prefs.get("start_countdown", 3) or 0)))))
+        except (TypeError, ValueError):
+            seconds = 3
+        if seconds > 0:
+            self._begin_countdown(seconds, self._start_session_now)
+            return
+        self._start_session_now()
+
+    def _start_session_now(self) -> None:
+        if self.script is None:
+            self.show_toast("还没有可用的稿本", "error")
+            return
+        if not self.connected:
+            self._pending_start = True
+            self.show_toast("正在连接本地服务，连上后会自动开始提词", "info")
+            return
         self.player.stop()
         self._whisper_generation += 1
         self.resume_info = None
@@ -2157,6 +2221,62 @@ class MainWindow(QMainWindow):
         self._render_heard()
         self._update_controls()
         self._set_status_from_state()
+
+    # ------------------------------------------------------------------ 首次开讲倒计时
+    def _begin_countdown(self, seconds: int, action: Callable[[], None]) -> None:
+        self._countdown_total = int(seconds)
+        self._countdown_left = int(seconds)
+        self._countdown_action = action
+        self.countdown_number.setText(str(self._countdown_left))
+        demo = "演示模式 · " if self.ui_prefs.get("demo_mode") else ""
+        self.countdown_desc.setText(f"{demo}共 {self._countdown_total} 秒 · 倒计时结束后自动开始 · 按 Esc 可取消")
+        self.stage_stack.setCurrentWidget(self.countdown_page)
+        self._update_controls()
+        self._set_status_from_state()
+        self._countdown_timer.start()
+
+    def _on_countdown_tick(self) -> None:
+        if self._countdown_left <= 0:
+            self._countdown_timer.stop()
+            return
+        self._countdown_left -= 1
+        if self._countdown_left > 0:
+            self.countdown_number.setText(str(self._countdown_left))
+            self._update_controls()
+            self._set_status_from_state()
+            return
+        self._countdown_timer.stop()
+        self.countdown_number.setText("0")
+        action = self._countdown_action
+        self._countdown_action = None
+        self._countdown_left = 0
+        self._countdown_total = 0
+        self._restore_stage_view()
+        self._update_controls()
+        self._set_status_from_state()
+        if action is not None:
+            action()
+
+    def _cancel_countdown(self, silent: bool = False) -> bool:
+        if self._countdown_left <= 0 and not self._countdown_timer.isActive():
+            return False
+        self._countdown_timer.stop()
+        self._countdown_left = 0
+        self._countdown_total = 0
+        self._countdown_action = None
+        self._restore_stage_view()
+        self._update_controls()
+        self._set_status_from_state()
+        if not silent:
+            self.show_toast("已取消倒计时", "info")
+        return True
+
+    def _restore_stage_view(self) -> None:
+        mode = self.config.get("scene_mode") or "speech"
+        if mode == "recite":
+            self.stage_stack.setCurrentIndex(1 if self._veil_visible else 0)
+        else:
+            self.stage_stack.setCurrentIndex(0)
 
     def _open_defense_dialog(self) -> None:
         if self.script is None:
@@ -2282,6 +2402,22 @@ class MainWindow(QMainWindow):
 
     def _start_fresh_session(self) -> None:
         """从结算弹窗选择“从头再讲一遍”：重新开始会话并请求麦克风。"""
+        if not self.connected:
+            self._pending_start = True
+            self.show_toast("正在连接本地服务，连上后会自动开始", "info")
+            return
+        if self._countdown_left > 0:
+            return
+        try:
+            seconds = max(0, min(10, int(round(float(self.ui_prefs.get("start_countdown", 3) or 0)))))
+        except (TypeError, ValueError):
+            seconds = 3
+        if seconds > 0:
+            self._begin_countdown(seconds, self._start_fresh_session_now)
+            return
+        self._start_fresh_session_now()
+
+    def _start_fresh_session_now(self) -> None:
         if not self.connected:
             self._pending_start = True
             self.show_toast("正在连接本地服务，连上后会自动开始", "info")
@@ -2539,6 +2675,8 @@ class MainWindow(QMainWindow):
             self._whisper_generation += 1
         if self.config.get("scene_mode") != prev_scene:
             self._veil_custom = False
+            if self._countdown_left > 0:
+                self._cancel_countdown(silent=True)
             self._apply_scene_visuals()
             if self._session_active():
                 self._render_stage(scroll=True)
@@ -2559,6 +2697,11 @@ class MainWindow(QMainWindow):
         prev_out = self.ui_prefs.get("output_device")
         prev_veil = bool(self.ui_prefs.get("recite_veil"))
         self.ui_prefs.update(patch)
+        if "start_countdown" in patch:
+            try:
+                self.ui_prefs["start_countdown"] = max(0, min(10, int(round(float(self.ui_prefs.get("start_countdown") or 0)))))
+            except (TypeError, ValueError):
+                self.ui_prefs["start_countdown"] = 3
         if "whisper_volume" in patch:
             self.ui_prefs["whisper_volume"] = max(0.0, min(1.0, float(self.ui_prefs.get("whisper_volume") or 0.0)))
             self._muted = False
@@ -2660,7 +2803,9 @@ class MainWindow(QMainWindow):
                 )
             )
         self.veil_toggle_btn.setVisible(recite)
-        if not recite:
+        if hasattr(self, "countdown_page") and self._countdown_left > 0:
+            self.stage_stack.setCurrentWidget(self.countdown_page)
+        elif not recite:
             self._veil_visible = False
             self._veil_custom = False
             self.stage_stack.setCurrentIndex(0)
@@ -2733,6 +2878,8 @@ class MainWindow(QMainWindow):
             self.script_combo.showPopup()
 
     def _on_escape(self) -> None:
+        if self._cancel_countdown():
+            return
         if self._fullscreen:
             self.toggle_fullscreen()
 
@@ -3046,7 +3193,10 @@ class MainWindow(QMainWindow):
         mode = self.config.get("scene_mode") or "speech"
         recite = mode == "recite"
         defense = mode == "defense"
-        if defense:
+        if self._countdown_left > 0:
+            primary_text = f"准备开讲 · {self._countdown_left} 秒"
+            primary_enabled = False
+        elif defense:
             primary_text = "开始答辩录音（空格）" if loaded else "请先选择答辩稿本"
             primary_enabled = bool(loaded and self.connected and not self._requesting_mic)
         elif not loaded:
@@ -3102,6 +3252,9 @@ class MainWindow(QMainWindow):
 
     def _set_status_from_state(self) -> None:
         s = self.session
+        if self._countdown_left > 0:
+            self._set_pill(self.status_pill, f"准备开讲 · {self._countdown_left} 秒", "warm")
+            return
         if self._requesting_mic:
             self._set_pill(self.status_pill, "正在开启麦克风…", "warm")
             return

@@ -94,10 +94,12 @@ function loadUiPrefs() {
     const obj = raw ? JSON.parse(raw) : {}
     const pan = ['left', 'right', 'both'].includes(obj.whisperPan) ? obj.whisperPan : 'both'
     const vol = Number(obj.whisperVolume)
+    const cdRaw = Number(obj.startCountdown)
     return {
       autoWhisper: obj.autoWhisper !== false,
       demoMode: !!obj.demoMode,
       reciteVeil: obj.reciteVeil !== false,
+      startCountdown: Number.isFinite(cdRaw) ? clamp(Math.round(cdRaw), 0, 10) : 3,
       whisperVolume: !Number.isNaN(vol) && vol >= 0 ? clamp(vol, 0, 1.0) : 0.85,
       whisperPan: pan,
       micDeviceId: typeof obj.micDeviceId === 'string' ? obj.micDeviceId : '',
@@ -108,6 +110,7 @@ function loadUiPrefs() {
       autoWhisper: true,
       demoMode: false,
       reciteVeil: true,
+      startCountdown: 3,
       whisperVolume: 0.85,
       whisperPan: 'both',
       micDeviceId: '',
@@ -190,6 +193,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     hold_seconds: 0, whisper_pending: false, ready_for_prompt: false, perf: {},
   })
   const [resumeInfo, setResumeInfo] = useState(null)
+  const [countdown, setCountdown] = useState(null)
   const [requesting, setRequesting] = useState(false)
   const [micError, setMicError] = useState('')
   const [micLevel, setMicLevel] = useState(0)
@@ -214,6 +218,16 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const onMessageRef = useRef(null)
   const whisperRecvRef = useRef({ id: null, at: 0 })
   const lastVolumeRef = useRef(0.85)
+  const countdownTimerRef = useRef(null)
+  const countdownRunRef = useRef(0)
+
+  useEffect(() => () => {
+    countdownRunRef.current += 1
+    if (countdownTimerRef.current) {
+      clearTimeout(countdownTimerRef.current)
+      countdownTimerRef.current = null
+    }
+  }, [])
 
   useEffect(() => { configRef.current = config }, [config])
   useEffect(() => {
@@ -700,7 +714,18 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   }, [])
 
   // ---------- 控制动作 ----------
-  const startSession = useCallback(async () => {
+  const cancelCountdown = useCallback((silent = false) => {
+    countdownRunRef.current += 1
+    if (countdownTimerRef.current) {
+      clearTimeout(countdownTimerRef.current)
+      countdownTimerRef.current = null
+    }
+    setCountdown(null)
+    setRequesting(false)
+    if (!silent) notify('已取消倒计时', 'info')
+  }, [notify])
+
+  const launchSession = useCallback(async () => {
     setMicError('')
     setSummaryOpen(false)
     setResumeInfo(null)
@@ -740,6 +765,38 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       setRequesting(false)
     }
   }, [handleChunk, notify, sendWs, stopCapture])
+
+  const startSession = useCallback(() => {
+    if (countdownTimerRef.current) return
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      notify('本地服务还没连上，请稍等一下再试', 'error')
+      return
+    }
+    const seconds = clamp(Math.round(Number(uiPrefsRef.current.startCountdown ?? 3) || 0), 0, 10)
+    if (seconds <= 0) {
+      void launchSession()
+      return
+    }
+    setMicError('')
+    setSummaryOpen(false)
+    setResumeInfo(null)
+    whisperPlayer.stop()
+    setRequesting(true)
+    const run = ++countdownRunRef.current
+    const step = (left) => {
+      if (run !== countdownRunRef.current) return
+      if (left <= 0) {
+        countdownTimerRef.current = null
+        setCountdown(null)
+        setRequesting(false)
+        void launchSession()
+        return
+      }
+      setCountdown({ remaining: left, total: seconds })
+      countdownTimerRef.current = setTimeout(() => step(left - 1), 1000)
+    }
+    step(seconds)
+  }, [launchSession, notify])
 
   const pauseSession = useCallback(() => {
     standbyRef.current = false
@@ -913,6 +970,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const switchSceneMode = useCallback((mode) => {
     const next = normalizeSceneMode(mode)
     if (next === normalizeSceneMode(configRef.current.scene_mode)) return
+    if (countdownTimerRef.current) cancelCountdown(true)
     const patch = sceneModePatch(next, configRef.current)
     updateConfig(patch)
     notify(
@@ -923,7 +981,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           : '已切到演讲提词模式',
       'ok',
     )
-  }, [notify, updateConfig])
+  }, [cancelCountdown, notify, updateConfig])
 
   // ---------- 全局快捷键 ----------
   useEffect(() => {
@@ -936,6 +994,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       const mod = e.ctrlKey || e.metaKey
 
       if (key === 'Escape') {
+        if (countdown != null) { e.preventDefault(); cancelCountdown(); return }
         if (shortcutsOpen) { e.preventDefault(); setShortcutsOpen(false); return }
         if (summaryOpen) { setSummaryOpen(false); return }
         if (editorOpen) { setEditorOpen(false); return }
@@ -1031,7 +1090,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
-    shortcutsOpen, settingsOpen, editorOpen, summaryOpen, drawer, requesting,
+    countdown, cancelCountdown, shortcutsOpen, settingsOpen, editorOpen, summaryOpen, drawer, requesting,
     startSession, pauseSession, resumeSession, finishSession, toggleHold,
     skipCue, restartCue, stepCue, replayWhisper, toggleMute, toggleFullscreen,
     adjustThreshold, switchSceneMode, notify,
@@ -1332,6 +1391,18 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             veil={reciteVeil}
             onToggleVeil={() => updateUiPrefs({ reciteVeil: !reciteVeil })}
           />
+
+          {countdown ? (
+            <div className="countdown-overlay" role="status" aria-live="assertive">
+              <div className="countdown-card">
+                <span className="countdown-kicker">{uiPrefs.demoMode ? '演示模式 · 准备开讲' : '准备开讲'}</span>
+                <div className="countdown-number">{countdown.remaining}</div>
+                <b className="countdown-title">倒计时结束后自动开始</b>
+                <p>共 {countdown.total} 秒 · 按 <kbd>Esc</kbd> 可取消</p>
+                <button type="button" className="btn btn-sm btn-soft" onClick={() => cancelCountdown()}>取消倒计时</button>
+              </div>
+            </div>
+          ) : null}
 
           {uiPrefs.demoMode ? (
             <DemoStrip

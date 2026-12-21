@@ -235,6 +235,8 @@ export default function SettingsSheet({
   const volumeRaw = Number(uiPrefs.whisperVolume)
   const volumeValue = Number.isFinite(volumeRaw) ? Math.max(0, Math.min(1, volumeRaw)) : 0.85
   const volumePct = Math.round(volumeValue * 100)
+  const countdownRaw = Number(uiPrefs.startCountdown)
+  const startCountdown = Number.isFinite(countdownRaw) ? Math.max(0, Math.min(10, Math.round(countdownRaw))) : 3
   const llmPrewarmed = ollama.prewarmed && !ollama.warming
 
   const speakerEffectiveThreshold = speakerState && speakerState.threshold != null
@@ -316,6 +318,29 @@ export default function SettingsSheet({
                 <p className="sheet-hint">背诵递进默认 3 次机会：首 3 个字/词引子 → 补充到 8 个字/词 → 完整句（「同一句最多提醒」选 2 次则为引子 → 完整句，选 1 次直接完整句）。下方「提示模式」只作用于演讲提词。</p>
               </>
             ) : null}
+
+            <div className="sheet-row" style={{ marginTop: 14 }}>
+              <div>
+                <b>首次开讲倒计时</b>
+                <span>点击开始演讲 / 背诵后，先显示倒计时再自动开启麦克风；每次重新开讲都会生效，0 秒为立即开始（倒计时中可按 Esc 取消）</span>
+              </div>
+              <b>{startCountdown} 秒</b>
+            </div>
+            <input
+              type="range"
+              className="range range-orange"
+              min="0"
+              max="10"
+              step="1"
+              value={startCountdown}
+              onChange={(e) => updateUiPrefs({ startCountdown: Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))) })}
+              aria-label="首次开讲倒计时"
+            />
+            <div className="range-ticks">
+              <span>0 秒 立即开始</span>
+              <span>3 秒 推荐</span>
+              <span>10 秒 从容准备</span>
+            </div>
           </section>
 
           <section className="sheet-section">

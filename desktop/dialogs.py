@@ -350,6 +350,31 @@ class SettingsDialog(QDialog):
         g.addWidget(_hint("最低可设 1.0 秒：适合背诵和节奏较快的演讲；1.0 秒内短暂换气可能更容易触发提示。", "SmallMuted"))
         layout.addWidget(group)
 
+        # 首次开讲倒计时
+        group = QGroupBox("首次开讲倒计时")
+        g = QVBoxLayout(group)
+        g.setSpacing(8)
+        head = QHBoxLayout()
+        head.addWidget(_hint("点开始演讲 / 背诵后先倒计时，再自动开启麦克风", "Muted"))
+        head.addStretch(1)
+        self.countdown_value = QLabel("3 秒")
+        self.countdown_value.setStyleSheet(f"color: {ACCENT}; font-size: 17px; font-weight: 700;")
+        head.addWidget(self.countdown_value)
+        g.addLayout(head)
+        self.countdown_slider = QSlider(Qt.Horizontal)
+        self.countdown_slider.setRange(0, 10)
+        self.countdown_slider.setSingleStep(1)
+        self.countdown_slider.setPageStep(1)
+        self.countdown_slider.valueChanged.connect(self._on_countdown_changed)
+        g.addWidget(self.countdown_slider)
+        ticks = QHBoxLayout()
+        for text in ("0 秒立即开始", "3 秒推荐", "10 秒从容准备"):
+            ticks.addWidget(_hint(text, "SmallMuted", wrap=False))
+        ticks.addStretch(1)
+        g.addLayout(ticks)
+        g.addWidget(_hint("每次重新开讲都会生效；倒计时期间可按 Esc 或点「取消倒计时」中止。", "SmallMuted"))
+        layout.addWidget(group)
+
         # 提示策略
         group = QGroupBox("提示策略与提醒次数")
         g = QVBoxLayout(group)
@@ -655,6 +680,9 @@ class SettingsDialog(QDialog):
         self.recite_veil_cb.setEnabled(scene == "recite")
         self.threshold_slider.setValue(int(round(float(c.get("threshold") or 2.0) * 10)))
         self.threshold_value.setText(f"{float(c.get('threshold') or 2.0):.1f} s")
+        cd = max(0, min(10, int(round(float(u.get("start_countdown", 3) or 0)))))
+        self.countdown_slider.setValue(cd)
+        self.countdown_value.setText(f"{cd} 秒")
         mode = str(c.get("hint_mode") or "resume_stop")
         midx = self.hint_mode_combo.findData(mode)
         self.hint_mode_combo.setCurrentIndex(midx if midx >= 0 else 0)
@@ -738,6 +766,11 @@ class SettingsDialog(QDialog):
         seconds = round(value / 10.0, 1)
         self.threshold_value.setText(f"{seconds:.1f} s")
         self._emit_config({"threshold": seconds})
+
+    def _on_countdown_changed(self, value: int) -> None:
+        seconds = max(0, min(10, int(value)))
+        self.countdown_value.setText(f"{seconds} 秒")
+        self._emit_ui({"start_countdown": seconds})
 
     def _on_hint_mode_changed(self, index: int) -> None:
         if self._updating or index < 0:
