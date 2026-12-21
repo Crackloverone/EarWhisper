@@ -4,6 +4,39 @@
 
 ---
 
+## v1.3.0 —— 2026-12-21 10:18（UTC+8）
+
+**版本定位**：同一套后端、前端、模型与数据，新增独立的桌面 GUI 客户端版；原有 Web 版入口保持兼容，两个版本可同时存在。
+
+### 1. 新增桌面 GUI 客户端（`desktop/`）
+
+- **原生窗口封装**：新增 `desktop/main.py`，使用 `pywebview`（Windows 走系统自带 WebView2 / Edge）创建独立桌面窗口，标题「耳语提词 · 桌面版」，不再依赖浏览器地址栏与标签页；窗口启动时先展示品牌启动画面，后端就绪后直接进入提词台 `#/studio`。
+- **自动后端管理**：新增 `desktop/runtime.py`。启动时自动探测本机是否已有 EarWhisper 服务（默认端口、8000、8010），若 Web 版或另一个 GUI 已运行则直接复用、不重复加载约 1GB 模型；端口被其它项目占用时自动顺延到空闲端口；由本客户端启动的 uvicorn 后端在窗口关闭时优雅停止，复用已有服务时不会误停它。
+- **高 DPI 与窗口体验**：启动前声明 Per-Monitor DPI 感知，按系统工作区自动计算窗口尺寸并居中（上限 1480×920，最小 980×640），避免高缩放屏幕下窗口超出显示器；新增窗口图标 `desktop/icon.ico`（暖橙底声波标识），聊天/设置等 `localStorage` 偏好保存到 `data/gui_profile/`（`private_mode=False`）。
+- **路径与打包适配**：模型、前端产物、数据目录支持环境变量覆盖；开发模式沿用仓库 `data/`，冻结后的独立 exe 若在仓库外运行则数据与日志落到 `%LOCALAPPDATA%\EarWhisper\data`；exe 会按 `EAR_MODELS_DIR` → exe 同级 `models/` → 上级目录的顺序查找本地模型；桌面日志写入 `data/logs/desktop.log`，启动失败时在窗口内展示错误原因、路径与堆栈。
+- **桌面接口与自检**：窗口暴露 `window.pywebview.api`（`get_info / open_data_dir / open_logs_dir`）；提供 `python desktop/main.py --check`（打印路径解析）与 `--headless-check`（不打开窗口，启动/接入后端并验证健康接口）用于排障。
+
+### 2. 双版本启动方式
+
+| 版本 | 启动入口 | 访问方式 |
+| --- | --- | --- |
+| Web 版 | `start.bat` / `start.ps1` | 浏览器打开 `http://127.0.0.1:8000/` |
+| GUI 桌面版（源码） | `start-gui.bat` / `start-gui.ps1` / `python -X utf8 desktop\main.py` | 弹出独立桌面窗口并直接进入提词台 |
+| GUI 桌面版（打包 exe，可选） | `build_gui.ps1` → `gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe` | 双击 exe；`models/` 放在 exe 同级或由 `EAR_MODELS_DIR` 指定 |
+
+- 新增 `requirements-gui.txt`（在 `requirements.txt` 基础上追加 `pywebview==6.2.1`、可选打包依赖 `pyinstaller==6.16.0`）。
+- 新增 `build_gui.ps1`：PyInstaller 文件夹版打包脚本，内嵌前端 `frontend/dist`、图标与后端依赖；为控制体积默认排除 `torch` / `transformers`（约 500MB），打包版的语义兜底会显示未加载，其余语音识别、对齐、声纹、提词、语音助手与背诵模式均可用；源码方式启动 GUI 仍保留完整语义能力。
+- `.gitignore` 新增 `build_gui/`、`gui_dist/`、`data/logs/`、`data/gui_profile/`，避免打包产物与运行日志进入 Git。
+
+### 3. 验证情况
+
+- 新增 `tests/test_desktop.py` 共 13 项测试：源码/冻结目录布局、环境变量覆盖、`.env` 加载、复用已有后端、端口占用探测、启动等待与线程异常退出等。
+- 全量后端测试通过（103 passed）；前端构建产物沿用 v1.2.0 构建，无需重新构建。
+- 实机冒烟验证：`start-gui` 窗口可正常创建并显示「耳语提词 · 桌面版」标题与图标，加载 `#/studio` 后界面正常渲染；已有 Web 后端运行时 GUI 能自动复用，关闭 GUI 后原有后端保持存活；`--headless-check` 可完成独立启动并返回 `version=1.3.0`。
+- 已完成 PyInstaller 打包实测：`gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe` 可独立启动并加载内嵌前端、找到仓库 `models/`、返回 `version=1.3.0`，打包目录约 290 MB（不含约 1 GB 的 `models/`）。
+
+---
+
 ## v1.2.0 —— 2026-12-21 08:41（UTC+8）
 
 **版本定位**：在 v1.1.1 基础上新增「背诵助记」场景与语音助手「小爱同学」，并把此前尚未入库的稿本交互式分段、蓝牙媒体键一并纳入本版本。

@@ -10,6 +10,12 @@ data/cache/
 data/scripts.json
 data/speaker_profile.json
 data/server*.log
+data/logs/
+data/gui_profile/
+
+# 桌面客户端打包产物（体积较大，按需本地生成）
+build_gui/
+gui_dist/
 
 # 前端依赖与构建缓存
 frontend/node_modules/

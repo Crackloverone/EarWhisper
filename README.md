@@ -9,6 +9,26 @@
 
 ---
 
+## 两个版本：Web 端与 GUI 桌面客户端（v1.3.0）
+
+同一套后端、前端界面、模型与数据目录，提供两种使用形态：
+
+| 版本 | 启动方式 | 特点 |
+| --- | --- | --- |
+| **Web 版** | 双击 `start.bat`，或 `pwsh -File .\start.ps1` | 浏览器访问 `http://127.0.0.1:8000/`，原有使用方式完全不变 |
+| **GUI 桌面版（源码启动）** | 双击 `start-gui.bat`，或 `pwsh -File .\start-gui.ps1` | 弹出独立桌面窗口（`pywebview` / 系统 WebView2），显示启动画面后直接进入 `#/studio` 提词台；关闭窗口自动停止由它启动的后端 |
+| **GUI 桌面版（打包 exe，可选）** | 运行 `build_gui.ps1` 后双击 `gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe` | 独立文件夹版，无需浏览器地址栏；`models/` 放在 exe 同级目录或设置 `EAR_MODELS_DIR` |
+
+GUI 版要点：
+
+- 安装桌面依赖：`python -m pip install -r requirements-gui.txt`（包含 `pywebview==6.2.1` 与可选打包依赖 `pyinstaller`）。
+- 端口与复用：默认优先复用本机已运行的 EarWhisper 服务（Web 版或另一个窗口），避免重复加载模型；端口被其它项目占用时自动顺延；只有由本窗口启动的后端会在关窗时停止。
+- 路径规则：开发模式与 Web 版共用 `models/`、`data/`、`frontend/dist`；打包 exe 在仓库外独立运行时数据与日志写入 `%LOCALAPPDATA%\EarWhisper\data`，日志固定记录到 `data/logs/desktop.log`，模型按「`EAR_MODELS_DIR` → exe 同级 `models/` → 上级目录」查找。
+- 打包说明：`build_gui.ps1` 生成 `gui_dist\EarWhisper-GUI\` 并写入《使用说明.txt》。为控制体积默认排除 `torch` / `transformers`（约 500MB），此时打包版的中文语义兜底会显示未加载；其余识别、对齐、声纹、提词、小爱同学与背诵模式均可正常使用。需要完整语义能力时请用源码方式 `start-gui.bat`。
+- 自检命令：`python -X utf8 desktop\main.py --check`（查看路径解析）与 `python -X utf8 desktop\main.py --headless-check`（不弹窗，启动/接入后端并检查 `/api/health`）。
+
+---
+
 ## 中英双语演讲稿版本（`bilingual` 分支）
 
 在保留中文版（`zh-cn-backup` 分支 / `v1.0.1-zh-cn` 标签）的基础上，当前分支支持**纯英文稿**与**中英混合稿**：
@@ -64,6 +84,13 @@
   - `小爱同学，下一句` / `上一句` / `重来这句`：跳转或回退。
   - `小爱同学，暂停`：进入语音待机（麦克风保持待机，只等唤醒指令），说 `小爱同学，继续` 或 `小爱同学，从第三段开始` 会自动恢复；手动按空格 / 按钮暂停仍会关闭麦克风。
 - **其它**：演示模式新增「小爱同学」快捷按钮；`/api/health` 新增 `recite_mode / recite_hint_stages / voice_assistant / wake_word / assistant_commands`；后端版本与前端版本均为 `1.2.0`。
+
+### v1.3.0 双版本：Web 端 + GUI 桌面客户端（2026-12-21）
+
+- **桌面客户端**：新增 `desktop/`，用 `pywebview` 创建原生桌面窗口并直接进入提词台；启动画面、窗口图标、高 DPI 自适应与居中显示均已处理。
+- **自动后端管理**：优先复用已运行的 EarWhisper 服务，否则在后台线程启动 uvicorn 并自动选择空闲端口；窗口关闭时只停止由本客户端启动的后端。
+- **双入口**：Web 版继续使用 `start.bat` / `start.ps1`；GUI 版使用 `start-gui.bat` / `start-gui.ps1`；另提供 `requirements-gui.txt` 与 `build_gui.ps1` 可选打包 Windows 文件夹版 exe。
+- **其它**：后端版本与前端版本更新为 `1.3.0`；详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 双语版新增本地模型
 
@@ -132,6 +159,20 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 - 后端在前台启动并打印日志，就绪后自动打开 `http://127.0.0.1:8000`；
 - 按 `Ctrl+C` 停止服务；可用 `-NoBrowser` 不自动开浏览器，`-Port 8010` 换端口；
 - 若服务已在运行，脚本会直接打开页面。
+
+### 桌面 GUI 客户端（Windows）
+
+```powershell
+cd <项目目录>
+python -m pip install -r requirements-gui.txt
+.\start-gui.bat
+# 或指定端口 / 调试模式
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\start-gui.ps1 -Port 8010 -DebugMode
+```
+
+- GUI 版与 Web 版共用同一套 `models/`、`data/` 与 `frontend/dist`，不会重复安装模型；
+- 若 Web 版已经在运行，桌面窗口会自动接入该服务；直接双击 `start-gui.bat` 不会打开浏览器；
+- 需要单文件/文件夹版 exe 时运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_gui.ps1`，产物位于 `gui_dist\EarWhisper-GUI\`。
 
 ### 手动启动
 

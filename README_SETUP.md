@@ -279,6 +279,35 @@ python -X utf8 -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
 
 启动后打开 <http://127.0.0.1:8000>。首次启动加载模型约 5–15 秒（双语模型懒加载/后台预热）。
 
+### 5.1.1 桌面 GUI 客户端（与 Web 版二选一或同时使用）
+
+项目 v1.3.0 起提供 GUI 桌面客户端，与 Web 版共用同一套后端、`models/`、`data/` 与 `frontend/dist`：
+
+```powershell
+# 首次使用先安装桌面窗口依赖（pywebview，可选打包依赖 PyInstaller）
+python -m pip install -r requirements-gui.txt
+
+# 启动桌面窗口（直接进入提词台，不使用浏览器地址栏）
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\start-gui.ps1
+
+# 或双击 / 在 cmd 中
+.\start-gui.bat
+
+# 指定端口、打开调试
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\start-gui.ps1 -Port 8010 -DebugMode
+```
+
+- 如果 Web 版已在 8000 端口运行，GUI 会自动复用该后端，不重复加载模型；关闭 GUI 窗口不会停止被复用的 Web 服务。
+- 桌面日志与数据位于 `data\logs\desktop.log`、`data\`；打包 exe 在仓库外独立运行时使用 `%LOCALAPPDATA%\EarWhisper\data`。
+- 可选打包独立 exe（体积不含 `models/`）：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_gui.ps1
+# 产物：gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe
+```
+
+打包版默认不内嵌 `torch` / `transformers`（约 500MB），中文语义兜底会显示未加载；其余核心功能可用。将 `models\` 放到 exe 同级目录，或设置 `EAR_MODELS_DIR` 指向模型目录即可。需要完整语义能力时直接使用源码方式 `start-gui.bat`。
+
 ### 5.2 自检模型是否齐全
 
 ```powershell
@@ -311,7 +340,7 @@ $h.models.speaker      | Format-List available, enabled, error
 python -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-预期 `80 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
+预期 `103 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
 
 ---
 
@@ -321,6 +350,8 @@ python -X utf8 -m pytest tests -q -p no:cacheprovider
 - **英文 Piper 没声音或读不全**：确认 `models/vits-piper-en_US-lessac-medium/` 下同时有 `en_US-lessac-medium.onnx`、`tokens.txt` 与 `lexicon.txt`（共享词典必须重命名为 `lexicon.txt`，不是 `lexicon-en-us.txt`）。
 - **中文 TTS 没有声音**：确认 `vits-piper-zh_CN-xiao_ya-medium/` 下有 `zh_CN-xiao_ya-medium.onnx`、`lexicon.txt`、`tokens.txt` 与 `date.fst`、`phone.fst`、`number.fst`；只装 `xiaoyu` 也可以运行，但 `.env` 的 `EAR_VOICE` 需改为 `xiaoyu`。
 - **`start.ps1` 找不到 Python**：设置 `EAR_PYTHON` 指向已安装 `requirements.txt` 依赖的 `python.exe`，或直接手动执行 `python -X utf8 -m uvicorn backend.app:app`。
+- **GUI 版提示缺少 pywebview**：执行 `python -m pip install -r requirements-gui.txt`；若窗口创建失败，请确认系统已安装 WebView2 运行时（Windows 11 通常自带），或继续使用 `start.bat` Web 版。
+- **GUI 版 / 打包 exe 找不到模型**：把 `models\` 放到 exe 同级目录，或设置 `EAR_MODELS_DIR` 指向模型目录；源码启动时确认仓库根目录下存在 `models\`。
 - **端口 8000 被占用**：`.\start.ps1 -Port 8010`，或在 `.env` 设置 `EAR_PORT=8010`。
 - **前端页面 404 或空白**：确认 `frontend/dist/index.html` 存在；若被删掉，在 `frontend/` 下执行 `npm install && npm run build`。
 - **Ollama 超时 / 英文语义不可用**：确认 Ollama 已启动且 `ollama list` 中有 `qwen2.5:3b` 与 `bge-m3`；首次冷启动可稍等再刷新 `/api/health`。纯离线时需提前 `ollama pull` 好模型。
@@ -329,4 +360,4 @@ python -X utf8 -m pytest tests -q -p no:cacheprovider
 
 ---
 
-*最后更新：2026-12-21 · 对应版本：EarWhisper v1.2.0（轻量化仓库，模型仍需按本文自行下载）*
+*最后更新：2026-12-21 · 对应版本：EarWhisper v1.3.0（轻量化仓库，模型仍需按本文自行下载）*
