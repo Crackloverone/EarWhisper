@@ -520,29 +520,72 @@ def _parse_pcm_frame(data: bytes):
     return data, None
 
 
-def _presenter_voiceprint_payload(dim: int, samples_ms: int) -> dict:
+PRESENTER_VOICEPRINT_MIN_SAMPLES = int(16000 * 1.2)
+PRESENTER_VOICEPRINT_STEP_SAMPLES = int(16000 * 2.0)
+PRESENTER_VOICEPRINT_PRE_SAMPLES = int(16000 * 4.0)
+PRESENTER_VOICEPRINT_TOTAL_MS_BASE = 1000.0 / 16000.0
+
+
+def _presenter_voiceprint_payload(dim: int, samples_ms: int, updates: int = 1) -> dict:
     return {"locked": True, "source": "presentation_voiceprint", "dim": int(dim),
-            "samples_ms": int(samples_ms), "label": "主讲人"}
+            "samples_ms": int(samples_ms), "label": "主讲人", "role": "student",
+            "progressive": True, "updates": int(updates)}
 
 
-async def _store_presenter_embedding(defense_ctx: dict, emb, samples_count: int, send_json) -> bool:
-    """保存汇报阶段采集到的主讲人声纹（内存 + 会话 model_config 持久化）。"""
-    if emb is None:
-        return False
+def _normalize_embedding(vec):
     try:
-        arr = np.asarray(emb, dtype=np.float32).reshape(-1)
+        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
         norm = float(np.linalg.norm(arr))
         if norm <= 1e-8 or arr.size < 32:
-            return False
-        arr = arr / norm
+            return None
+        return arr / norm
     except Exception:
+        return None
+
+
+def _blend_presenter_embedding(old_vec, old_samples: int, new_vec, new_samples: int):
+    """逐步建模：把新一段汇报语音的声纹按样本权重平滑并入已有主讲人声纹。"""
+    old = _normalize_embedding(old_vec) if old_vec is not None else None
+    new = _normalize_embedding(new_vec)
+    if new is None:
+        return old
+    if old is None:
+        return new
+    total = max(1, int(old_samples) + int(new_samples))
+    w = float(new_samples) / float(total)
+    w = max(0.10, min(0.35, w))
+    merged = old * (1.0 - w) + new * w
+    norm = float(np.linalg.norm(merged))
+    return merged / norm if norm > 1e-8 else new
+
+
+async def _store_presenter_embedding(defense_ctx: dict, emb, samples_count: int, send_json, *,
+                                     incremental: bool = False, notify: bool = True) -> bool:
+    """保存/渐进更新汇报阶段采集到的主讲人声纹（内存 + 会话 model_config 持久化）。"""
+    new_norm = _normalize_embedding(emb)
+    if new_norm is None:
         return False
-    vec = [round(float(x), 6) for x in arr.tolist()]
-    samples_ms = int(round(float(samples_count) * 1000.0 / 16000.0))
-    meta = _presenter_voiceprint_payload(arr.size, samples_ms)
+    old_vec = defense_ctx.get("presenter_embedding") if incremental else None
+    old_samples = int(defense_ctx.get("presenter_total_samples") or 0) if old_vec is not None else 0
+    if old_vec is not None:
+        merged = _blend_presenter_embedding(old_vec, old_samples, new_norm, int(samples_count))
+        if merged is None:
+            return False
+        total_samples = old_samples + int(samples_count)
+        updates = int((defense_ctx.get("presenter_meta") or {}).get("updates") or 1) + 1
+    else:
+        merged = new_norm
+        total_samples = int(samples_count)
+        updates = 1
+    vec = [round(float(x), 6) for x in merged.tolist()]
+    samples_ms = int(round(float(total_samples) * PRESENTER_VOICEPRINT_TOTAL_MS_BASE))
+    meta = _presenter_voiceprint_payload(merged.size, samples_ms, updates)
     defense_ctx["presenter_embedding"] = vec
     defense_ctx["presenter_meta"] = meta
+    defense_ctx["presenter_total_samples"] = total_samples
+    defense_ctx["presenter_updates"] = updates
     defense_ctx["presenter_chunks"] = []
+    defense_ctx["presenter_window_n"] = 0
     defense_ctx["presenter_samples_n"] = 0
     defense_ctx["pre_chunks"] = []
     defense_ctx["pre_samples_n"] = 0
@@ -550,21 +593,25 @@ async def _store_presenter_embedding(defense_ctx: dict, emb, samples_count: int,
     if sid:
         try:
             app.state.defense_mgr.update_model_config(
-                sid, {"presenter_embedding": vec, "presenter_threshold": 0.42, "presenter": meta})
+                sid, {"presenter_embedding": vec, "presenter_threshold": 0.42,
+                      "presenter": meta, "presenter_progressive": True})
         except Exception:
             pass
-    try:
-        await send_json({"type": "defense_state", "session_id": sid, "phase": defense_ctx.get("phase") or "presentation",
-                         "active": True, "presenter_voiceprint": meta,
-                         "message": "已锁定汇报主讲人声纹，答辩环节将自动区分主讲人与其他人"})
-    except Exception:
-        pass
+    if notify:
+        try:
+            await send_json({"type": "defense_state", "session_id": sid,
+                             "phase": defense_ctx.get("phase") or "presentation",
+                             "active": True, "presenter_voiceprint": meta,
+                             "message": "已开始建立汇报主讲人声纹，答辩环节将自动确认主讲人为学生并区分评委"})
+        except Exception:
+            pass
     return True
 
 
-async def _lock_presenter_embedding(defense_ctx: dict, samples: np.ndarray, send_json) -> bool:
-    if defense_ctx.get("presenter_embedding") is not None or defense_ctx.get("presenter_locking"):
-        return defense_ctx.get("presenter_embedding") is not None
+async def _lock_presenter_embedding(defense_ctx: dict, samples: np.ndarray, send_json, *,
+                                    incremental: bool = False, notify: bool = True) -> bool:
+    if defense_ctx.get("presenter_locking"):
+        return False
     sp = getattr(app.state, "speaker", None)
     if sp is None or not getattr(sp, "available", False):
         return False
@@ -577,14 +624,21 @@ async def _lock_presenter_embedding(defense_ctx: dict, samples: np.ndarray, send
         defense_ctx["presenter_locking"] = False
     if emb is None:
         defense_ctx["presenter_chunks"] = []
+        defense_ctx["presenter_window_n"] = 0
         defense_ctx["presenter_samples_n"] = 0
+        if defense_ctx.get("presenter_embedding") is None:
+            defense_ctx["pre_chunks"] = []
+            defense_ctx["pre_samples_n"] = 0
         return False
-    return await _store_presenter_embedding(defense_ctx, emb, int(np.asarray(samples).size), send_json)
+    use_incremental = bool(incremental and defense_ctx.get("presenter_embedding") is not None)
+    return await _store_presenter_embedding(
+        defense_ctx, emb, int(np.asarray(samples).size), send_json,
+        incremental=use_incremental, notify=bool(notify and not use_incremental))
 
 
 def _collect_presenter_audio(defense_ctx: dict, pcm: bytes, session) -> Optional[np.ndarray]:
-    """从汇报阶段音频中采集主讲人语音（按能量门控；对齐开始后采集，避免混入开场主持声）。"""
-    if defense_ctx.get("presenter_embedding") is not None or defense_ctx.get("presenter_locking"):
+    """汇报阶段持续采集主讲人语音：先建立声纹，之后每积累一段语音就渐进更新。"""
+    if defense_ctx.get("presenter_locking"):
         return None
     sp = getattr(app.state, "speaker", None)
     if sp is None or not getattr(sp, "available", False):
@@ -607,30 +661,33 @@ def _collect_presenter_audio(defense_ctx: dict, pcm: bytes, session) -> Optional
         aligned = session is not None and int(getattr(session.aligner, "pos", 0)) >= 4
     except Exception:
         aligned = False
-    target = int(16000 * 1.8)
     cap = int(16000 * 3.2)
+    has_embedding = defense_ctx.get("presenter_embedding") is not None
     if aligned and not defense_ctx.get("align_seen"):
         defense_ctx["align_seen"] = True
         defense_ctx["presenter_chunks"] = []
+        defense_ctx["presenter_window_n"] = 0
         defense_ctx["presenter_samples_n"] = 0
     if aligned or defense_ctx.get("align_seen"):
         chunks = defense_ctx.setdefault("presenter_chunks", [])
         chunks.append(arr.copy())
-        total = int(defense_ctx.get("presenter_samples_n") or 0) + int(arr.size)
+        total = int(defense_ctx.get("presenter_window_n") or 0) + int(arr.size)
         while len(chunks) > 1 and total > cap:
             total -= int(chunks.pop(0).size)
+        defense_ctx["presenter_window_n"] = total
         defense_ctx["presenter_samples_n"] = total
+        target = PRESENTER_VOICEPRINT_STEP_SAMPLES if has_embedding else PRESENTER_VOICEPRINT_MIN_SAMPLES
         if total >= target:
             return np.concatenate(chunks)
         return None
-    # 兜底：若一直未对齐（例如未启用声纹门控/稿本为空），积累 4 秒有声帧后也尝试锁定
+    # 兜底：若一直未对齐（例如未启用声纹门控/稿本为空），积累 4 秒有声帧后先建立主讲人声纹
     pre = defense_ctx.setdefault("pre_chunks", [])
     pre.append(arr.copy())
     total = int(defense_ctx.get("pre_samples_n") or 0) + int(arr.size)
     while len(pre) > 1 and total > int(16000 * 4.5):
         total -= int(pre.pop(0).size)
     defense_ctx["pre_samples_n"] = total
-    if total >= int(16000 * 4.0):
+    if total >= PRESENTER_VOICEPRINT_PRE_SAMPLES:
         return np.concatenate(pre)
     return None
 
@@ -695,18 +752,20 @@ async def _defense_auto_advance(defense_ctx: dict, payload: dict, send_json) -> 
         return
     defense_ctx["auto_phase_lock"] = True
     try:
-        # 离开汇报前尽量锁定主讲人声纹（优先用已采集缓冲，其次退回会话声纹门控里的本人声纹）
+        # 离开汇报前把缓冲中剩余的主讲人语音并入声纹模型（渐进建模的最后一段）
+        chunks = defense_ctx.get("presenter_chunks") or defense_ctx.get("pre_chunks") or []
+        total = sum(int(c.size) for c in chunks)
+        if total >= int(16000 * 0.4):
+            has_emb = defense_ctx.get("presenter_embedding") is not None
+            await _lock_presenter_embedding(defense_ctx, np.concatenate(chunks), send_json,
+                                            incremental=has_emb, notify=False)
+        # 仍未建立时退回会话声纹门控里已积累的本人声纹
         if defense_ctx.get("presenter_embedding") is None:
-            chunks = defense_ctx.get("presenter_chunks") or []
-            total = sum(int(c.size) for c in chunks)
-            if total >= int(16000 * 0.8):
-                await _lock_presenter_embedding(defense_ctx, np.concatenate(chunks), send_json)
-            if defense_ctx.get("presenter_embedding") is None:
-                sess = defense_ctx.get("session")
-                gate = getattr(sess, "speaker_gate", None) if sess is not None else None
-                vp = getattr(gate, "voiceprint", None) if gate is not None else None
-                if vp is not None:
-                    await _store_presenter_embedding(defense_ctx, vp, 16000, send_json)
+            sess = defense_ctx.get("session")
+            gate = getattr(sess, "speaker_gate", None) if sess is not None else None
+            vp = getattr(gate, "voiceprint", None) if gate is not None else None
+            if vp is not None:
+                await _store_presenter_embedding(defense_ctx, vp, 16000, send_json, notify=False)
         await _apply_defense_phase(defense_ctx, "qa", send_json, auto=True,
                                    reason=str(info.get("reason") or ""),
                                    detail=str(info.get("phrase") or info.get("text") or ""))
@@ -725,6 +784,13 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
         if existing is not None:
             ctx.update({"sid": sid, "recorder": existing, "active": True,
                         "phase": ctx.get("phase") or "presentation"})
+            ctx.setdefault("presenter_chunks", [])
+            ctx.setdefault("presenter_window_n", 0)
+            ctx.setdefault("presenter_samples_n", 0)
+            ctx.setdefault("pre_chunks", [])
+            ctx.setdefault("pre_samples_n", 0)
+            ctx.setdefault("presenter_total_samples", 0)
+            ctx.setdefault("align_seen", False)
             existing.mark_reconnect()
             # 重连时恢复已持久化的主讲人声纹
             try:
@@ -734,6 +800,9 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
                     ctx["presenter_embedding"] = old_cfg["presenter_embedding"]
                     ctx["presenter_meta"] = old_cfg.get("presenter") or _presenter_voiceprint_payload(
                         len(old_cfg["presenter_embedding"]), int(16000 * 1.8))
+                    ctx["presenter_total_samples"] = int(
+                        round(float((ctx.get("presenter_meta") or {}).get("samples_ms") or 1800) * 16.0))
+                    ctx["presenter_updates"] = int((ctx.get("presenter_meta") or {}).get("updates") or 1)
             except Exception:
                 pass
             if sess is not None and not getattr(sess, "started", False):
@@ -768,6 +837,7 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
         mgr.record_event(sid, "defense_start", 0, source="client", payload={"recording_enabled": recording})
         ctx.update({"sid": sid, "recorder": rec, "active": True, "phase": "presentation",
                     "presenter_embedding": None, "presenter_meta": None, "presenter_chunks": [],
+                    "presenter_window_n": 0, "presenter_total_samples": 0, "presenter_updates": 0,
                     "presenter_samples_n": 0, "pre_chunks": [], "pre_samples_n": 0,
                     "align_seen": False, "auto_phase_lock": False, "last_auto_reason": ""})
         # 汇报阶段与演讲模式一致：启动 CoachSession 稿本对齐与耳语提词（音频由下方二进制分支同时送入）
@@ -816,6 +886,7 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
                          payload={"recording_status": rec_status.get("status")})
         ctx.update({"sid": None, "recorder": None, "active": False, "phase": "presentation",
                     "presenter_embedding": None, "presenter_meta": None, "presenter_chunks": [],
+                    "presenter_window_n": 0, "presenter_total_samples": 0, "presenter_updates": 0,
                     "presenter_samples_n": 0, "pre_chunks": [], "pre_samples_n": 0,
                     "align_seen": False, "auto_phase_lock": False, "last_auto_reason": ""})
         await send_json({"type": "defense_state", "session_id": sid, "ended": True,
@@ -896,7 +967,9 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                             pass
                         samples = _collect_presenter_audio(defense_ctx, pcm, session)
                         if samples is not None:
-                            await _lock_presenter_embedding(defense_ctx, samples, send_json)
+                            has_emb = defense_ctx.get("presenter_embedding") is not None
+                            await _lock_presenter_embedding(defense_ctx, samples, send_json,
+                                                            incremental=has_emb, notify=not has_emb)
                     continue
                 await session.feed_audio(data)
                 continue

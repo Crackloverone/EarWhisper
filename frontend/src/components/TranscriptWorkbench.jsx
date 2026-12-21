@@ -17,7 +17,7 @@ const STAGE_LABELS = {
   resuming_after_realtime: '实时答辩结束，恢复处理', failed: '失败', cancelled: '已取消',
 }
 
-const ROLE_LABELS = { unknown: '未确认', student: '学生', teacher: '教师', other: '其他' }
+const ROLE_LABELS = { unknown: '待自动确认', student: '学生', teacher: '教师', other: '其他' }
 
 function fmtTime(ts) {
   if (!ts) return '—'
@@ -172,8 +172,6 @@ export default function TranscriptWorkbench({ initialSessionId = '', onClose, on
     () => api.offlineUndoSegment(runId, seg.segment_id), '已撤销该分段最近一次修订')
   const renameSpeaker = (cid, name) => runAction(
     () => api.offlineEditSpeaker(runId, cid, { display_name: name }), '已重命名说话人')
-  const roleSpeaker = (cid, role) => runAction(
-    () => api.offlineEditSpeaker(runId, cid, { role }), '已确认角色（人工确认）')
   const mergeSpeaker = (cid, target) => runAction(
     () => api.offlineEditSpeaker(runId, cid, { merged_into: target }), '已合并说话人簇')
   const undoSpeaker = (cid) => runAction(
@@ -440,7 +438,7 @@ export default function TranscriptWorkbench({ initialSessionId = '', onClose, on
                     ) : null}
 
                     <SpeakerPanel speakers={speakers} busy={busy} shortMerges={data.short_segment_merges || detail?.short_segment_merges || []}
-                      onRename={renameSpeaker} onRole={roleSpeaker} onMerge={mergeSpeaker} onUndo={undoSpeaker} />
+                      onRename={renameSpeaker} onMerge={mergeSpeaker} onUndo={undoSpeaker} />
 
                     <details className="tw-terms">
                       <summary>

@@ -386,7 +386,7 @@ class OfflineEditMixin:
             f"- 转写版本：v{run['version_no']}（`{run_id}`）",
             f"- 模型版本：`{run['model_revision']}`" + ("（测试替身适配器，非真实模型结果）" if run.get("fake_adapter") else ""),
             f"- 时间轴：start_ms/end_ms 为采集时间轴；wav_start_ms/wav_end_ms 对应原音频 `{run['audio_url']}` 可回听片段",
-            f"- 说话人阶段：{run['speaker_status']}；角色与姓名均为人工确认项，未知说话人不代表真实身份", "",
+            f"- 说话人阶段：{run['speaker_status']}；角色由汇报阶段主讲人声纹自动确认（主讲人=学生，其他发言人=教师），显示名称可重命名；未匹配角色不代表真实身份", "",
             "## 说话人", "| 簇 | 显示名称 | 角色 | 来源 | 是否合并 |", "|---|---|---|---|---|",
         ]
         for sp in detail["speakers"]:

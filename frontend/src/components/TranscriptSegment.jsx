@@ -36,7 +36,8 @@ export default function TranscriptSegment({
   const flags = seg.quality_flags || []
   const speakerOptions = speakers.filter((s) => !s.is_merged)
   const colorIdx = Math.max(0, speakerOptions.findIndex((s) => s.cluster_id === seg.speaker_cluster))
-  const roleText = { unknown: '角色未确认', student: '学生', teacher: '教师', other: '其他' }[seg.role] || seg.role
+  const roleText = { unknown: '待自动确认', student: '学生', teacher: '教师', other: '其他' }[seg.role] || seg.role
+  const roleSourceText = seg.role === 'unknown' ? '' : (seg.role_source === 'manual' ? '手动修订' : '声纹自动确认')
   const allSugs = seg.suggestions || []
   const primarySugs = allSugs.filter((s) => !s.default_collapsed)
   const foldedSugs = allSugs.filter((s) => s.default_collapsed)
@@ -99,7 +100,7 @@ export default function TranscriptSegment({
         <span className="tw-wavrange" title="原录音 WAV 中的回听范围">
           <MapPin size={11} /> WAV {fmtMs(seg.wav_start_ms)}–{fmtMs(seg.wav_end_ms)}
         </span>
-        <span className={`tw-role tw-role-${seg.role}`}>{roleText}</span>
+        <span className={`tw-role tw-role-${seg.role}`}>{roleText}{roleSourceText ? ` · ${roleSourceText}` : ''}</span>
         {seg.edited_fields && seg.edited_fields.length ? <span className="tw-chip tw-chip-edit">已人工修订</span> : null}
         {flags.map((f) => <span key={f} className="tw-chip tw-chip-warn" title={f}>{flagLabel(f)}</span>)}
       </div>
@@ -127,19 +128,9 @@ export default function TranscriptSegment({
             ))}
           </select>
         </label>
-        <label>
-          角色
-          <select
-            value={seg.role || 'unknown'}
-            disabled={!editable}
-            onChange={(e) => onEdit(seg, { role: e.target.value })}
-          >
-            <option value="unknown">未确认</option>
-            <option value="student">学生</option>
-            <option value="teacher">教师</option>
-            <option value="other">其他</option>
-          </select>
-        </label>
+        <span className="tw-role-readonly" title="角色由汇报阶段主讲人声纹自动确认">
+          角色：{roleText}{roleSourceText ? `（${roleSourceText}）` : ''}
+        </span>
         <span className="tw-source" title={`时间来源：${seg.time_source}；模型原文保留不改`}>{seg.time_source}</span>
         <div className="tw-seg-actions">
           {dirty ? (

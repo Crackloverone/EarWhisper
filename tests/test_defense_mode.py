@@ -175,7 +175,9 @@ def test_assign_presenter_roles_voiceprint():
     assert info["detected"] is True and info["cluster_id"] == "spk_0"
     by_cid = {x["cluster_id"]: x for x in infos}
     assert by_cid["spk_0"]["role"] == "student" and by_cid["spk_0"]["display_name"] == "主讲人"
+    assert by_cid["spk_0"]["role_source"] == "voiceprint" and by_cid["spk_0"]["verified"] is True
     assert by_cid["spk_1"]["role"] == "teacher" and by_cid["spk_1"]["role_source"] == "voiceprint"
+    assert by_cid["spk_1"]["verified"] is True
     assert by_cid["spk_2"]["role"] == "teacher" and by_cid["spk_2"]["display_name"].startswith("评委")
     assert segments[0]["role"] == "student" and segments[2]["role"] == "student"
     assert segments[1]["role"] == "teacher" and segments[3]["role"] == "teacher"
@@ -192,3 +194,72 @@ def test_assign_presenter_roles_requires_confident_match():
     assert info["available"] is True and info["detected"] is False
     assert "role" not in segments[0]
     assert "role" not in infos[0]
+
+
+def test_presenter_voiceprint_progressive_modeling():
+    """汇报阶段持续采集并渐进更新主讲人声纹；首个模型建立后继续按步长融合。"""
+    from backend import app as app_mod
+
+    class _Align:
+        pos = 12
+
+    class _Sess:
+        aligner = _Align()
+
+    class _Sp:
+        available = True
+
+    had_speaker = hasattr(app_mod.app.state, "speaker")
+    old_speaker = getattr(app_mod.app.state, "speaker", None)
+    app_mod.app.state.speaker = _Sp()
+    try:
+        # 20ms 有声帧
+        tone = np.sin(np.linspace(0, 220 * np.pi, 320)).astype(np.float32) * 0.25
+        pcm = (tone * 32767).astype("<i2").tobytes()
+        ctx = {
+            "phase": "presentation", "presenter_embedding": None, "presenter_meta": None,
+            "presenter_chunks": [], "presenter_window_n": 0, "presenter_samples_n": 0,
+            "presenter_total_samples": 0, "pre_chunks": [], "pre_samples_n": 0,
+            "align_seen": False, "presenter_locking": False,
+        }
+        first = None
+        for _ in range(120):
+            first = app_mod._collect_presenter_audio(ctx, pcm, _Sess())
+            if first is not None:
+                break
+        assert first is not None and len(first) >= app_mod.PRESENTER_VOICEPRINT_MIN_SAMPLES
+
+        async def _send(_payload):
+            return None
+
+        emb1 = np.zeros(32, dtype=np.float32)
+        emb1[0] = 1.0
+        assert asyncio.run(app_mod._store_presenter_embedding(
+            ctx, emb1, len(first), _send, incremental=False, notify=False)) is True
+        assert ctx["presenter_meta"]["progressive"] is True and ctx["presenter_meta"]["updates"] == 1
+        assert ctx["presenter_chunks"] == [] and ctx["presenter_window_n"] == 0
+
+        second = None
+        for _ in range(220):
+            second = app_mod._collect_presenter_audio(ctx, pcm, _Sess())
+            if second is not None:
+                break
+        assert second is not None and len(second) >= app_mod.PRESENTER_VOICEPRINT_STEP_SAMPLES
+
+        emb2 = np.zeros(32, dtype=np.float32)
+        emb2[0], emb2[1] = 0.8, 0.6
+        old_vec = ctx["presenter_embedding"]
+        assert asyncio.run(app_mod._store_presenter_embedding(
+            ctx, emb2, len(second), _send, incremental=True, notify=False)) is True
+        assert ctx["presenter_meta"]["updates"] == 2
+        assert ctx["presenter_total_samples"] > len(first)
+        assert ctx["presenter_meta"]["samples_ms"] > int(len(first) * 1000 / 16000)
+        new_vec = np.asarray(ctx["presenter_embedding"], dtype=np.float32)
+        assert abs(float(np.linalg.norm(new_vec)) - 1.0) < 1e-4
+        # 渐进融合：既保留旧模型，又向新样本偏移
+        assert new_vec[0] < old_vec[0] and new_vec[1] > abs(old_vec[1])
+    finally:
+        if had_speaker:
+            app_mod.app.state.speaker = old_speaker
+        elif hasattr(app_mod.app.state, "speaker"):
+            delattr(app_mod.app.state, "speaker")

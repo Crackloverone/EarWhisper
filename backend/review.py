@@ -320,7 +320,7 @@ def make_review_items(segments: list[dict]) -> dict:
                     metadata={"subtype": "unconfirmed_role", "raw_role": role_info["raw_role"],
                               "raw_role_source": role_info["raw_role_source"],
                               "question_mark_present": bool("?" in text or "？" in text),
-                              "note": "说话人角色未经人工确认，保持匿名，不判定为老师提问"},
+                              "note": "说话人角色未匹配到主讲人声纹（保持匿名），不判定为老师提问"},
                 )
                 items.append(item)
             last_processed_role = "unconfirmed"

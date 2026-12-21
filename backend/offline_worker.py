@@ -353,6 +353,7 @@ def assign_presenter_roles(infos: list, segments: list, emb_seg_positions: list,
         is_presenter = info["cluster_id"] in presenter_cids
         info["role"] = "student" if is_presenter else "teacher"
         info["role_source"] = "voiceprint"
+        info["verified"] = True
         if is_presenter:
             info["display_name"] = "主讲人"
         else:

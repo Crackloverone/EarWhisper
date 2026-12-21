@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react'
 import { Check, GitMerge, RotateCcw, Users } from 'lucide-react'
 import { fmtMs } from '../lib/format'
 
-const ROLE_NAMES = { unknown: '未确认', student: '学生', teacher: '教师', other: '其他' }
+const ROLE_NAMES = { unknown: '待自动确认', student: '学生', teacher: '教师', other: '其他' }
+const SOURCE_NAMES = { voiceprint: '声纹自动确认', manual: '手动修订', verified: '自动确认' }
 
-export default function SpeakerPanel({ speakers, busy, onRename, onRole, onMerge, onUndo, shortMerges = [] }) {
+export default function SpeakerPanel({ speakers, busy, onRename, onMerge, onUndo, shortMerges = [] }) {
   const [names, setNames] = useState({})
   useEffect(() => {
     const next = {}
@@ -23,7 +24,7 @@ export default function SpeakerPanel({ speakers, busy, onRename, onRole, onMerge
     <section className="tw-panel tw-speakers">
       <div className="tw-panel-head">
         <h4><Users size={15} /> 说话人（{active.length} 个有效簇）</h4>
-        <span className="tw-muted">聚类仅按声纹相似度分组；角色与姓名必须由你人工确认，未确认不代表任何真实身份。</span>
+        <span className="tw-muted">角色自动确认：汇报中逐步建模的主讲人声纹对应「学生（主讲人）」，其他发言人对应「教师（评委）」；姓名可按需重命名或合并簇。</span>
       </div>
       <div className="tw-speaker-grid">
         {active.map((s, i) => (
@@ -32,7 +33,9 @@ export default function SpeakerPanel({ speakers, busy, onRename, onRole, onMerge
               <span className="tw-dot" />
               <b>{s.display_name}</b>
               <span className="tw-muted">{s.cluster_id} · {s.own_segment_count} 段 / {fmtMs(s.own_duration_ms)}</span>
-              {s.role !== 'unknown' ? <span className={`tw-chip tw-chip-role-${s.role}`}>{ROLE_NAMES[s.role]} · 已人工确认</span> : <span className="tw-chip">角色待确认</span>}
+              {s.role !== 'unknown'
+                ? <span className={`tw-chip tw-chip-role-${s.role}`}>{ROLE_NAMES[s.role]} · {SOURCE_NAMES[s.role_source] || '自动确认'}</span>
+                : <span className="tw-chip">待自动确认</span>}
             </div>
             <div className="tw-speaker-row">
               <input
@@ -48,14 +51,8 @@ export default function SpeakerPanel({ speakers, busy, onRename, onRole, onMerge
                 <Check size={13} /> 重命名
               </button>
             </div>
-            <div className="tw-speaker-row">
-              {['student', 'teacher', 'unknown'].map((role) => (
-                <button key={role} type="button" disabled={busy || s.role === role}
-                  className={`btn btn-sm ${s.role === role ? 'btn-primary' : 'btn-ghost'}`}
-                  onClick={() => onRole(s.cluster_id, role)}>
-                  {role === 'student' ? '确认为学生' : role === 'teacher' ? '确认为教师' : '设为未确认'}
-                </button>
-              ))}
+            <div className="tw-speaker-row tw-speaker-role-readonly">
+              <span className="tw-muted">角色由主讲人声纹自动确认，无需手动点击确认。</span>
             </div>
             <div className="tw-speaker-row">
               <label>

@@ -4,6 +4,25 @@
 
 ---
 
+## v1.6.2 —— 2026-12-21（UTC+8）
+
+**版本定位**：答辩工作台角色确认改为声纹自动确认，主讲人声纹改为汇报过程渐进建模。
+
+### 1. 汇报阶段主讲人声纹渐进建模
+- `backend/app.py`：汇报阶段持续采集能量门控语音；对齐开始后维护滚动窗口，首次凑满约 1.2 秒建立主讲人声纹，之后每累计约 2 秒做一次增量平滑融合（新样本权重 0.10–0.35，归一化后并入旧向量），越讲越接近主讲人真实声纹。
+- 阶段推进到答辩前会合并剩余音频并兜底已有会话声纹；start / end / 重连会保存与恢复累计样本数、更新次数，断线后继续累积而非重新开始。
+
+### 2. 答辩角色自动确认（无需手动点击）
+- 离线转写在按声纹匹配主讲人后，自动标记主讲人簇为「学生 / 主讲人」、其他簇为「教师 / 评委 A、B…」，`role_source=voiceprint` 且 `verified=true`；低于阈值时不强行判定，避免把评委误认为学生。
+- `offline_manager` 将自动确认结果写入 `offline_speakers.verified=1` 与聚类元数据；`review.py` / `offline_review.py` / `offline_edit.py` / `defense_minutes.py` 中关于角色来源、教师提问与复盘的说明同步改为“声纹自动确认”，未匹配到声纹的角色保持匿名。
+- Web 答辩工作台：SpeakerPanel 移除「确认为学生 / 确认为教师 / 设为未确认」按钮，角色标签显示「学生 · 声纹自动确认」或「教师 · 声纹自动确认」；TranscriptSegment 移除每段角色下拉框，改为只读角色说明；TranscriptWorkbench / ReviewPanel / DefenseMode 同步文案。后端 PATCH 接口保留兼容。
+- 原生 GUI 答辩弹窗统一为“汇报中逐步建模，自动确认为学生，评委为教师”等提示，移除“已锁定”旧文案。
+
+### 3. 验证
+- 新增 `test_presenter_voiceprint_progressive_modeling`（渐进采集 + 首次建模型 + 二次融合归一化）；`test_assign_presenter_roles_voiceprint` 补充 `verified=True` 断言；全量 pytest 与前端构建见交付说明。
+
+---
+
 ## v1.6.1 —— 2026-12-21（UTC+8）
 
 **版本定位**：修复实测中语音唤醒与答辩自动流转的问题，并避免桌面端接入旧版后端进程。

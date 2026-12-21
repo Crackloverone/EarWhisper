@@ -363,9 +363,9 @@ export default function DefenseMode({
         </div>
         <div className="defense-bar-actions">
           {effPresenter && effPresenter.locked ? (
-            <span className="defense-vp-chip is-locked"><ShieldCheck size={12} /> 声纹已锁定</span>
+            <span className="defense-vp-chip is-locked"><ShieldCheck size={12} /> 主讲人声纹已建模</span>
           ) : running ? (
-            <span className="defense-vp-chip"><Loader2 size={12} className="spin" /> 声纹采集中</span>
+            <span className="defense-vp-chip"><Loader2 size={12} className="spin" /> 主讲人声纹建模中</span>
           ) : null}
           <button type="button" className="btn btn-sm btn-ghost" onClick={() => setHistoryOpen((v) => !v)}>
             <History size={14} /> 历史记录{sessions.length ? ` (${sessions.length})` : ''}
@@ -449,7 +449,7 @@ export default function DefenseMode({
       {attached && running ? (
         <div className="defense-qa-strip">
           <Users size={15} />
-          <span>答辩提问与点评进行中：系统会按汇报阶段锁定的主讲人声纹区分<b>主讲人</b>与<b>评委</b>，结束后分别写入纪要与转写记录。</span>
+          <span>答辩提问与点评进行中：系统会按汇报阶段逐步建模的主讲人声纹，自动确认<b>主讲人（学生）</b>与<b>评委（教师）</b>，结束后分别写入纪要与转写记录。</span>
         </div>
       ) : null}
 

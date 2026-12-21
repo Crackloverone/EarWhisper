@@ -10,7 +10,7 @@ const STATUS_LABELS = {
   pending_confirmation: '待确认', confirmed: '已确认', rejected: '已拒绝', resolved: '已处理',
 }
 const SUBTYPE_LABELS = {
-  unconfirmed_role: '说话人角色未确认（保持匿名，不判定为老师）',
+  unconfirmed_role: '说话人角色未匹配到主讲人声纹（保持匿名，不判定为老师）',
   unanswered_question: '老师问题未找到学生回答',
   no_explicit_teacher_opinion: '未识别到明确老师修改意见（不编造）',
 }
@@ -218,7 +218,7 @@ export default function ReviewPanel({ runId, sessionId }) {
       data-testid="rv-card" data-item-type={item.item_type} data-review-status={item.review_status}>
       <div className="rv-card-top">
         <span className="rv-speaker">{item.speaker_label || '未确认说话人'}</span>
-        <span className="rv-role">{item.role === 'teacher' ? '老师（已人工确认角色）' : item.role}</span>
+        <span className="rv-role">{item.role === 'teacher' ? '老师（声纹自动确认角色）' : item.role}</span>
         <StatusChip status={item.review_status} />
         {item.ai_generated ? <span className="rv-ai-badge">AI 推导 · 不是老师原话</span> : null}
         {item.item_type === 'teacher_opinion' ? <span className="rv-quote-badge">老师明确要求 · 原话证据</span> : null}
@@ -261,7 +261,7 @@ export default function ReviewPanel({ runId, sessionId }) {
       <div className="rv-head">
         <div>
           <h3><ShieldAlert size={17} /> 答辩复盘</h3>
-          <p className="tw-muted">本地确定性规则 + 已人工确认角色 + 证据分段；未调用 LLM。老师原话与 AI 推导建议严格区分。</p>
+          <p className="tw-muted">本地确定性规则 + 声纹自动确认角色 + 证据分段；未调用 LLM。老师原话与 AI 推导建议严格区分。</p>
         </div>
         <div className="rv-head-actions">
           <button type="button" className="btn btn-sm btn-primary" data-testid="rv-generate" disabled={busy || loading}
@@ -292,7 +292,7 @@ export default function ReviewPanel({ runId, sessionId }) {
       {!review && !loading ? (
         <div className="tw-empty">
           该转写版本还没有答辩复盘。点击「生成答辩复盘」建立结构化问答、老师意见与 AI 建议；
-          未确认角色保持匿名，不会因为出现问号就认定为老师提问。
+          未匹配到主讲人声纹的角色保持匿名，不会因为出现问号就认定为老师提问。
         </div>
       ) : null}
 
@@ -394,8 +394,8 @@ export default function ReviewPanel({ runId, sessionId }) {
           </div>
 
           <section className="rv-section" data-testid="rv-questions-section">
-            <h4>一、老师提问与学生回答 <span className="tw-muted">（仅已人工确认的教师角色）</span></h4>
-            {!review.questions.length ? <p className="tw-muted">未识别到符合规则的已确认教师提问（不等于没有提问，待人工确认）。</p> : null}
+            <h4>一、老师提问与学生回答 <span className="tw-muted">（角色由声纹自动确认）</span></h4>
+            {!review.questions.length ? <p className="tw-muted">未识别到符合规则的已自动确认教师提问（不等于没有提问，可结合原声核对）。</p> : null}
             {review.questions.map((q, i) => (
               <div key={q.item_id} className="rv-qa-block" data-testid="rv-question-block">
                 <div className="rv-q-title">Q{i + 1} · {q.is_follow_up ? '追问' : '提问'}</div>
@@ -432,7 +432,7 @@ export default function ReviewPanel({ runId, sessionId }) {
           </section>
 
           <section className="rv-section" data-testid="rv-opinions-section">
-            <h4>二、老师明确修改要求 <span className="tw-muted">（老师原话证据，仅已确认教师角色）</span></h4>
+            <h4>二、老师明确修改要求 <span className="tw-muted">（老师原话证据，角色由声纹自动确认）</span></h4>
             {!review.teacher_opinions.length ? <p className="tw-muted" data-testid="rv-no-opinion">未识别到明确老师修改意见（待人工确认；系统不编造意见）。</p> : null}
             {review.teacher_opinions.map((op) => renderItem(op))}
           </section>
@@ -444,7 +444,7 @@ export default function ReviewPanel({ runId, sessionId }) {
           </section>
 
           <section className="rv-section" data-testid="rv-pending-section">
-            <h4>四、待人工确认事项 <span className="tw-muted">（未确认角色保持匿名）</span></h4>
+            <h4>四、待人工确认事项 <span className="tw-muted">（未匹配到主讲人声纹的角色保持匿名）</span></h4>
             {!review.pending_items.length ? <p className="tw-muted">无待确认事项。</p> : null}
             {review.pending_items.map((p) => (
               <div key={p.item_id} className="rv-pending-wrap" data-testid="rv-pending-card" data-subtype={p.metadata?.subtype || ''}>

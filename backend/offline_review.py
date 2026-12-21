@@ -545,7 +545,7 @@ class OfflineReviewMixin:
                 "session_id": sid, "run_id": rev.get("run_id"),
                 "review_run": {k: rr.get(k) for k in ("review_run_id", "version_no", "created_at", "completed_at", "summary")},
                 "review_run_config": rr.get("config") or {},
-                "disclaimer": "老师提问/老师明确要求来自人工确认的教师发言原话；AI 推导建议由系统生成，不是老师原话；未确认角色保持匿名。",
+                "disclaimer": "老师提问/老师明确要求来自声纹自动确认的教师发言；AI 推导建议不是老师原话；未匹配到主讲人声纹的角色保持匿名。",
                 "audio": rev.get("audio"),
                 "questions": rev.get("questions"), "teacher_opinions": rev.get("teacher_opinions"),
                 "ai_suggestions": rev.get("ai_suggestions"), "answers": rev.get("answers"),
@@ -570,12 +570,12 @@ class OfflineReviewMixin:
         lines = [
             f"# EarWhisper 答辩复盘 · {sid}", "",
             f"- 转写版本：`{rev.get('run_id')}`；复盘版本：v{rr.get('version_no')}（`{review_run_id}`）",
-            f"- 生成方式：本地确定性规则 + 人工确认角色 + 分段证据（未调用 LLM）",
+            f"- 生成方式：本地确定性规则 + 声纹自动确认角色 + 分段证据（未调用 LLM）",
             f"- 免责声明：{rev.get('disclaimer')}", "",
-            "## 一、老师提问与学生回答（仅已人工确认的教师角色）", "",
+            "## 一、老师提问与学生回答（角色由声纹自动确认）", "",
         ]
         if not rev["questions"]:
-            lines.append("- 未识别到符合规则的已确认教师提问（不等于没有提问，待人工确认）。")
+            lines.append("- 未识别到符合规则的已自动确认教师提问（不等于没有提问，可结合原声核对）。")
         for i, q in enumerate(rev["questions"], 1):
             kind = "追问" if q.get("is_follow_up") else "提问"
             lines.append(f"### Q{i}（{kind} · {q.get('speaker_label')} · {status_label.get(q.get('review_status'), q.get('review_status'))}）")
@@ -594,7 +594,7 @@ class OfflineReviewMixin:
             else:
                 lines.append("- 学生回答：**未回答（待人工确认，不代表一定没有回答）**")
             lines.append("")
-        lines += ["## 二、老师明确修改要求（原话证据，仅已确认教师角色）", ""]
+        lines += ["## 二、老师明确修改要求（原话证据，角色由声纹自动确认）", ""]
         if not rev["teacher_opinions"]:
             lines.append("- 未识别到明确的老师修改意见（待人工确认；系统未编造意见）。")
         for i, op in enumerate(rev["teacher_opinions"], 1):

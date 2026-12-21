@@ -661,15 +661,17 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
                     except Exception:
                         c_sim = None
                     cluster_role_map[cid] = (c_role, c_src, c_name, c_sim)
+                    c_verified = 1 if (c_role != "unknown" and c.get("verified", c_src in ("voiceprint", "manual", "verified"))) else 0
                     conn.execute(
                         "INSERT OR IGNORE INTO offline_speakers (run_id, session_id, cluster_id, display_name,"
                         " role, role_source, merged_into, verified, similarity, created_at, updated_at)"
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (run_id, session_id, cid, c_name, c_role, c_src, None, 0, c_sim, now, now))
+                        (run_id, session_id, cid, c_name, c_role, c_src, None, c_verified, c_sim, now, now))
                     cluster_meta.append({"cluster_id": cid, "members": c.get("members") or [],
                                          "centroid": c.get("centroid") or [],
                                          "duration_ms": c.get("duration_ms") or 0,
                                          "role": c_role, "role_source": c_src,
+                                         "verified": bool(c_verified),
                                          "display_name": c_name, "presenter_similarity": c_sim})
                 for cid in sorted(used_clusters):
                     c_role, c_src, c_name, c_sim = cluster_role_map.get(cid, ("unknown", "none", None, None))

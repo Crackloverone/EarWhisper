@@ -169,7 +169,7 @@ class DefenseDialog(QDialog):
         cv.addLayout(row)
         self.status_label = _hint("准备就绪：点击「开始答辩录音」")
         cv.addWidget(self.status_label)
-        self.voiceprint_label = _hint("主讲人声纹：汇报开始后自动采集")
+        self.voiceprint_label = _hint("主讲人声纹：汇报中逐步建模，自动确认为学生")
         cv.addWidget(self.voiceprint_label)
         self.prompt_label = QLabel("演讲稿提词：开始汇报后与演讲模式同步对齐，停顿自动耳语提示")
         self.prompt_label.setWordWrap(True)
@@ -238,10 +238,10 @@ class DefenseDialog(QDialog):
         self._update_prompt()
         if isinstance(presenter, dict) and presenter.get("locked"):
             self._presenter_locked = True
-            self.voiceprint_label.setText("主讲人声纹：已锁定（答辩环节自动区分主讲人与其他人）")
+            self.voiceprint_label.setText("主讲人声纹：已建立（主讲人自动确认为学生，评委为教师）")
             self.voiceprint_label.setStyleSheet("color: #2f6b3f;")
         else:
-            self.voiceprint_label.setText("主讲人声纹：沿用汇报阶段声纹，区分主讲人与其他人")
+            self.voiceprint_label.setText("主讲人声纹：沿用汇报阶段模型，自动区分学生与评委")
         self._set_status("答辩提问与点评 · 录音继续中，结束后自动生成纪要", "ok")
         self._update_buttons()
 
@@ -284,7 +284,7 @@ class DefenseDialog(QDialog):
         self._presenter_locked = False
         self.minutes_view.clear()
         self.timer_label.setText("00:00")
-        self.voiceprint_label.setText("主讲人声纹：汇报开始后自动采集")
+        self.voiceprint_label.setText("主讲人声纹：汇报中逐步建模，自动确认为学生")
         self.voiceprint_label.setStyleSheet("")
         self.whisper_label.setVisible(False)
         self.whisper_label.setText("")
@@ -309,7 +309,7 @@ class DefenseDialog(QDialog):
     def handle_state(self, msg: dict[str, Any]) -> None:
         if msg.get("presenter_voiceprint") and (msg.get("presenter_voiceprint") or {}).get("locked"):
             self._presenter_locked = True
-            self.voiceprint_label.setText("主讲人声纹：已锁定（答辩环节自动区分主讲人与其他人）")
+            self.voiceprint_label.setText("主讲人声纹：已建立（主讲人自动确认为学生，评委为教师）")
             self.voiceprint_label.setStyleSheet("color: #2f6b3f;")
         if msg.get("auto") and msg.get("message") and self._recording:
             self._set_status(str(msg.get("message")), "ok")
@@ -403,7 +403,7 @@ class DefenseDialog(QDialog):
         prog = int(round(max(0.0, min(1.0, float(self._align.get("overall_progress") or 0.0))) * 100))
         phase = str(self._phase_id() or "presentation")
         if phase != "presentation":
-            self.prompt_label.setText("已进入答辩提问/点评环节：按汇报阶段锁定的主讲人声纹，区分主讲人与其他发言人，记录与纪要分别标注。")
+            self.prompt_label.setText("已进入答辩提问/点评环节：按汇报阶段逐步建模的主讲人声纹，自动确认主讲人为学生、其他发言人为评委，记录与纪要分别标注。")
             return
         text = f"【当前句 {idx + 1}/{len(self._cues)} · 进度 {prog}%】{cur}"
         if nxt:
