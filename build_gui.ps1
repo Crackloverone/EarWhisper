@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-    将 EarWhisper 桌面 GUI 客户端打包为独立文件夹版（gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe）。
+    将 EarWhisper 原生 Qt 桌面客户端打包为独立文件夹版（gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe）。
 
 .DESCRIPTION
-    打包产物包含前端界面、后端代码、Python 运行时、sherpa-onnx / onnxruntime 等依赖；
+    界面完全由 PyQt5 原生控件实现（不嵌入 WebView / HTML 页面），产物包含后端代码、
+    Python 运行时、PyQt5、sounddevice、sherpa-onnx / onnxruntime 与后端静态资源占位；
     体积较大的本地模型（models/，约 1GB）不会内嵌，运行时按以下顺序自动查找：
       1) 环境变量 EAR_MODELS_DIR
       2) exe 同级目录的 models/
@@ -59,7 +60,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $FrontendDist "index.html"))) {
     exit 1
 }
 
-& $Python -X utf8 -c "import PyInstaller, webview" 2>$null
+& $Python -X utf8 -c "import PyInstaller, PyQt5, sounddevice, websocket" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "缺少打包依赖，请先执行：" -ForegroundColor Yellow
     Write-Host "  `"$Python`" -m pip install -r `"$Root\requirements-gui.txt`"" -ForegroundColor Cyan
@@ -72,6 +73,7 @@ if ($Clean) {
 
 $AddDataFrontend = "$FrontendDist;frontend/dist"
 $AddDataIcon = "$Icon;desktop"
+$AddDataIconPng = "$(Join-Path $Root 'desktop\icon.png');desktop"
 $PyInstallerArgs = @(
     "-m", "PyInstaller",
     "--noconfirm", "--clean", "--windowed",
@@ -82,9 +84,10 @@ $PyInstallerArgs = @(
     "--icon", $Icon,
     "--add-data", $AddDataFrontend,
     "--add-data", $AddDataIcon,
-    "--collect-all", "webview",
-    "--collect-all", "clr_loader",
-    "--collect-all", "pythonnet",
+    "--add-data", $AddDataIconPng,
+    "--collect-all", "sounddevice",
+    "--hidden-import", "websocket",
+    "--hidden-import", "PyQt5.sip",
     "--collect-all", "sherpa_onnx",
     "--collect-all", "onnxruntime",
     "--collect-data", "jieba",
@@ -117,7 +120,6 @@ $PyInstallerArgs = @(
     "--exclude-module", "pytest",
     "--exclude-module", "IPython",
     "--exclude-module", "notebook",
-    "--exclude-module", "PyQt5",
     "--exclude-module", "PyQt6",
     "--exclude-module", "PySide2",
     "--exclude-module", "PySide6",
@@ -146,11 +148,12 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 }
 
 $Guide = @"
-耳语提词 EarWhisper 桌面版（打包版）使用说明
+耳语提词 EarWhisper 原生桌面版（打包版）使用说明
 ================================================
 
 1. 直接双击 EarWhisper-GUI.exe 启动，无需打开浏览器，也无需联网。
-2. 首次启动会加载本地语音模型，通常需要数秒到几十秒，请耐心等待启动画面结束。
+2. 界面完全由 PyQt5 原生控件实现，不是网页套壳，也不依赖 WebView2。
+3. 首次启动会加载本地语音模型，通常需要数秒到几十秒，请耐心等待启动画面结束。
 3. 本打包版不内嵌 models/ 目录（约 1GB），请将完整的 models 文件夹放在以下任一位置：
    - 与 EarWhisper-GUI.exe 同级目录：EarWhisper-GUI\models\
    - 或设置系统环境变量 EAR_MODELS_DIR 指向已有的 models 目录

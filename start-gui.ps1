@@ -1,16 +1,16 @@
 <#
 .SYNOPSIS
-    EarWhisper 桌面 GUI 客户端启动脚本（复用本地 Python 环境与现有 backend/frontend）。
+    EarWhisper 原生桌面客户端启动脚本（PyQt5 原生窗口，复用本地 Python 环境与现有 backend）。
 
 .DESCRIPTION
     与 start.ps1（Web 版）使用同一套后端、模型与数据目录：
     - Web 版：start.bat / start.ps1，浏览器访问 http://127.0.0.1:8000/
-    - GUI 版：start-gui.bat / start-gui.ps1，打开独立桌面窗口并直接进入提词台
+    - GUI 版：start-gui.bat / start-gui.ps1，打开完全由原生控件实现的桌面客户端（不嵌入网页）
 
 .PARAMETER Port
     指定本地服务端口，默认 8000；占用时自动顺延。
 .PARAMETER DebugMode
-    打开 WebView 调试模式（F12 / 右键检查）。
+    在前台运行并保留命令行窗口，实时查看启动日志。
 .EXAMPLE
     .\start-gui.ps1
     .\start-gui.ps1 -Port 8010
@@ -54,9 +54,9 @@ if (-not $Python) {
     exit 1
 }
 
-$check = & $Python -X utf8 -c "import webview" 2>$null
+$check = & $Python -X utf8 -c "import PyQt5, sounddevice, websocket" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "缺少桌面窗口依赖 pywebview。请先执行：" -ForegroundColor Yellow
+    Write-Host "缺少原生桌面端依赖（PyQt5 / sounddevice / websocket-client）。请先执行：" -ForegroundColor Yellow
     Write-Host "  `"$Python`" -m pip install -r `"$Root\requirements-gui.txt`"" -ForegroundColor Cyan
     exit 1
 }

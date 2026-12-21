@@ -12,6 +12,7 @@ data/speaker_profile.json
 data/server*.log
 data/logs/
 data/gui_profile/
+data/gui_settings.json
 
 # 桌面客户端打包产物（体积较大，按需本地生成）
 build_gui/

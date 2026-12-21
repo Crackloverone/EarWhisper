@@ -1,0 +1,114 @@
+"""原生 PyQt5 桌面客户端测试：音频重采样、HTTP 封装、主题、无 WebView 与窗口构造。"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt5.QtWidgets import QApplication  # noqa: E402
+
+from desktop import audio, session_client, theme  # noqa: E402
+from desktop.window import MainWindow  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication(["earwhisper-test"])
+    yield app
+
+
+def test_resample_to_16k_and_pcm16():
+    # 48kHz 0.04s 正弦波 -> 16kHz 640 样本
+    t = np.arange(1920, dtype=np.float32) / 48000.0
+    tone = np.sin(2 * np.pi * 440.0 * t).astype(np.float32)
+    out = audio._resample_to_16k(tone, 48000)
+    assert out.dtype == np.float32
+    assert 635 <= out.size <= 645
+    fitted = audio._fit_chunk(out)
+    assert fitted.size == audio.CHUNK_SAMPLES
+    pcm = audio._to_pcm16(fitted)
+    assert len(pcm) == audio.CHUNK_BYTES
+    # 相同采样率直接返回
+    same = audio._resample_to_16k(tone, 16000)
+    assert same.size == tone.size
+
+
+def test_resample_preserves_silence():
+    silent = np.zeros(1024, dtype=np.float32)
+    out = audio._resample_to_16k(silent, 44100)
+    assert out.size > 300
+    assert float(np.max(np.abs(out))) < 1e-4
+
+
+def test_api_client_requests_and_close():
+    calls = []
+
+    class FakeResp:
+        status_code = 200
+        ok = True
+        headers = {"content-type": "application/json"}
+        content = b'{"ok": true}'
+        text = ""
+
+        def json(self):
+            return {"ok": True, "scripts": [{"id": "a", "title": "测试稿"}], "script": {"id": "a"}}
+
+    def fake_request(self, method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return FakeResp()
+
+    with mock.patch.object(session_client.requests.Session, "request", fake_request):
+        client = session_client.ApiClient(8011)
+        scripts = client.list_scripts()
+        assert scripts == [{"id": "a", "title": "测试稿"}]
+        script = client.get_script("a b")
+        assert script["id"] == "a"
+        assert client.delete_script("a") is True
+        assert calls[0][0] == "GET" and calls[0][1].endswith("/api/scripts")
+        assert calls[1][1].endswith("/api/scripts/a%20b")
+        assert calls[2][0] == "DELETE"
+        client.close()
+
+
+def test_session_client_requires_script_before_send(qapp):
+    ws = session_client.SessionClient(8011)
+    assert ws.script_id == ""
+    assert ws.send_json({"type": "ping"}) is False
+    assert ws.send_audio(b"\x00\x01") is False
+    ws.stop()
+
+
+def test_native_modules_have_no_webview():
+    root = Path(__file__).resolve().parent.parent / "desktop"
+    forbidden = ("pywebview", "QWebEngineView", "QtWebEngine", "webview.create_window")
+    for name in ("main.py", "window.py", "dialogs.py", "theme.py", "audio.py", "session_client.py"):
+        text = (root / name).read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in text, f"{name} 不应包含 {token}"
+
+
+def test_theme_qss_generation(qapp):
+    qss = theme.QSS
+    assert theme.ACCENT == "#d76038"
+    assert "QMainWindow" in qss and "QFrame#Card" in qss and "QFrame#CueItem" in qss
+    theme.apply_theme(qapp)
+    assert qapp.styleSheet() == qss
+
+
+def test_main_window_constructs_native_widgets(qapp, tmp_path: Path):
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    try:
+        assert window.windowTitle()
+        assert window.ws is not None and window.api is not None
+        assert window.minimumWidth() >= 1100
+        # 标题栏、提示词列表、右侧卡片均为原生控件
+        assert window.cue_items == []
+        assert window.whisper_text is not None
+        assert window.heard_text is not None
+    finally:
+        window.close()

@@ -4,6 +4,36 @@
 
 ---
 
+## v1.4.0 —— 2026-12-21 11:16（UTC+8）
+
+**版本定位**：将 v1.3.0 的 WebView 套壳桌面端重写为**完全由 PyQt5 原生控件实现的独立桌面客户端**（不使用 `pywebview`、不嵌入 HTML / WebView2）；Web 版入口与功能保持不变，两个版本继续共用同一套后端与本地模型。
+
+### 1. 原生 Qt 桌面客户端（重写 `desktop/`）
+
+- **原生界面（`desktop/window.py`、`desktop/theme.py`）**：暖纸色原生 QSS 主题；顶部品牌栏与稿本下拉、新建/编辑/删除、连接状态、设置/快捷键/全屏；左侧舞台卡展示状态胶囊、句数进度、计时、阈值、场景切换、背诵遮稿、进度条、逐句提示词卡片（当前句已读前缀淡化/未读加粗高亮）与控制按钮；右侧原生卡片列展示耳返提示、小爱同学、实时听到、现场动态与延迟性能 8 项指标；底部演示注入条与小爱同学模拟按钮。
+- **原生音频层（`desktop/audio.py`）**：`sounddevice` 以设备原生采样率采集，重采样为 16kHz 单声道 PCM16，每 40ms（640 样本）发送一块；支持麦克风电平、3 秒声纹预录、输入/输出设备枚举；耳语 WAV 用 `scipy` / `wave` 解码，按音量与左/右/双耳声道混合后在后台线程播放，可被静音、重播、暂停/跳过/结束等操作打断。
+- **协议与异步层（`desktop/session_client.py`）**：`ApiClient` 封装全部 HTTP 接口（健康检查、稿本 CRUD、TTS 预合成/试听/缓存、声纹、音频拉取等，按线程复用 `requests.Session`）；`SessionClient` 在后台线程自动重连 `/ws/session?script_id=…`，线程安全发送 JSON 与音频二进制，并把 `session_state / tick / asr / align / whisper / whisper_cancel / resume / jump / speaker / command / assistant / error` 转为 Qt 信号；`AsyncTask` 将阻塞任务放到工作线程，避免界面卡顿。
+- **原生弹窗（`desktop/dialogs.py`）**：`ScriptEditorDialog`（新建/编辑稿本，内置样稿自动另存自定义副本）、`SettingsDialog`（4 个原生分页：提词与场景 / 耳语与音色 / 声纹与模型 / 设备与演示，覆盖阈值 1.0–4.0s、五种提示模式、提示字数 4–30、重复次数、音色试听、音量与声道、声纹阈值与重新录入、提词大脑模式、设备选择、演示模式、缓存管理）、`ShortcutsDialog`（16 条快捷键速查）、`SummaryDialog`（结束结算统计与再讲一遍）。
+- **启动与后端管理（`desktop/main.py`）**：原生自绘启动画面（波形图标、进度条、错误态退出按钮）；`BackendBoot` 优先复用已运行的 EarWhisper 后端，否则后台线程启动 uvicorn 并选择空闲端口；保留 `--check`、`--headless-check`，新增 `--smoke-shot` 自动冒烟；关闭窗口时仅停止由本客户端启动的后端。设置持久化到 `data/gui_settings.json`。
+- **完整功能对齐**：演讲/背诵场景切换、遮稿、五种提示模式、小爱同学唤醒词与模拟按钮、语音提示/重播/静音、声纹状态与重新记住我的声音、延迟看板、稿本编辑、快捷键与按钮快捷键标注、结算统计等均可用。
+
+### 2. 入口、依赖与打包同步
+
+- `requirements-gui.txt` 更新为原生依赖：`PyQt5==5.15.11`、`sounddevice==0.5.3`、`websocket-client==1.9.0`（以及可选 `pyinstaller==6.16.0`），移除 `pywebview`。
+- `start-gui.ps1` / `start-gui.bat` 改为启动原生 Qt 客户端并检查新依赖；`-DebugMode` 改为前台输出日志。
+- `build_gui.ps1` 改为打包 PyQt5 原生应用：收集 `sounddevice` 与 `websocket`，取消排除 `PyQt5`，补充 `icon.png`，更新《使用说明.txt》说明非 WebView 套壳。
+- `.gitignore` 新增忽略 `data/gui_settings.json`。
+- 后端与前端版本号更新为 `1.4.0`；README / README_SETUP / CHANGELOG 同步更新。
+
+### 3. 验证情况
+
+- 新增 `tests/test_desktop_native.py` 7 项测试：48k→16k 重采样与 PCM16 分块、静音保持、`ApiClient` 请求与关闭、`SessionClient` 未绑定稿本时拒绝发送、模块不含 WebView 关键词、主题 QSS、离屏构造 `MainWindow` 原生控件。
+- 全量测试 **110 passed**（原 103 项 + 新增 7 项）；`tests/test_desktop.py` 13 项继续通过。
+- 真实启动冒烟：`python -X utf8 desktop\main.py --port 8029 --smoke-shot …`，原生窗口正常打开并接入后端，演示注入首句前 9 字后进度推进至 `4%`，当前句已读前缀淡化显示、实时听到出现识别文本，触发耳语并显示「原句兜底 / 已送达」；关闭后自动停止由客户端启动的后端。
+- 说明：源码与打包 exe 均已完成真实窗口冒烟验证；打包脚本已重写并实际打包成功，产物约 367 MB（不含 `models/`），`--headless-check` 返回 `edition=native-qt, version=1.4.0`。
+
+---
+
 ## v1.3.0 —— 2026-12-21 10:18（UTC+8）
 
 **版本定位**：同一套后端、前端、模型与数据，新增独立的桌面 GUI 客户端版；原有 Web 版入口保持兼容，两个版本可同时存在。

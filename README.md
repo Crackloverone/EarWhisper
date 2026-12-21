@@ -9,21 +9,23 @@
 
 ---
 
-## 两个版本：Web 端与 GUI 桌面客户端（v1.3.0）
+## 两个版本：Web 端与原生 GUI 桌面客户端（v1.4.0）
 
-同一套后端、前端界面、模型与数据目录，提供两种使用形态：
+同一套后端、模型与数据目录，提供两种使用形态：
 
 | 版本 | 启动方式 | 特点 |
 | --- | --- | --- |
 | **Web 版** | 双击 `start.bat`，或 `pwsh -File .\start.ps1` | 浏览器访问 `http://127.0.0.1:8000/`，原有使用方式完全不变 |
-| **GUI 桌面版（源码启动）** | 双击 `start-gui.bat`，或 `pwsh -File .\start-gui.ps1` | 弹出独立桌面窗口（`pywebview` / 系统 WebView2），显示启动画面后直接进入 `#/studio` 提词台；关闭窗口自动停止由它启动的后端 |
-| **GUI 桌面版（打包 exe，可选）** | 运行 `build_gui.ps1` 后双击 `gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe` | 独立文件夹版，无需浏览器地址栏；`models/` 放在 exe 同级目录或设置 `EAR_MODELS_DIR` |
+| **原生 GUI 桌面版（源码启动）** | 双击 `start-gui.bat`，或 `pwsh -File .\start-gui.ps1` | 完全由 PyQt5 原生控件实现的桌面客户端（非网页套壳、不依赖 WebView）；直接采集麦克风音频、播放耳语、管理稿本与设置 |
+| **原生 GUI 桌面版（打包 exe，可选）** | 运行 `build_gui.ps1` 后双击 `gui_dist\EarWhisper-GUI\EarWhisper-GUI.exe` | 独立文件夹版，无需浏览器；`models/` 放在 exe 同级目录或设置 `EAR_MODELS_DIR` |
 
-GUI 版要点：
+原生 GUI 版要点：
 
-- 安装桌面依赖：`python -m pip install -r requirements-gui.txt`（包含 `pywebview==6.2.1` 与可选打包依赖 `pyinstaller`）。
-- 端口与复用：默认优先复用本机已运行的 EarWhisper 服务（Web 版或另一个窗口），避免重复加载模型；端口被其它项目占用时自动顺延；只有由本窗口启动的后端会在关窗时停止。
-- 路径规则：开发模式与 Web 版共用 `models/`、`data/`、`frontend/dist`；打包 exe 在仓库外独立运行时数据与日志写入 `%LOCALAPPDATA%\EarWhisper\data`，日志固定记录到 `data/logs/desktop.log`，模型按「`EAR_MODELS_DIR` → exe 同级 `models/` → 上级目录」查找。
+- 安装桌面依赖：`python -m pip install -r requirements-gui.txt`（`PyQt5==5.15.11`、`sounddevice==0.5.3`、`websocket-client==1.9.0`，以及可选打包依赖 `pyinstaller`）。
+- 界面与交互：左侧舞台展示稿本与逐字高亮，右侧显示耳返提示、小爱同学、实时听到、现场动态与延迟指标；支持演讲/背诵场景切换、遮稿、演示注入、小爱同学模拟按钮、完整设置弹窗、快捷键速查、总结结算弹窗；启动画面、主题、弹窗均为原生 Qt 控件。
+- 音频链路：`desktop/audio.py` 通过 `sounddevice` 直接打开麦克风，以 40ms 块重采样为 16kHz 单声道 PCM 送入后端；耳语 WAV 在后台线程按音量与左/右/双耳声道设置播放，可随时打断重播。
+- 端口与复用：默认优先复用本机已运行的 EarWhisper 服务（Web 版或另一个窗口），避免重复加载模型；端口被其它项目占用时自动顺延；只有由本客户端启动的后端会在关窗时停止。
+- 路径规则：开发模式与 Web 版共用 `models/`、`data/`；打包 exe 在仓库外独立运行时数据与日志写入 `%LOCALAPPDATA%\EarWhisper\data`，日志固定记录到 `data/logs/desktop.log`，模型按「`EAR_MODELS_DIR` → exe 同级 `models/` → 上级目录」查找。
 - 打包说明：`build_gui.ps1` 生成 `gui_dist\EarWhisper-GUI\` 并写入《使用说明.txt》。为控制体积默认排除 `torch` / `transformers`（约 500MB），此时打包版的中文语义兜底会显示未加载；其余识别、对齐、声纹、提词、小爱同学与背诵模式均可正常使用。需要完整语义能力时请用源码方式 `start-gui.bat`。
 - 自检命令：`python -X utf8 desktop\main.py --check`（查看路径解析）与 `python -X utf8 desktop\main.py --headless-check`（不弹窗，启动/接入后端并检查 `/api/health`）。
 
@@ -91,6 +93,12 @@ GUI 版要点：
 - **自动后端管理**：优先复用已运行的 EarWhisper 服务，否则在后台线程启动 uvicorn 并自动选择空闲端口；窗口关闭时只停止由本客户端启动的后端。
 - **双入口**：Web 版继续使用 `start.bat` / `start.ps1`；GUI 版使用 `start-gui.bat` / `start-gui.ps1`；另提供 `requirements-gui.txt` 与 `build_gui.ps1` 可选打包 Windows 文件夹版 exe。
 - **其它**：后端版本与前端版本更新为 `1.3.0`；详见 [CHANGELOG.md](CHANGELOG.md)。
+
+### v1.4.0 原生 Qt 桌面客户端（2026-12-21）
+
+- **彻底去除 WebView 套壳**：`desktop/` 重写为完全由 PyQt5 原生控件实现的桌面客户端（`window.py / dialogs.py / theme.py / audio.py / session_client.py`），不再内嵌任何 HTML 页面或依赖 WebView2；Web 版（`start.bat` / `start.ps1`）保持不变。
+- **原生能力**：`sounddevice` 直接采集麦克风并重采样至 16kHz PCM 发送后端；本地耳语 WAV 在后台线程按音量/声道播放；稿本编辑、设置、快捷键、结算等均为原生弹窗。
+- **入口与打包**：`start-gui.bat` / `start-gui.ps1` 改为启动原生客户端；`requirements-gui.txt` 更新为 PyQt5 + sounddevice + websocket-client；`build_gui.ps1` 打包 PyQt5 原生应用；后端与前端版本号更新为 `1.4.0`。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 双语版新增本地模型
 
@@ -160,19 +168,19 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 - 按 `Ctrl+C` 停止服务；可用 `-NoBrowser` 不自动开浏览器，`-Port 8010` 换端口；
 - 若服务已在运行，脚本会直接打开页面。
 
-### 桌面 GUI 客户端（Windows）
+### 原生桌面 GUI 客户端（Windows）
 
 ```powershell
 cd <项目目录>
 python -m pip install -r requirements-gui.txt
 .\start-gui.bat
-# 或指定端口 / 调试模式
+# 或指定端口 / 查看前台日志
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\start-gui.ps1 -Port 8010 -DebugMode
 ```
 
-- GUI 版与 Web 版共用同一套 `models/`、`data/` 与 `frontend/dist`，不会重复安装模型；
-- 若 Web 版已经在运行，桌面窗口会自动接入该服务；直接双击 `start-gui.bat` 不会打开浏览器；
-- 需要单文件/文件夹版 exe 时运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_gui.ps1`，产物位于 `gui_dist\EarWhisper-GUI\`。
+- 原生 GUI 版（PyQt5，不使用浏览器 / WebView）与 Web 版共用同一套后端、`models/` 与 `data/`，不会重复安装模型；
+- 若 Web 版或另一个桌面窗口已经在运行，客户端会自动接入该后端；直接双击 `start-gui.bat` 不会打开浏览器；
+- 需要独立文件夹版 exe 时运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_gui.ps1`，产物位于 `gui_dist\EarWhisper-GUI\`。
 
 ### 手动启动
 
@@ -334,12 +342,22 @@ ear/
 │  ├─ src/styles/base.css、landing.css、studio.css
 │  ├─ dist/                           构建产物（由后端直接托管）
 │  └─ package.json、vite.config.js、index.html
+├─ desktop/                           原生 Qt 桌面客户端（PyQt5，不嵌入 WebView）
+│  ├─ main.py                         桌面入口：启动画面、后端引导、--check / --headless-check / --smoke-shot
+│  ├─ window.py                       主窗口：舞台、提词稿、耳返/实时听到/现场动态/延迟卡片与全部协议交互
+│  ├─ dialogs.py                      稿本编辑、设置（4 个原生分页）、快捷键速查、结算弹窗
+│  ├─ audio.py                        sounddevice 麦克风采集/重采样、声纹预录、耳语 WAV 后台播放
+│  ├─ session_client.py               REST API 封装、WebSocket 会话线程、异步任务
+│  ├─ theme.py                        暖纸色原生 QSS 主题
+│  └─ runtime.py                      目录布局解析、已有后端复用、端口选择与后端启动
 ├─ models/                            本地 ASR / VAD / 神经语音模型（见第 3 节）
 ├─ data/                              运行时生成：scripts.json、audio/*.wav、cache/
-├─ tests/                             pytest：对齐器、会话状态机、HTTP/WS 协议
+├─ tests/                             pytest：对齐器、会话状态机、HTTP/WS 协议、原生桌面客户端
 ├─ _scratch/                          验收截图（shots/）、探针脚本、Playwright 走查脚本；可整体删除
-├─ start.ps1 / start.bat              一键启动
-├─ requirements.txt / .env.example
+├─ start.ps1 / start.bat              一键启动 Web 版
+├─ start-gui.ps1 / start-gui.bat      一键启动原生桌面客户端
+├─ build_gui.ps1                      打包原生桌面客户端为文件夹版 exe
+├─ requirements.txt / requirements-gui.txt / .env.example
 └─ README.md
 ```
 
@@ -396,7 +414,7 @@ cd D:\Xuzj\ky\Project\ear
 C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-当前结果：**80 passed**（含 v1.1.0 新增 `tests/test_v110.py` 7 项），覆盖：
+当前结果：**110 passed**（含原生桌面端 `tests/test_desktop_native.py` 7 项与 `tests/test_desktop.py` 13 项），覆盖：
 
 - `tests/test_aligner.py`：逐句精确对齐、同音错字、改口、整段跳过、句内回退重来、噪声忽略、手动定位/跳过/重来/到稿末、全文覆盖。
 - `tests/test_session.py`：语音指令解析、配置边界、卡顿触发时机与阈值、触发后恢复讲述、未到阈值不早触发、hold 抑制与自动解除、暂停/恢复重置计时、结束会话不再提词、同一轮停顿重复提醒与指标口径、自动跳稿清空旧耳语并给出新提示、手动跳过/重来清空耳语、慢模型不拖住耳语。

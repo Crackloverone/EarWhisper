@@ -1,8 +1,12 @@
-# EarWhisper GUI 桌面客户端依赖（在 requirements.txt 基础上额外安装）
+# EarWhisper 原生桌面客户端依赖（在 requirements.txt 基础上额外安装）
 -r requirements.txt
 
-# 原生桌面窗口（Windows 使用系统自带 WebView2 / Edge 渲染）
-pywebview==6.2.1
+# 原生 Qt 界面（不依赖浏览器 / WebView）
+PyQt5==5.15.11
+
+# 原生音频采集与播放、WebSocket 客户端
+sounddevice==0.5.3
+websocket-client==1.9.0
 
 # 可选：将桌面客户端打包为独立文件夹版 exe（见 build_gui.ps1）
 pyinstaller==6.16.0
