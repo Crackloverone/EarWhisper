@@ -158,6 +158,41 @@ class ApiClient:
     def clear_speaker_profile(self) -> dict[str, Any]:
         return self._request("DELETE", "/api/speaker/profile", timeout=15.0)
 
+    # ------------------------------------------------------------------ 答辩 / 离线复盘
+    def defense_sessions(self) -> list[dict[str, Any]]:
+        payload = self._request("GET", "/api/defense/sessions")
+        return list(payload.get("sessions") or [])
+
+    def offline_capability(self) -> dict[str, Any]:
+        return self._request("GET", "/api/offline/capability")
+
+    def offline_transcribe(self, session_id: str, force_rerun: bool = False) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/offline/sessions/{quote(str(session_id), safe='')}/transcribe",
+            json={"force_rerun": bool(force_rerun)},
+            timeout=30.0,
+        )
+
+    def offline_job(self, job_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/offline/jobs/{quote(str(job_id), safe='')}")
+
+    def offline_transcript(self, session_id: str, run_id: str = "") -> dict[str, Any]:
+        params = {"run_id": run_id} if run_id else None
+        return self._request("GET", f"/api/offline/sessions/{quote(str(session_id), safe='')}/transcript",
+                             params=params)
+
+    def offline_generate_review(self, run_id: str, force_rerun: bool = False) -> dict[str, Any]:
+        return self._request("POST", f"/api/offline/runs/{quote(str(run_id), safe='')}/review",
+                             json={"force_rerun": bool(force_rerun)}, timeout=60.0)
+
+    def offline_generate_minutes(self, run_id: str, force: bool = False) -> dict[str, Any]:
+        return self._request("POST", f"/api/offline/runs/{quote(str(run_id), safe='')}/minutes",
+                             json={"force": bool(force)}, timeout=120.0)
+
+    def offline_get_minutes(self, run_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/offline/runs/{quote(str(run_id), safe='')}/minutes")
+
 
 class SessionClient(QObject):
     """WebSocket 实时会话客户端：独立线程收发，线程安全地发送 JSON / 二进制 PCM。"""

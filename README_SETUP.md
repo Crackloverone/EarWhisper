@@ -3,7 +3,7 @@
 > 刚 `git clone` 或下载本仓库？**先看这一篇。**
 > 本仓库是轻量化代码仓库：`models/` 被 `.gitignore` 忽略，模型权重不会随 Git 下发；`frontend/node_modules/` 与 `data/` 里的运行数据也不会入库。代码、`frontend/dist` 构建产物、`.env.example` 与 `start.ps1` 已在仓库内。
 >
-> 按本文准备完成后即可在 **完全离线** 状态下运行中文 / 英文 / 中英双语提词。全部本地模型约 **1.0 GB**（不含 Ollama 模型与 Python 依赖），建议至少预留 3 GB 磁盘空间。
+> 按本文准备完成后即可在 **完全离线** 状态下运行中文 / 英文 / 中英双语提词，以及答辩模式的离线转写、声纹区分与智能纪要（复用下表的 Paraformer / Silero VAD / ERes2Net 模型，大模型纠错需本地 Ollama 可用，不可用时自动回退规则整理）。全部本地模型约 **1.0 GB**（不含 Ollama 模型与 Python 依赖），建议至少预留 3 GB 磁盘空间。
 
 ---
 
@@ -362,4 +362,4 @@ python -X utf8 -m pytest tests -q -p no:cacheprovider
 
 ---
 
-*最后更新：2026-12-21 · 对应版本：EarWhisper v1.4.2（轻量化仓库，模型仍需按本文自行下载）*
+*最后更新：2026-12-21 · 对应版本：EarWhisper v1.5.0（轻量化仓库，模型仍需按本文自行下载）*

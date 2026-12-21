@@ -9,6 +9,7 @@ import { Brand } from './Brand'
 import SettingsSheet from './SettingsSheet'
 import ScriptEditorModal from './ScriptEditorModal'
 import SummaryModal from './SummaryModal'
+import DefenseMode from './DefenseMode'
 import { api, wsUrl } from '../lib/api'
 import { AudioCapture } from '../lib/audio'
 import { whisperPlayer } from '../lib/player'
@@ -31,7 +32,7 @@ const DEFAULT_CONFIG = {
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
 const LEGACY_VOICES = new Set(['huihui', 'kangkang', 'yaoyao'])
 const HINT_MODES = ['resume_stop', 'fixed', 'next_words', 'word_by_word', 'adaptive']
-const SCENE_MODES = ['speech', 'recite']
+const SCENE_MODES = ['speech', 'defense', 'recite']
 
 function normalizeHintMode(mode) {
   return HINT_MODES.includes(mode) ? mode : 'resume_stop'
@@ -917,7 +918,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     notify(
       next === 'recite'
         ? '已切到背诵模式：卡顿时按「首字引子 → 完整句」提醒，按 B 可切回'
-        : '已切到演讲提词模式',
+        : next === 'defense'
+          ? '已切到答辩模式：一键全程录音，结束后自动转写、区分说话人并生成答辩纪要'
+          : '已切到演讲提词模式',
       'ok',
     )
   }, [notify, updateConfig])
@@ -957,6 +960,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
 
       if (mod && key === 'Enter') {
         e.preventDefault()
+        if (normalizeSceneMode(configRef.current.scene_mode) === 'defense') return
         if (startedRef.current && !finishedRef.current) {
           finishSession()
           notify('已结束本次提词', 'ok')
@@ -964,6 +968,14 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         return
       }
       if (mod || e.altKey) return
+      const curMode = normalizeSceneMode(configRef.current.scene_mode)
+      if (curMode === 'defense') {
+        if (key === 'd' || key === 'D') { switchSceneMode('speech'); return }
+        if (key === 'b' || key === 'B') { switchSceneMode('speech'); return }
+        if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
+        if (key === 'f' || key === 'F') { toggleFullscreen(); return }
+        return
+      }
 
       if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
       if (key === ' ' || e.code === 'Space') {
@@ -977,7 +989,16 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       if (e.repeat) return
       if (key === 'f' || key === 'F') { toggleFullscreen(); return }
       if (key === 'm' || key === 'M') { toggleMute(); return }
-      if (key === 'b' || key === 'B') { switchSceneMode(configRef.current.scene_mode === 'recite' ? 'speech' : 'recite'); return }
+      if (key === 'b' || key === 'B') {
+        const cur = normalizeSceneMode(configRef.current.scene_mode)
+        switchSceneMode(cur === 'speech' ? 'recite' : 'speech')
+        return
+      }
+      if (key === 'd' || key === 'D') {
+        switchSceneMode(normalizeSceneMode(configRef.current.scene_mode) === 'defense' ? 'speech' : 'defense')
+        return
+      }
+      if (normalizeSceneMode(configRef.current.scene_mode) === 'defense') return
       if (key === '[') { adjustThreshold(-0.1); return }
       if (key === ']') { adjustThreshold(0.1); return }
 
@@ -1140,6 +1161,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   else if (status === 'idle' && uiPrefs.demoMode) statusMeta = { text: '演示模式 · 准备就绪', tone: 'idle' }
 
   const threshold = Number(config.threshold) || 2.0
+  const defenseMode = normalizeSceneMode(config.scene_mode) === 'defense'
   const reciteMode = normalizeSceneMode(config.scene_mode) === 'recite'
   const reciteVeil = reciteMode && uiPrefs.reciteVeil !== false
   const active = session.started && !session.paused && !session.finished
@@ -1220,7 +1242,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <div className="top-title">
             <h1 title={script.title}>{script.title}</h1>
             <span className="top-sub">
-              <i className="top-scene">{reciteMode ? '背诵' : script.scene}</i>
+              <i className="top-scene">{defenseMode ? '答辩' : reciteMode ? '背诵' : script.scene}</i>
               <span>{totalCues} 句</span>
               <span>约 {fmtDuration(script.estimated_seconds || 0)}</span>
             </span>
@@ -1228,26 +1250,39 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <button type="button" className="icon-btn top-edit" onClick={() => setEditorOpen(true)} title="编辑稿件" aria-label="编辑稿件">
             <Pencil size={15} />
           </button>
-          <button
-            type="button"
-            className={cx('top-mode-switch', reciteMode && 'is-recite')}
-            onClick={() => switchSceneMode(reciteMode ? 'speech' : 'recite')}
-            title="切换演讲提词 / 背诵助记（快捷键 B）"
-          >
-            <BookOpen size={14} />
-            <span>{reciteMode ? '背诵模式' : '演讲模式'}</span>
-            <kbd className="icon-kbd">B</kbd>
-          </button>
+          <div className="top-mode-switch top-mode-tabs" role="tablist" aria-label="场景模式切换">
+            <button type="button" role="tab" aria-selected={!defenseMode && !reciteMode}
+              className={cx('top-mode-tab', !defenseMode && !reciteMode && 'is-on')}
+              onClick={() => switchSceneMode('speech')} title="演讲提词模式（快捷键 B）">
+              <AudioLines size={13} /> 演讲 <kbd className="icon-kbd">B</kbd>
+            </button>
+            <button type="button" role="tab" aria-selected={defenseMode}
+              className={cx('top-mode-tab', defenseMode && 'is-on')}
+              onClick={() => switchSceneMode('defense')} title="答辩模式：全程录音、离线转写与智能纪要（快捷键 D）">
+              <Mic size={13} /> 答辩 <kbd className="icon-kbd">D</kbd>
+            </button>
+            <button type="button" role="tab" aria-selected={reciteMode}
+              className={cx('top-mode-tab', reciteMode && 'is-on')}
+              onClick={() => switchSceneMode('recite')} title="背诵助记模式（快捷键 B）">
+              <BookOpen size={13} /> 背诵 <kbd className="icon-kbd">B</kbd>
+            </button>
+          </div>
         </div>
 
         <div className="top-right">
-          <span className={cx('top-status', `tone-${statusMeta.tone}`)}>
-            <i /> {statusMeta.text}
-          </span>
-          <span className={cx('top-model', !modelChip.ok && 'is-fallback')} title="当前提词大脑">
-            <Cpu size={13} /> {modelChip.text}
-          </span>
-          <span className="top-offline"><i /> 本地离线</span>
+          {defenseMode ? (
+            <span className="top-status tone-ok"><i /> 答辩模式 · 本地离线</span>
+          ) : (
+            <>
+              <span className={cx('top-status', `tone-${statusMeta.tone}`)}>
+                <i /> {statusMeta.text}
+              </span>
+              <span className={cx('top-model', !modelChip.ok && 'is-fallback')} title="当前提词大脑">
+                <Cpu size={13} /> {modelChip.text}
+              </span>
+              <span className="top-offline"><i /> 本地离线</span>
+            </>
+          )}
           <button type="button" className="icon-btn top-mobile-btn top-mobile-cues" onClick={() => setDrawer('cues')} aria-label="打开提词稿">
             <ListMusic size={18} />
           </button>
@@ -1268,6 +1303,11 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         </div>
       </header>
 
+      {defenseMode ? (
+        <main className="console-main defense-main">
+          <DefenseMode script={script} onToast={notify} />
+        </main>
+      ) : (
       <main className="console-main">
         <div className="col-left">{leftPanel}</div>
 
@@ -1327,6 +1367,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
 
         <div className="col-right">{rightPanel}</div>
       </main>
+      )}
 
       {drawer ? (
         <div className="drawer-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) setDrawer(null) }}>
@@ -1756,12 +1797,16 @@ function DemoStrip({ active, cueIndex, totalCues, reciteMode, onSpeak, onJump, o
           <button type="button" className="demo-chip" onClick={() => onVoice('重来')} disabled={!active}>「重来」</button>
           <button type="button" className="demo-chip" onClick={() => onVoice('停')} disabled={!active}>「停」</button>
         </span>
-        <span className="demo-voice-label">小爱同学</span>
-        <span className="demo-voice-group">
-          <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，提示一下')} disabled={!active}>「提示一下」</button>
-          <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，重新开始')} disabled={!active}>「重新开始」</button>
-          <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，从第三段开始')} disabled={!active}>「从第三段开始」</button>
-        </span>
+        {reciteMode && (
+          <>
+            <span className="demo-voice-label">小爱同学（背诵模式）</span>
+            <span className="demo-voice-group">
+              <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，提示一下')} disabled={!active}>「提示一下」</button>
+              <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，重新开始')} disabled={!active}>「重新开始」</button>
+              <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，从第三段开始')} disabled={!active}>「从第三段开始」</button>
+            </span>
+          </>
+        )}
       </div>
     </section>
   )

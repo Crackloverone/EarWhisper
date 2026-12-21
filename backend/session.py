@@ -42,7 +42,7 @@ _SPEECH_CHARS_PER_SEC = 4.5
 _REPEAT_AUDIO_GUARD = 0.8
 
 # 使用场景：演讲/汇报提词 vs 背诵助记
-SCENE_MODES = ("speech", "recite")
+SCENE_MODES = ("speech", "defense", "recite")
 RECITE_DEFAULT_THRESHOLD = 1.5
 RECITE_FIRST_UNITS = 3     # 第一次提醒：只给开头 3 个字/词作为引子
 RECITE_SECOND_UNITS = 8    # 第三次机会前（最多提醒 3 次时）补充到 8 个字/词
@@ -561,12 +561,20 @@ class CoachSession:
         mode = str(self.config.get("scene_mode") or "speech")
         return mode if mode in SCENE_MODES else "speech"
 
+    def _detect_wake(self, text: str) -> Optional[dict]:
+        """语音唤醒（小爱同学）仅在背诵模式生效，演讲/答辩模式不响应唤醒词。"""
+        if self._scene_mode() != "recite":
+            return None
+        return detect_wake_command(text)
+
     async def set_config(self, data: dict) -> None:
         prev_voice = self.config.get("voice")
         prev_speed = self.config.get("speed")
         prev_scene = self._scene_mode()
         self._merge_config(data or {})
         mode_changed = self._scene_mode() != prev_scene
+        if self._scene_mode() != "recite" and self.voice_standby:
+            self.voice_standby = False
         if mode_changed:
             # 场景切换后清掉上一场景的耳语与背诵档位，避免旧提示串场
             self.whisper_generation += 1
@@ -1425,7 +1433,7 @@ class CoachSession:
         final_text, _ = self._apply_hotwords(final_text, self.aligner.pos)
         self.partial = ""
         if final_text:
-            wake_cmd = detect_wake_command(final_text)
+            wake_cmd = self._detect_wake(final_text)
             if wake_cmd:
                 await self._handle_voice_command(wake_cmd, final_text)
                 self._reset_utt_buffers(reset_stream=True)
@@ -1452,7 +1460,7 @@ class CoachSession:
         raw_text = (text or "").strip()
         if self.paused and self.voice_standby:
             if raw_text:
-                wake_cmd = detect_wake_command(raw_text)
+                wake_cmd = self._detect_wake(raw_text)
                 if wake_cmd:
                     await self._handle_voice_command(wake_cmd, raw_text)
                     return
@@ -1464,7 +1472,7 @@ class CoachSession:
         changed = text != self.partial
 
         if changed and text:
-            wake_cmd = detect_wake_command(text)
+            wake_cmd = self._detect_wake(text)
             if wake_cmd:
                 await self._handle_voice_command(wake_cmd, text)
                 return
@@ -1503,7 +1511,7 @@ class CoachSession:
             text = (text or "").strip()
             if not text:
                 return
-            wake_cmd = detect_wake_command(text)
+            wake_cmd = self._detect_wake(text)
             if wake_cmd:
                 await self._handle_voice_command(wake_cmd, text)
             return
@@ -1511,7 +1519,7 @@ class CoachSession:
         text = (text or "").strip()
         if not text:
             return
-        wake_cmd = detect_wake_command(text)
+        wake_cmd = self._detect_wake(text)
         if wake_cmd:
             await self._handle_voice_command(wake_cmd, text)
             return
@@ -1589,6 +1597,8 @@ class CoachSession:
 
     async def _handle_voice_command(self, cmd, text: str) -> None:
         wake = isinstance(cmd, dict)
+        if wake and self._scene_mode() != "recite":
+            return
         if wake:
             action = str(cmd.get("action") or "")
             query = str(cmd.get("query") or "")

@@ -217,7 +217,7 @@ export default function SettingsSheet({
     : VOICES.map((v) => ({ id: v.id, name: v.name, style: v.style }))
 
   const threshold = Number(config.threshold) || 2
-  const sceneMode = config.scene_mode === 'recite' ? 'recite' : 'speech'
+  const sceneMode = ['speech', 'defense', 'recite'].includes(config.scene_mode) ? config.scene_mode : 'speech'
   const changeSceneMode = (mode) => {
     const patch = { scene_mode: mode }
     if (mode === 'recite') {
@@ -225,7 +225,7 @@ export default function SettingsSheet({
       if (Number(config.repeat_limit) === 2) patch.repeat_limit = 3
     }
     updateConfig(patch)
-    if (notify) notify(mode === 'recite' ? '已切到背诵助记模式' : '已切到演讲提词模式', 'ok')
+    if (notify) notify(mode === 'recite' ? '已切到背诵助记模式' : mode === 'defense' ? '已切到答辩模式' : '已切到演讲提词模式', 'ok')
   }
   const hintMode = normalizeHintMode(config.hint_mode)
   const hintModeMeta = HINT_MODE_LIST.find((m) => m.id === hintMode) || HINT_MODE_LIST[0]
@@ -275,9 +275,9 @@ export default function SettingsSheet({
             <div className="sheet-section-title">
               <BookOpen size={15} />
               <span>使用场景</span>
-              <b>{sceneMode === 'recite' ? '背诵助记' : '演讲提词'}</b>
+              <b>{sceneMode === 'defense' ? '答辩模式' : sceneMode === 'recite' ? '背诵助记' : '演讲提词'}</b>
             </div>
-            <p className="sheet-hint">演讲提词适合看稿讲、卡顿补下一句；背诵助记会收起稿件，忘记时按「首字引子 → 补充更多 → 完整句」递进提醒，不用手动翻书。</p>
+            <p className="sheet-hint">演讲提词适合看稿讲、卡顿补下一句；背诵助记会收起稿件，卡顿递进提醒；答辩模式一键全程录音，结束后自动离线转写、声纹区分学生与评委，并结合答辩稿生成纠错后的结构化答辩纪要。</p>
             <div className="scene-mode-grid">
               <button
                 type="button"
@@ -286,6 +286,14 @@ export default function SettingsSheet({
               >
                 <b>演讲 / 汇报提词</b>
                 <span>看稿跟读，卡顿提示下一句</span>
+              </button>
+              <button
+                type="button"
+                className={cx('scene-mode-btn', sceneMode === 'defense' && 'is-on')}
+                onClick={() => changeSceneMode('defense')}
+              >
+                <b>答辩模式</b>
+                <span>全程录音、离线转写、声纹区分、智能纪要</span>
               </button>
               <button
                 type="button"

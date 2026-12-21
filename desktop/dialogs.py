@@ -308,9 +308,12 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout()
         self.scene_speech = QRadioButton("演讲提词")
         self.scene_recite = QRadioButton("背诵助记")
+        self.scene_defense = QRadioButton("答辩模式")
         row.addWidget(self.scene_speech)
         row.addSpacing(18)
         row.addWidget(self.scene_recite)
+        row.addSpacing(18)
+        row.addWidget(self.scene_defense)
         row.addStretch(1)
         g.addLayout(row)
         self.scene_desc = _hint("")
@@ -320,6 +323,7 @@ class SettingsDialog(QDialog):
         g.addWidget(self.recite_veil_cb)
         self.scene_speech.toggled.connect(self._on_scene_toggled)
         self.scene_recite.toggled.connect(self._on_scene_toggled)
+        self.scene_defense.toggled.connect(self._on_scene_toggled)
         layout.addWidget(group)
 
         # 触发阈值
@@ -644,8 +648,9 @@ class SettingsDialog(QDialog):
         c = self.config
         u = self.ui_prefs
         scene = str(c.get("scene_mode") or "speech")
-        self.scene_speech.setChecked(scene != "recite")
+        self.scene_speech.setChecked(scene == "speech")
         self.scene_recite.setChecked(scene == "recite")
+        self.scene_defense.setChecked(scene == "defense")
         self.recite_veil_cb.setChecked(bool(u.get("recite_veil", True)))
         self.recite_veil_cb.setEnabled(scene == "recite")
         self.threshold_slider.setValue(int(round(float(c.get("threshold") or 2.0) * 10)))
@@ -702,7 +707,12 @@ class SettingsDialog(QDialog):
     def _on_scene_toggled(self, checked: bool) -> None:
         if self._updating or not checked:
             return
-        mode = "recite" if self.scene_recite.isChecked() else "speech"
+        if self.scene_defense.isChecked():
+            mode = "defense"
+        elif self.scene_recite.isChecked():
+            mode = "recite"
+        else:
+            mode = "speech"
         patch: dict[str, Any] = {"scene_mode": mode}
         if mode == "recite":
             if float(self.config.get("threshold") or 2.0) > 1.6:
@@ -717,7 +727,9 @@ class SettingsDialog(QDialog):
         self._update_hint_controls()
 
     def _update_scene_desc(self) -> None:
-        if self.scene_recite.isChecked():
+        if self.scene_defense.isChecked():
+            self.scene_desc.setText("答辩模式：一键开始全程录音，结束时自动离线转写、声纹区分学生与评委，并结合答辩稿生成结构化答辩纪要。")
+        elif self.scene_recite.isChecked():
             self.scene_desc.setText("遮稿背诵：卡顿时按「3 字 → 8 字 → 完整句子」递进提示，第三次提醒补齐当前句；建议阈值 1.5 秒。")
         else:
             self.scene_desc.setText("看稿跟读：实时对齐稿件，停顿超过阈值时轻声提示下一句，重新开口后自动收起耳语。")
@@ -1115,12 +1127,12 @@ class ShortcutsDialog(QDialog):
     """快捷键速查表。"""
 
     SHORTCUTS = [
-        ("空格", "开始提词 / 暂停 / 继续"),
+        ("空格", "开始提词 / 暂停 / 继续（答辩模式下打开答辩录音弹窗）"),
         ("S", "跳过当前句"),
         ("R", "重来当前句"),
         ("← / →", "上一句 / 下一句"),
         ("H", "我自己停一下（按住式静默，再按恢复）"),
-        ("B", "切换 演讲提词 / 背诵助记"),
+        ("B", "切换 演讲提词 / 背诵助记 / 答辩模式"),
         ("[ / ]", "触发阈值减 / 加 0.1 秒"),
         ("P", "重播上一条耳语提示"),
         ("M", "静音 / 恢复耳语音量"),
@@ -1206,7 +1218,7 @@ class SummaryDialog(QDialog):
         title = QLabel("本次提词回顾")
         title.setStyleSheet("font-size: 22px; font-weight: 700;")
         root.addWidget(title)
-        sub = "背诵助记" if scene_mode == "recite" else "演讲提词"
+        sub = {"recite": "背诵助记", "defense": "答辩模式"}.get(scene_mode, "演讲提词")
         root.addWidget(_hint(f"《{script_title}》 · {sub} · 最后一句已结束，耳语自动收起。"))
 
         card = QFrame()

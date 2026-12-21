@@ -1,4 +1,5 @@
 """v1.2.0 背诵助记与语音助手「小爱同学」回归测试。"""
+import asyncio
 import time
 
 from backend.script_model import SAMPLE_SCRIPTS, build_script
@@ -169,7 +170,7 @@ def test_recite_scene_switch_defaults_and_state_fields(harness_factory):
 # ------------------------------------------------------------------ 语音助手指令
 def test_voice_assistant_restart_seek_hint_skip(harness_factory):
     async def scene():
-        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1})
+        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1, "scene_mode": "recite"})
         s = h.session
         script = sample_script()
         await s.start()
@@ -228,7 +229,7 @@ def test_voice_assistant_restart_seek_hint_skip(harness_factory):
 
 def test_voice_assistant_standby_pause_and_resume(harness_factory):
     async def scene():
-        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1})
+        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1, "scene_mode": "recite"})
         s = h.session
         script = sample_script()
         await s.start()
@@ -282,7 +283,7 @@ def test_voice_assistant_standby_pause_and_resume(harness_factory):
 
 def test_voice_assistant_legacy_commands_still_work(harness_factory):
     async def scene():
-        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1})
+        h = harness_factory(config={"threshold": 1.5, "repeat_limit": 1, "scene_mode": "recite"})
         s = h.session
         script = sample_script()
         await s.start()
@@ -296,5 +297,27 @@ def test_voice_assistant_legacy_commands_still_work(harness_factory):
         await s.sim_text("停")
         cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("command") == "stop")
         assert cmd is not None and s.paused is True and s.voice_standby is False
+
+    run(scene())
+
+def test_wake_word_only_active_in_recite_mode(harness_factory):
+    async def scene():
+        script = sample_script()
+        h = harness_factory(config={"scene_mode": "speech", "threshold": 1.5}, script=script)
+        s = h.session
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        await s.sim_text("小爱同学，跳过")
+        await asyncio.sleep(0.15)
+        assert not [m for m in h.of("jump") if m.get("kind") == "skip"]
+        assert not [m for m in h.of("command") if m.get("wake")]
+
+        h2 = harness_factory(config={"scene_mode": "recite", "threshold": 1.5}, script=script)
+        s2 = h2.session
+        await s2.start()
+        await s2.sim_text(cue_norm(script, 0))
+        await s2.sim_text("小爱同学，重新开始")
+        jump = await h2.wait_type("jump", timeout=1.5, where=lambda m: m.get("kind") == "restart_all")
+        assert jump is not None and jump["cue_index"] == 0
 
     run(scene())

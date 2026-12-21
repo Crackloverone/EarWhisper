@@ -417,6 +417,57 @@ class LLMService:
         text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
         return text, settings.openai_model, "api"
 
+    async def complete(self, system_prompt: str, user_prompt: str, *, timeout_s: float = 60.0,
+                       temperature: float = 0.1, max_tokens: int = 1400) -> tuple[str, str, str]:
+        """通用长文本补全（答辩纪要整理/术语纠错）。返回 (text, model, provider)，失败抛异常。"""
+        if not (self.ollama_ok or self.api_ok):
+            raise RuntimeError("未配置可用的本地大模型或 API 模型")
+        timeout = httpx.Timeout(max(5.0, float(timeout_s)), connect=3.0)
+        client = self._get_client()
+        if self.api_ok:
+            base = settings.openai_base_url.rstrip("/")
+            if not base.endswith("/v1") and "/chat/completions" not in base:
+                url = base + "/chat/completions"
+            elif base.endswith("/v1"):
+                url = base + "/chat/completions"
+            else:
+                url = base
+            payload = {
+                "model": settings.openai_model,
+                "temperature": float(temperature),
+                "max_tokens": int(max_tokens),
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            headers = {"Authorization": f"Bearer {settings.openai_api_key}"}
+            r = await client.post(url, json=payload, headers=headers, timeout=timeout)
+            r.raise_for_status()
+            data = r.json()
+            text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+            return text.strip(), settings.openai_model, "api"
+        payload = {
+            "model": self.ollama_model,
+            "stream": False,
+            "keep_alive": "30m",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {
+                "temperature": float(temperature),
+                "num_predict": int(max_tokens),
+                "num_ctx": 4096,
+                "top_p": 0.8,
+            },
+        }
+        r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload, timeout=timeout)
+        r.raise_for_status()
+        data = r.json()
+        text = (data.get("message") or {}).get("content", "")
+        return text.strip(), self.ollama_model, "ollama"
+
     async def close(self) -> None:
         if self._client and not self._client.is_closed:
             await self._client.aclose()

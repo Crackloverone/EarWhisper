@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import threading
@@ -11,17 +12,21 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .asr import get_engine
 from .config import VOICE_PROFILES, settings
+from .defense import get_defense_manager, new_session_id
+from .defense_minutes import generate_minutes, load_minutes
 from .hotwords import build_hotword_bias
 from .lang import is_english_dominant
 from .llm import get_llm
+from .offline import OfflineError, OfflineManager
+from .recorder import SessionRecorder
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
 from .speaker import get_speaker
@@ -60,6 +65,24 @@ async def lifespan(app: FastAPI):
     app.state.semantic = get_semantic() if settings.semantic_enabled else None
     app.state.speaker = get_speaker() if settings.speaker_enabled else None
     app.state.started_at = time.time()
+    # 答辩模式：本地 SQLite 答辩会话 + 录音器注册表 + 离线转写/复盘任务队列
+    app.state.defense_mgr = get_defense_manager()
+    app.state.recorders = {}
+
+    def _offline_realtime_active() -> bool:
+        for rec in (getattr(app.state, "recorders", {}) or {}).values():
+            if getattr(rec, "status", "") in ("recording", "finalizing"):
+                return True
+        return False
+
+    app.state.offline = OfflineManager(
+        app.state.defense_mgr, realtime_active_fn=_offline_realtime_active,
+        speaker_threshold=0.55,
+    )
+    try:
+        app.state.offline.start()
+    except Exception:
+        pass
     try:
         await app.state.llm.startup()
     except Exception:
@@ -129,6 +152,12 @@ async def lifespan(app: FastAPI):
 
     threading.Thread(target=_warm_hotwords, daemon=True, name="hotword-warmup").start()
     yield
+    try:
+        off = getattr(app.state, "offline", None)
+        if off is not None:
+            off.stop(timeout=3.0)
+    except Exception:
+        pass
     try:
         await app.state.llm.close()
     except Exception:
@@ -253,6 +282,11 @@ async def health():
                 "voice_assistant": True,
                 "wake_word": "小爱同学",
                 "assistant_commands": "restart_all|restart_cue|seek_from|skip|prev|hint|pause|resume",
+                "defense_mode": True,
+                "defense_recording": True,
+                "offline_review": True,
+                "defense_minutes_llm": True,
+                "defense_minutes_llm_available": bool(getattr(llm, "ollama_ok", False) or getattr(llm, "api_ok", False)),
             },
         },
         "defaults": {
@@ -262,7 +296,7 @@ async def health():
             "hint_mode": settings.default_hint_mode if settings.default_hint_mode in (
                 "resume_stop", "fixed", "next_words", "word_by_word", "adaptive") else "resume_stop",
             "hint_chars": max(4, min(30, int(settings.default_hint_chars))),
-            "scene_mode": settings.default_scene_mode if settings.default_scene_mode in ("speech", "recite") else "speech",
+            "scene_mode": settings.default_scene_mode if settings.default_scene_mode in ("speech", "defense", "recite") else "speech",
             "llm_timeout_ms": settings.ollama_timeout_ms,
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
@@ -462,6 +496,97 @@ async def get_audio(key: str):
 
 
 # ------------------------------------------------------------------ WebSocket 实时会话
+def _parse_pcm_frame(data: bytes):
+    """兼容裸 PCM 与 4 字节序号帧；40ms 裸 PCM=1280 字节，旧 20ms=320 字节。"""
+    if len(data) == 320 or len(data) == 1280:
+        return data, None
+    if len(data) > 4 and (len(data) - 4) % 2 == 0:
+        return data[4:], int.from_bytes(data[:4], "big")
+    return data, None
+
+
+async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> None:
+    action = str(data.get("action") or "")
+    mgr = app.state.defense_mgr
+    if action == "start":
+        sid = str(data.get("session_id") or new_session_id())
+        existing = app.state.recorders.get(sid)
+        recording = bool(data.get("recording_enabled", True)) and bool(data.get("consent_ok", True))
+        if existing is not None:
+            ctx.update({"sid": sid, "recorder": existing, "active": True,
+                        "phase": ctx.get("phase") or "presentation"})
+            existing.mark_reconnect()
+            await send_json({"type": "defense_state", "session_id": sid, "reconnected": True,
+                             "recording_enabled": bool(existing.enabled),
+                             "recording_status": existing.status_dict(), "phase": ctx["phase"]})
+            return
+        mgr.create_session(
+            sid,
+            title=str(data.get("title") or script.title),
+            script_id=script.id,
+            script_version=str(getattr(script, "source", "")),
+            script_hash=hashlib.sha1((getattr(script, "raw_text", "") or "").encode("utf-8")).hexdigest()[:16],
+            model_config={"scene_mode": "defense"},
+            capability_snapshot={"offline": app.state.offline.capability()},
+            recording_enabled=recording,
+        )
+        rec = SessionRecorder(sid, mgr.data_root, enabled=recording)
+        rec.start()
+        app.state.recorders[sid] = rec
+        now = time.time()
+        mgr.update_session(sid, started_at=now, session_status="active",
+                           recording_status="recording" if recording else "disabled")
+        mgr.record_phase(sid, "presentation", 0)
+        mgr.record_event(sid, "defense_start", 0, source="client", payload={"recording_enabled": recording})
+        ctx.update({"sid": sid, "recorder": rec, "active": True, "phase": "presentation"})
+        await send_json({"type": "defense_state", "session_id": sid, "reconnected": False,
+                         "recording_enabled": recording, "recording_status": rec.status_dict(),
+                         "phase": "presentation"})
+        return
+    if action == "phase":
+        phase = str(data.get("phase") or "presentation")
+        if phase not in ("presentation", "qa", "feedback", "finished"):
+            phase = "presentation"
+        ctx["phase"] = phase
+        sid = ctx.get("sid")
+        rec = ctx.get("recorder")
+        offset_ms = 0
+        if rec is not None:
+            try:
+                offset_ms = int(round(rec.timeline_samples() * 1000.0 / 16000))
+            except Exception:
+                offset_ms = 0
+        if sid:
+            mgr.record_phase(sid, phase, offset_ms)
+            mgr.record_event(sid, "phase_change", offset_ms, source="client", payload={"phase": phase})
+        await send_json({"type": "defense_state", "session_id": sid, "phase": phase, "active": bool(ctx.get("active"))})
+        return
+    if action == "end":
+        sid = ctx.get("sid")
+        if not sid:
+            await send_json({"type": "defense_state", "ended": False, "error": "无进行中的答辩会话"})
+            return
+        rec = app.state.recorders.pop(sid, None)
+        if rec is not None:
+            rec_status = rec.finalize()
+        else:
+            rec_status = {"enabled": False, "status": "disabled"}
+        timeline = rec_status.get("timeline_samples") or rec_status.get("received_samples") or 0
+        duration_ms = int(round(float(timeline) * 1000.0 / 16000.0))
+        final_status = "completed" if rec_status.get("status") in ("completed", "disabled") else "interrupted"
+        mgr.update_session(
+            sid, ended_at=time.time(), duration_ms=duration_ms, session_status=final_status,
+            recording_status=str(rec_status.get("status", "disabled")),
+            audio_manifest=json.dumps(rec_status, ensure_ascii=False))
+        mgr.record_event(sid, "defense_end", duration_ms, source="client",
+                         payload={"recording_status": rec_status.get("status")})
+        ctx.update({"sid": None, "recorder": None, "active": False, "phase": "presentation"})
+        await send_json({"type": "defense_state", "session_id": sid, "ended": True,
+                         "duration_ms": duration_ms, "recording_status": rec_status})
+        return
+    await send_json({"type": "error", "message": f"未知 defense_session 动作：{action}"})
+
+
 @app.websocket("/ws/session")
 async def ws_session(websocket: WebSocket, script_id: str = ""):
     script = resolve_script(script_id)
@@ -479,6 +604,7 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                 pass
     send_lock = asyncio.Lock()
     closed = {"v": False}
+    defense_ctx = {"sid": None, "recorder": None, "active": False, "phase": "presentation"}
 
     async def send_json(payload: dict) -> None:
         if closed["v"]:
@@ -511,6 +637,14 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                 data = message["bytes"]
                 if len(data) > 256 * 1024:
                     continue
+                rec = defense_ctx.get("recorder") if defense_ctx.get("active") else None
+                if rec is not None:
+                    pcm, seq = _parse_pcm_frame(data)
+                    try:
+                        rec.feed(pcm, seq)
+                    except Exception:
+                        pass
+                    continue
                 await session.feed_audio(data)
                 continue
             raw_text = message.get("text")
@@ -525,6 +659,12 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                 continue
             if not isinstance(data, dict):
                 continue
+            if data.get("type") == "defense_session":
+                await _handle_defense_session(script, defense_ctx, data, send_json)
+                continue
+            if defense_ctx.get("active") and data.get("type") in ("start", "feed", "pause", "resume", "stop", "config"):
+                # 答辩录音期间忽略提词器实时控制，避免误启动另一套识别链路
+                continue
             await _dispatch_ws_message(session, data, send_json)
     except WebSocketDisconnect:
         pass
@@ -534,8 +674,354 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         except Exception:
             pass
     finally:
+        rec = defense_ctx.get("recorder")
+        if rec is not None:
+            try:
+                rec.mark_disconnect()
+            except Exception:
+                pass
         closed["v"] = True
         session.close()
+
+
+# ------------------------------------------------------------------ 答辩模式 REST（移植自 feat/defense-minutes）
+def _offline_http(exc: OfflineError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message})
+
+
+@app.get("/api/defense/sessions")
+async def defense_sessions_list():
+    return {"sessions": app.state.defense_mgr.list_sessions()}
+
+
+@app.get("/api/defense/sessions/{session_id}")
+async def defense_session_detail(session_id: str):
+    session = app.state.defense_mgr.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail={"code": "session_not_found", "message": "会话不存在"})
+    return {"session": session, "events": app.state.defense_mgr.list_events(session_id, limit=2000),
+            "phases": app.state.defense_mgr.list_phases(session_id)}
+
+
+@app.delete("/api/defense/sessions/{session_id}")
+async def defense_session_delete(session_id: str, delete_audio: bool = False):
+    if app.state.defense_mgr.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "session_not_found", "message": "会话不存在"})
+    try:
+        app.state.offline.cancel_for_session(session_id)
+    except Exception:
+        pass
+    ok = app.state.defense_mgr.delete_session(session_id, delete_audio=delete_audio)
+    rec = app.state.recorders.pop(session_id, None) if delete_audio else None
+    if rec is not None:
+        try:
+            rec.abort()
+        except Exception:
+            pass
+    return {"ok": ok, "session_id": session_id, "delete_audio": bool(delete_audio)}
+
+
+@app.get("/api/defense/sessions/{session_id}/events")
+async def defense_session_events(session_id: str, limit: int = 10000):
+    if app.state.defense_mgr.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "session_not_found", "message": "会话不存在"})
+    return {"session_id": session_id, "events": app.state.defense_mgr.list_events(session_id, limit=limit),
+            "phases": app.state.defense_mgr.list_phases(session_id)}
+
+
+@app.get("/api/defense/sessions/{session_id}/audio")
+async def defense_session_audio(session_id: str):
+    wav = settings.data_dir / "defense" / session_id / "recording.wav"
+    if not wav.exists():
+        raise HTTPException(status_code=404, detail={"code": "audio_not_found", "message": "录音文件不存在"})
+    return FileResponse(str(wav), media_type="audio/wav", filename=f"{session_id}.wav")
+
+
+@app.get("/api/offline/capability")
+async def offline_capability():
+    return app.state.offline.capability()
+
+
+@app.post("/api/offline/sessions/{session_id}/transcribe")
+async def offline_transcribe(session_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.start_transcribe(
+            session_id, force_rerun=bool((payload or {}).get("force_rerun")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/sessions/{session_id}/jobs")
+async def offline_session_jobs(session_id: str):
+    if app.state.defense_mgr.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "session_not_found", "message": "会话不存在"})
+    return {"session_id": session_id, "jobs": app.state.offline.list_jobs(session_id)}
+
+
+@app.get("/api/offline/jobs/{job_id}")
+async def offline_job_detail(job_id: str):
+    job = app.state.offline.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "离线任务不存在"})
+    return job
+
+
+@app.post("/api/offline/jobs/{job_id}/cancel")
+async def offline_job_cancel(job_id: str):
+    try:
+        return app.state.offline.cancel_job(job_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/jobs/{job_id}/retry")
+async def offline_job_retry(job_id: str):
+    try:
+        return app.state.offline.retry_job(job_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/sessions/{session_id}/transcript")
+async def offline_session_transcript(session_id: str, run_id: str | None = None):
+    try:
+        return app.state.offline.get_session_transcript(session_id, run_id=run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/offline/runs/{run_id}/segments/{segment_id}")
+async def offline_edit_segment(run_id: str, segment_id: str, payload: dict = Body(...)):
+    try:
+        return app.state.offline.edit_segment(
+            run_id, segment_id,
+            text=payload["text"] if "text" in payload else None,
+            speaker_cluster=payload["speaker_cluster"] if "speaker_cluster" in payload else None,
+            role=payload["role"] if "role" in payload else None)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/runs/{run_id}/segments/{segment_id}/undo")
+async def offline_undo_segment(run_id: str, segment_id: str):
+    try:
+        return app.state.offline.undo_segment(run_id, segment_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/offline/runs/{run_id}/speakers/{cluster_id}")
+async def offline_edit_speaker(run_id: str, cluster_id: str, payload: dict = Body(...)):
+    try:
+        return app.state.offline.update_speaker(
+            run_id, cluster_id,
+            display_name=payload["display_name"] if "display_name" in payload else None,
+            role=payload["role"] if "role" in payload else None,
+            merged_into=payload["merged_into"] if "merged_into" in payload else None)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/runs/{run_id}/speakers/{cluster_id}/undo")
+async def offline_undo_speaker(run_id: str, cluster_id: str):
+    try:
+        return app.state.offline.undo_speaker(run_id, cluster_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/export")
+async def offline_export_run(run_id: str, format: str = "json"):
+    try:
+        name, mime, data = app.state.offline.export_run(run_id, format)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+    return Response(content=data, media_type=mime,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/correction/status")
+async def correction_status():
+    return app.state.offline.correction_status()
+
+
+@app.get("/api/terms")
+async def terms_list(include_disabled: bool = True):
+    try:
+        return app.state.offline.list_terms(include_disabled=include_disabled)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/terms/import")
+async def terms_import(payload: dict = Body(...)):
+    try:
+        return app.state.offline.import_terms(payload)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/terms")
+async def terms_add_manual(payload: dict = Body(...)):
+    try:
+        return app.state.offline.add_manual_term(payload)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/terms/{term_id}")
+async def terms_update(term_id: str, payload: dict = Body(...)):
+    try:
+        return app.state.offline.update_term(term_id, payload)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.delete("/api/terms/{term_id}")
+async def terms_delete(term_id: str):
+    try:
+        return app.state.offline.delete_term(term_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/runs/{run_id}/suggestions")
+async def offline_generate_suggestions(run_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.generate_suggestions(
+            run_id, segment_id=(payload or {}).get("segment_id"), mode=(payload or {}).get("mode"))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/suggestions")
+async def offline_list_suggestions(run_id: str, segment_id: str | None = None):
+    try:
+        return app.state.offline.list_suggestions(run_id, segment_id=segment_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/suggestions/{suggestion_id}/accept")
+async def offline_accept_suggestion(suggestion_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.accept_suggestion(
+            suggestion_id, confirm_fact_change=bool((payload or {}).get("confirm_fact_change")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/suggestions/{suggestion_id}/reject")
+async def offline_reject_suggestion(suggestion_id: str):
+    try:
+        return app.state.offline.reject_suggestion(suggestion_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/suggestions/{suggestion_id}/undo")
+async def offline_undo_suggestion(suggestion_id: str):
+    try:
+        return app.state.offline.undo_suggestion(suggestion_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/review/status")
+async def review_status():
+    out = app.state.offline.review_status()
+    out["llm_available"] = bool(getattr(app.state.llm, "ollama_ok", False) or getattr(app.state.llm, "api_ok", False))
+    return out
+
+
+@app.post("/api/offline/runs/{run_id}/review")
+async def offline_generate_review(run_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.generate_review(run_id, force_rerun=bool((payload or {}).get("force_rerun")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/review")
+async def offline_get_review(run_id: str, review_run_id: str | None = None):
+    try:
+        return app.state.offline.get_review(run_id, review_run_id=review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/reviews")
+async def offline_list_reviews(run_id: str):
+    try:
+        return app.state.offline.list_reviews(run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/review/runs/{review_run_id}")
+async def review_get_by_id(review_run_id: str):
+    try:
+        return app.state.offline.get_review_by_id(review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/review/runs/{review_run_id}/items/{item_id}")
+async def review_update_item(review_run_id: str, item_id: str, payload: dict = Body(...)):
+    try:
+        return app.state.offline.update_review_item(item_id, payload, review_run_id=review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/review/runs/{review_run_id}/items/{item_id}/undo")
+async def review_undo_item(review_run_id: str, item_id: str):
+    try:
+        return app.state.offline.undo_review_item(item_id, review_run_id=review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/review/runs/{review_run_id}/export")
+async def review_export(review_run_id: str, format: str = "json"):
+    try:
+        name, mime, data = app.state.offline.export_review(review_run_id, format)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+    return Response(content=data, media_type=mime,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/offline/runs/{run_id}/minutes")
+async def offline_get_minutes(run_id: str):
+    data = load_minutes(run_id)
+    if data is None:
+        return {"status": "not_generated", "run_id": run_id,
+                "llm_available": bool(getattr(app.state.llm, "ollama_ok", False) or getattr(app.state.llm, "api_ok", False))}
+    return data
+
+
+@app.post("/api/offline/runs/{run_id}/minutes")
+async def offline_generate_minutes(run_id: str, payload: dict = Body(default={})):
+    try:
+        detail = app.state.offline.get_run(run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+    script_text = ""
+    try:
+        sid = (detail.get("run") or {}).get("session_id")
+        ds = app.state.defense_mgr.get_session(sid) if sid else None
+        script_model = app.state.store.get((ds or {}).get("script_id") or "") if ds else None
+        if script_model is not None:
+            script_text = getattr(script_model, "text", "") or ""
+    except Exception:
+        script_text = ""
+    llm = app.state.llm if (getattr(app.state.llm, "ollama_ok", False) or getattr(app.state.llm, "api_ok", False)) else None
+    try:
+        return await generate_minutes(app.state.offline, llm, run_id, script_text=script_text,
+                                      force=bool((payload or {}).get("force")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
 
 
 async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> None:

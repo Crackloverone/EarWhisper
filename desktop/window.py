@@ -25,6 +25,7 @@ from .dialogs import (
     HINT_MODES, SCENES, ScriptEditorDialog, SettingsDialog, ShortcutsDialog,
     SummaryDialog, _button, _hint, format_ms,
 )
+from .defense_dialog import DefenseDialog
 from .session_client import ApiClient, ApiError, AsyncTask, SessionClient
 from .theme import ACCENT, ACCENT_DARK, DANGER, SAGE, set_style_property
 
@@ -54,7 +55,7 @@ DEFAULT_UI: dict[str, Any] = {
 }
 
 HINT_MODE_IDS = [m[0] for m in HINT_MODES]
-SCENE_MODE_IDS = ["speech", "recite"]
+SCENE_MODE_IDS = ["speech", "recite", "defense"]
 VALID_VOICES = {"xiaoya", "xiaoyu", "en_lessac"}
 LEGACY_VOICES = {"huihui", "kangkang", "yaoyao"}
 
@@ -301,6 +302,7 @@ class MainWindow(QMainWindow):
         self._events_sig: tuple[Any, ...] = ()
         self._last_cue_index = -1
         self._mic_level = 0.0
+        self._defense_dialog: Optional[DefenseDialog] = None
         self._bootstrap_tries = 0
 
         self._load_settings()
@@ -1628,6 +1630,10 @@ class MainWindow(QMainWindow):
         if not isinstance(msg, dict):
             return
         mtype = msg.get("type")
+        if mtype == "defense_state":
+            if self._defense_dialog is not None:
+                self._defense_dialog.handle_state(msg)
+            return
         if mtype == "session_state":
             if msg.get("script_id") and self.script and str(msg.get("script_id")) != str(self.script.get("id")):
                 return
@@ -2104,6 +2110,9 @@ class MainWindow(QMainWindow):
         if self.script is None:
             self.show_toast("还没有可用的稿本", "error")
             return
+        if self.config.get("scene_mode") == "defense":
+            self._open_defense_dialog()
+            return
         if not self.connected:
             self._pending_start = True
             self.show_toast("正在连接本地服务，连上后会自动开始提词", "info")
@@ -2143,6 +2152,45 @@ class MainWindow(QMainWindow):
         self._render_heard()
         self._update_controls()
         self._set_status_from_state()
+
+    def _open_defense_dialog(self) -> None:
+        if self.script is None:
+            self.show_toast("还没有可用的稿本", "error")
+            return
+        if not self.connected:
+            self.show_toast("本地服务尚未连接，请稍等重连后再开始答辩录音", "info")
+            return
+        if self._defense_dialog is not None:
+            return
+        self.player.stop()
+        self._whisper_generation += 1
+        dialog = DefenseDialog(
+            api=self.api,
+            script_id=str(self.script.get("id") or ""),
+            script_title=str(self.script.get("title") or "未命名答辩稿"),
+            send_json=self.ws.send_json,
+            is_connected=lambda: bool(self.connected),
+            start_mic=self._defense_start_mic,
+            stop_mic=self._defense_stop_mic,
+            parent=self,
+        )
+        self._defense_dialog = dialog
+        try:
+            dialog.exec_()
+        finally:
+            self._defense_dialog = None
+            self._defense_stop_mic()
+            self._update_controls()
+
+    def _defense_start_mic(self) -> bool:
+        if self.ui_prefs.get("demo_mode"):
+            self.show_toast("演示模式不采集麦克风，请先关闭演示模式再录制答辩。", "info")
+            return False
+        return self._start_mic_capture()
+
+    def _defense_stop_mic(self) -> None:
+        self.mic.stop()
+        self._set_mic_level(0.0)
 
     def _start_mic_capture(self) -> bool:
         if self.ui_prefs.get("demo_mode"):
@@ -2360,7 +2408,12 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 音频事件
     def _on_mic_chunk(self, pcm: bytes) -> None:
-        if self._closing or not self.connected or self.ui_prefs.get("demo_mode"):
+        if self._closing or not self.connected:
+            return
+        if self._defense_dialog is not None and self._defense_dialog.is_recording:
+            self.ws.send_audio(pcm)
+            return
+        if self.ui_prefs.get("demo_mode"):
             return
         if not self.session.get("started") or self.session.get("finished"):
             return
@@ -2454,6 +2507,10 @@ class MainWindow(QMainWindow):
         if not patch:
             return
         prev_scene = self.config.get("scene_mode")
+        if patch.get("scene_mode") == "defense" and self._session_active():
+            patch = dict(patch)
+            patch["scene_mode"] = prev_scene
+            self.show_toast("正在提词时不能切换到答辩模式，请先结束本次会话。", "info")
         prev_voice = self.config.get("voice")
         prev_speed = self.config.get("speed")
         self.config.update(patch)
@@ -2544,7 +2601,16 @@ class MainWindow(QMainWindow):
         self._set_status_from_state()
 
     def switch_scene(self) -> None:
-        mode = "recite" if self.config.get("scene_mode") != "recite" else "speech"
+        current = self.config.get("scene_mode") or "speech"
+        if current == "defense" or (current == "recite" and self._session_active()):
+            mode = "speech"
+        elif current == "speech":
+            mode = "recite"
+        else:
+            mode = "defense"
+        if self._session_active() and mode != current:
+            self.show_toast("正在提词时不能切换场景，请先结束本次会话。", "info")
+            return
         patch: dict[str, Any] = {"scene_mode": mode}
         if mode == "recite":
             if float(self.config.get("threshold") or 2.0) > 1.6:
@@ -2552,7 +2618,8 @@ class MainWindow(QMainWindow):
             if int(self.config.get("repeat_limit") or 2) == 2:
                 patch["repeat_limit"] = 3
         self._apply_config_patch(patch)
-        self.show_toast("已切换到背诵助记模式" if mode == "recite" else "已切换到演讲提词模式", "ok")
+        label = {"recite": "背诵助记", "defense": "答辩模式", "speech": "演讲提词"}[mode]
+        self.show_toast(f"已切换到{label}", "ok")
 
     def adjust_threshold(self, delta: float) -> None:
         current = float(self.config.get("threshold") or 2.0)
@@ -2564,20 +2631,28 @@ class MainWindow(QMainWindow):
         self.show_toast(f"触发阈值：{new:.1f} 秒", "info")
 
     def _apply_scene_visuals(self) -> None:
-        recite = self.config.get("scene_mode") == "recite"
+        mode = self.config.get("scene_mode") or "speech"
+        recite = mode == "recite"
+        defense = mode == "defense"
         demo = bool(self.ui_prefs.get("demo_mode"))
-        self.scene_chip.setText("背诵模式 · B" if recite else "演讲模式 · B")
+        self.scene_chip.setText(
+            "答辩模式 · B" if defense else ("背诵模式 · B" if recite else "演讲模式 · B")
+        )
         if hasattr(self, "cue_kicker"):
-            self.cue_kicker.setText("背诵稿" if recite else "提词稿")
+            self.cue_kicker.setText("答辩稿" if defense else ("背诵稿" if recite else "提词稿"))
         if hasattr(self, "stage_kicker"):
-            base = "背诵助记" if recite else "演讲提词"
-            self.stage_kicker.setText(f"{base} · 提词台" + (" · 演示模式" if demo else ""))
+            base = "答辩模式" if defense else ("背诵助记" if recite else "演讲提词")
+            suffix = " · 录音与纪要" if defense else " · 提词台"
+            self.stage_kicker.setText(f"{base}{suffix}" + (" · 演示模式" if demo else ""))
         if hasattr(self, "stage_cur_label"):
-            self.stage_cur_label.setText("● 正在背诵" if recite else "● 正在跟读")
+            self.stage_cur_label.setText("● 答辩录音与复盘" if defense else ("● 正在背诵" if recite else "● 正在跟读"))
         if hasattr(self, "cue_foot"):
             self.cue_foot.setText(
-                "遮住稿件时按记忆背诵；需要看稿可点上方「显示稿件」"
-                if recite else "开始提词后，点任意一句，可直接从那里接着提"
+                "答辩稿将作为大模型纠错参考；点击「开始答辩录音」进入全程录音与智能纪要"
+                if defense else (
+                    "遮住稿件时按记忆背诵；需要看稿可点上方「显示稿件」"
+                    if recite else "开始提词后，点任意一句，可直接从那里接着提"
+                )
             )
         self.veil_toggle_btn.setVisible(recite)
         if not recite:
@@ -2592,6 +2667,8 @@ class MainWindow(QMainWindow):
         self.demo_frame.setVisible(demo)
         self.threshold_label.setText(f"阈值 {float(self.config.get('threshold') or 2.0):.1f}s")
         self.overall_label.setText(
+            "答辩模式 · 全程录音与离线复盘"
+            if defense else
             f"{'背诵' if recite else '整体'}进度 {int(round(float((self.session.get('align') or {}).get('overall_progress') or 0.0) * 100))}%"
         )
         self._update_dock_gauge()
@@ -2958,8 +3035,13 @@ class MainWindow(QMainWindow):
         demo = bool(self.ui_prefs.get("demo_mode"))
 
         # 主按钮
-        recite = self.config.get("scene_mode") == "recite"
-        if not loaded:
+        mode = self.config.get("scene_mode") or "speech"
+        recite = mode == "recite"
+        defense = mode == "defense"
+        if defense:
+            primary_text = "开始答辩录音（空格）" if loaded else "请先选择答辩稿本"
+            primary_enabled = bool(loaded and self.connected and not self._requesting_mic)
+        elif not loaded:
             primary_text = "开始背诵（空格）" if recite else "开始提词（空格）"
             primary_enabled = False
         elif not started or finished:
@@ -2976,13 +3058,13 @@ class MainWindow(QMainWindow):
             primary_enabled = True
         self.primary_btn.setText(primary_text)
         self.primary_btn.setEnabled(primary_enabled and not self._requesting_mic)
-        self.primary_btn.setProperty("variant", "dark" if (started and not paused and not finished) else "primary")
+        self.primary_btn.setProperty("variant", "primary" if defense else ("dark" if (started and not paused and not finished) else "primary"))
         style = self.primary_btn.style()
         if style is not None:
             style.unpolish(self.primary_btn)
             style.polish(self.primary_btn)
 
-        can_control = bool(started and not finished and self._session_active())
+        can_control = bool(started and not finished and self._session_active() and not defense)
         for btn in (self.prev_btn, self.skip_btn, self.restart_btn, self.finish_btn):
             btn.setEnabled(can_control)
         self.hold_btn.setEnabled(can_control and not paused)
