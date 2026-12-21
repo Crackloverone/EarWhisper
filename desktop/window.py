@@ -312,11 +312,17 @@ class MainWindow(QMainWindow):
         self._bootstrap_tries = 0
         self._countdown_left = 0
         self._countdown_voice_gen = 0
+        self._countdown_step_seq = 0
         self._countdown_total = 0
         self._countdown_action: Optional[Callable[[], None]] = None
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(1000)
         self._countdown_timer.timeout.connect(self._on_countdown_tick)
+        self._countdown_warm_timer = QTimer(self)
+        self._countdown_warm_timer.setSingleShot(True)
+        self._countdown_warm_timer.setInterval(140)
+        self._countdown_warm_timer.timeout.connect(self._on_countdown_warm_timeout)
+        self._countdown_warm_args: Optional[tuple[int, str, int]] = None
 
         self._load_settings()
 
@@ -2296,14 +2302,15 @@ class MainWindow(QMainWindow):
             return str(n)
         return ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"][n] if 0 <= n <= 10 else str(n)
 
-    def _speak_countdown(self, text: str, gen: Optional[int] = None) -> None:
+    def _speak_countdown(self, text: str, gen: Optional[int] = None, seq: Optional[int] = None) -> None:
         if self._closing or not self.connected or not text:
             return
         voice = str(self.config.get("voice") or "xiaoya")
         speed = int(self.config.get("speed") or 0)
 
         def _work() -> Optional[bytes]:
-            res = self.api.tts_say(text, voice, speed)
+            # 当前拍高优先级，确保不被预热请求挤到后面；等待超时也放宽一点
+            res = self.api.tts_say(text, voice, speed, -2)
             if not isinstance(res, dict) or not res.get("ok") or not res.get("audio_url"):
                 return None
             return self.api.fetch_audio(str(res.get("audio_url")))
@@ -2313,16 +2320,41 @@ class MainWindow(QMainWindow):
                 return
             if gen is not None and gen != self._countdown_voice_gen:
                 return
+            # 每次数字推进都会更新 seq：晚到的旧数字直接丢弃，避免串音/错位
+            if seq is not None and seq != self._countdown_step_seq:
+                return
             self.player.play_wav_bytes(data, f"countdown-{time.time_ns()}")
 
         self._run(_work, _ok, on_err=lambda _m: None)
+
+    def _prewarm_countdown_cues(self, seconds: int, voice: str, speed: int) -> None:
+        """低优先级预热本次倒计时用到的数字与“开始”，不抢占当前拍。"""
+        if self._closing or not self.connected or self._countdown_left <= 0:
+            return
+        labels = [self._countdown_voice_text(n) for n in range(1, int(seconds) + 1)]
+        labels.append("Start" if voice == "en_lessac" else "开始")
+        for label in dict.fromkeys(labels):
+            self._run(
+                lambda t=label: self.api.tts_say(t, voice, speed, 3),
+                lambda _r: None,
+                on_err=lambda _m: None,
+            )
+
+    def _on_countdown_warm_timeout(self) -> None:
+        args = self._countdown_warm_args
+        self._countdown_warm_args = None
+        if args is not None:
+            self._prewarm_countdown_cues(*args)
 
     def _begin_countdown(self, seconds: int, action: Callable[[], None]) -> None:
         self._countdown_total = int(seconds)
         self._countdown_left = int(seconds)
         self._countdown_action = action
         self._countdown_voice_gen += 1
+        self._countdown_step_seq += 1
         gen = self._countdown_voice_gen
+        seq = self._countdown_step_seq
+        self.player.stop()
         self.countdown_number.setText(str(self._countdown_left))
         demo = "演示模式 · " if self.ui_prefs.get("demo_mode") else ""
         self.countdown_desc.setText(f"{demo}共 {self._countdown_total} 秒 · 倒计时结束后自动开始 · 按 Esc 可取消")
@@ -2330,13 +2362,12 @@ class MainWindow(QMainWindow):
         self._update_controls()
         self._set_status_from_state()
         self._countdown_timer.start()
-        # 预热本地 TTS 缓存并播报当前数字
         voice = str(self.config.get("voice") or "xiaoya")
         speed = int(self.config.get("speed") or 0)
-        for n in range(1, int(seconds) + 1):
-            label = self._countdown_voice_text(n)
-            self._run(lambda t=label, v=voice, sp=speed: self.api.tts_say(t, v, sp), lambda _r: None, on_err=lambda _m: None)
-        self._speak_countdown(self._countdown_voice_text(int(seconds)), gen)
+        # 先播当前数字（高优先级），140ms 后再低优先级预热其余数字
+        self._speak_countdown(self._countdown_voice_text(int(seconds)), gen, seq)
+        self._countdown_warm_args = (int(seconds), voice, speed)
+        self._countdown_warm_timer.start()
 
     def _on_countdown_tick(self) -> None:
         if self._countdown_left <= 0:
@@ -2344,15 +2375,21 @@ class MainWindow(QMainWindow):
             return
         self._countdown_left -= 1
         gen = self._countdown_voice_gen
+        self._countdown_step_seq += 1
+        seq = self._countdown_step_seq
+        # 到点立即停掉上一拍，避免数字拖尾重叠
+        self.player.stop()
         if self._countdown_left > 0:
             self.countdown_number.setText(str(self._countdown_left))
-            self._speak_countdown(self._countdown_voice_text(self._countdown_left), gen)
+            self._speak_countdown(self._countdown_voice_text(self._countdown_left), gen, seq)
             self._update_controls()
             self._set_status_from_state()
             return
         self._countdown_timer.stop()
+        self._countdown_warm_timer.stop()
+        self._countdown_warm_args = None
         self.countdown_number.setText("0")
-        self._speak_countdown("Start" if str(self.config.get("voice") or "xiaoya") == "en_lessac" else "开始")
+        self._speak_countdown("Start" if str(self.config.get("voice") or "xiaoya") == "en_lessac" else "开始", gen, seq)
         action = self._countdown_action
         self._countdown_action = None
         self._countdown_left = 0
@@ -2367,7 +2404,10 @@ class MainWindow(QMainWindow):
         if self._countdown_left <= 0 and not self._countdown_timer.isActive():
             return False
         self._countdown_timer.stop()
+        self._countdown_warm_timer.stop()
+        self._countdown_warm_args = None
         self._countdown_voice_gen += 1
+        self._countdown_step_seq += 1
         self.player.stop()
         self._countdown_left = 0
         self._countdown_total = 0

@@ -225,7 +225,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const lastVolumeRef = useRef(0.85)
   const countdownTimerRef = useRef(null)
   const countdownRunRef = useRef(0)
-  const countdownVoiceRef = useRef({ gen: 0, cache: new Map(), current: null })
+  const countdownVoiceRef = useRef({ gen: 0, seq: 0, cache: new Map(), current: null })
 
   useEffect(() => () => {
     countdownRunRef.current += 1
@@ -775,6 +775,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const stopCountdownVoice = useCallback(() => {
     const v = countdownVoiceRef.current
     v.gen += 1
+    v.seq += 1
     if (v.current) {
       try { v.current.pause(); v.current.currentTime = 0 } catch (e) { /* ignore */ }
       v.current = null
@@ -782,7 +783,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     try { if ('speechSynthesis' in window) window.speechSynthesis.cancel() } catch (e) { /* ignore */ }
   }, [])
 
-  const speakCountdownFallback = useCallback((label, zh) => {
+  const speakCountdownFallback = useCallback((label, zh, gen, seq) => {
+    const v = countdownVoiceRef.current
+    if (gen !== v.gen || seq !== v.seq) return
     try {
       if (!('speechSynthesis' in window)) return
       window.speechSynthesis.cancel()
@@ -797,31 +800,68 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const speakCountdown = useCallback(async (label, gen, zh) => {
     const v = countdownVoiceRef.current
     if (gen !== v.gen) return
+    // 每一拍独立序号：旧数字的异步取音/播放回来晚了就直接丢弃，避免串音、错位
+    v.seq += 1
+    const seq = v.seq
+    if (v.current) {
+      try { v.current.pause(); v.current.currentTime = 0 } catch (e) { /* ignore */ }
+      v.current = null
+    }
+    try { if ('speechSynthesis' in window) window.speechSynthesis.cancel() } catch (e) { /* ignore */ }
     const cacheKey = `${zh ? 'zh' : 'en'}:${label}`
     let audio = v.cache.get(cacheKey)
     if (!audio) {
       try {
-        const res = await api.ttsSay(label, configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0)
+        const res = await api.ttsSay(label, configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0, -2)
+        if (gen !== v.gen || seq !== v.seq) return
         if (!res || !res.ok || !res.audio_url) throw new Error('tts unavailable')
         audio = new Audio(res.audio_url)
         audio.preload = 'auto'
         v.cache.set(cacheKey, audio)
       } catch (e) {
-        if (gen === v.gen) speakCountdownFallback(label, zh)
+        if (gen === v.gen && seq === v.seq) speakCountdownFallback(label, zh, gen, seq)
         return
       }
     }
-    if (gen !== v.gen) return
+    if (gen !== v.gen || seq !== v.seq) return
     try {
       if (v.current && v.current !== audio) { v.current.pause(); v.current.currentTime = 0 }
       audio.currentTime = 0
-      audio.volume = clamp(Number(uiPrefsRef.current.whisperVolume ?? 0.85), 0, 1)
+      const rawVol = Number(uiPrefsRef.current.whisperVolume ?? 0.85)
+      audio.volume = (!Number.isNaN(rawVol) && rawVol > 0.001) ? clamp(rawVol, 0, 1) : 0.85
+      // 倒计时播报跟随输出设备（耳机），不支持 setSinkId 的浏览器保持系统默认输出
+      const sinkId = String(uiPrefsRef.current.outputDeviceId || '')
+      if (sinkId && typeof audio.setSinkId === 'function') {
+        try { await audio.setSinkId(sinkId) } catch (e) { /* ignore */ }
+      }
+      if (gen !== v.gen || seq !== v.seq) return
       v.current = audio
       await audio.play()
     } catch (e) {
-      if (gen === v.gen) speakCountdownFallback(label, zh)
+      if (gen === v.gen && seq === v.seq) speakCountdownFallback(label, zh, gen, seq)
     }
   }, [speakCountdownFallback])
+
+  const prewarmCountdownVoice = useCallback((seconds, zh) => {
+    const voice = configRef.current.voice || 'xiaoya'
+    const speed = Number(configRef.current.speed) || 0
+    const labels = []
+    for (let n = seconds; n >= 1; n -= 1) labels.push(zh ? (['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'][n] || String(n)) : String(n))
+    labels.push(zh ? '开始' : 'Start')
+    labels.forEach((label) => {
+      const key = `${zh ? 'zh' : 'en'}:${label}`
+      if (countdownVoiceRef.current.cache.has(key)) return
+      api.ttsSay(label, voice, speed, 3)
+        .then((res) => {
+          if (!res || !res.ok || !res.audio_url) return
+          if (countdownVoiceRef.current.cache.has(key)) return
+          const a = new Audio(res.audio_url)
+          a.preload = 'auto'
+          countdownVoiceRef.current.cache.set(key, a)
+        })
+        .catch(() => {})
+    })
+  }, [])
 
   const cancelCountdown = useCallback((silent = false) => {
     countdownRunRef.current += 1
@@ -917,28 +957,6 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     const run = ++countdownRunRef.current
     const voiceGen = countdownVoiceRef.current.gen
     const zh = String(configRef.current.voice || 'xiaoya') !== 'en_lessac'
-    // 预热倒计时语音缓存，保证每秒数字播报尽量不卡顿
-    for (let n = seconds; n >= 1; n -= 1) {
-      const label = zh ? (['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'][n] || String(n)) : String(n)
-      api.ttsSay(label, configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0)
-        .then((res) => {
-          if (res && res.ok && res.audio_url && !countdownVoiceRef.current.cache.has(`${zh ? 'zh' : 'en'}:${label}`)) {
-            const a = new Audio(res.audio_url)
-            a.preload = 'auto'
-            countdownVoiceRef.current.cache.set(`${zh ? 'zh' : 'en'}:${label}`, a)
-          }
-        })
-        .catch(() => {})
-    }
-    api.ttsSay(zh ? '开始' : 'Start', configRef.current.voice || 'xiaoya', Number(configRef.current.speed) || 0)
-      .then((res) => {
-        if (res && res.ok && res.audio_url && !countdownVoiceRef.current.cache.has(`${zh ? 'zh' : 'en'}:${zh ? '开始' : 'Start'}`)) {
-          const a = new Audio(res.audio_url)
-          a.preload = 'auto'
-          countdownVoiceRef.current.cache.set(`${zh ? 'zh' : 'en'}:${zh ? '开始' : 'Start'}`, a)
-        }
-      })
-      .catch(() => {})
     const step = (left) => {
       if (run !== countdownRunRef.current) return
       if (left <= 0) {
@@ -953,8 +971,12 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       void speakCountdown(zh ? countdownLabel(left, true) : String(left), voiceGen, zh)
       countdownTimerRef.current = setTimeout(() => step(left - 1), 1000)
     }
+    // 先播当前拍（高优先级），其余数字 120ms 后再低优先级预热，避免预热请求排队把当前数字挤晚
     step(seconds)
-  }, [countdownLabel, launchSession, notify, speakCountdown, stopCountdownVoice])
+    window.setTimeout(() => {
+      if (run === countdownRunRef.current) prewarmCountdownVoice(seconds, zh)
+    }, 120)
+  }, [countdownLabel, launchSession, notify, prewarmCountdownVoice, speakCountdown, stopCountdownVoice])
 
   const pauseSession = useCallback(() => {
     const mode = normalizeSceneMode(configRef.current.scene_mode)

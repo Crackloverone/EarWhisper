@@ -120,6 +120,23 @@ async def lifespan(app: FastAPI):
         try:
             if "en_lessac" in (app.state.tts.voices or []):
                 app.state.tts.ensure("Good morning everyone.", "en_lessac", 0, timeout=30.0, lane="main")
+                # 倒计时播报预热：英文数字与 Start 使用低优先级，避免抢占实时耳语
+                for num in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "Start"]:
+                    try:
+                        app.state.tts.ensure(num, "en_lessac", 0, timeout=30.0, lane="main", priority=3)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # 中文倒计时数字与“开始”预热，避免首次倒计时逐字现合成造成延迟或错位
+        try:
+            if voice != "en_lessac":
+                zh_cues = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "开始"]
+                for cue in zh_cues:
+                    try:
+                        app.state.tts.ensure(cue, voice, 0, timeout=30.0, lane="main", priority=3)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -430,14 +447,15 @@ async def tts_preview(voice: Optional[str] = None, speed: int = 0):
 
 
 @app.get("/api/tts/say")
-async def tts_say(text: str = "", voice: Optional[str] = None, speed: int = 0):
-    """通用短句合成（倒计时数字播报等），复用本地 TTS 缓存。"""
+async def tts_say(text: str = "", voice: Optional[str] = None, speed: int = 0, priority: int = 0):
+    """通用短句合成（倒计时数字播报等），复用本地 TTS 缓存；倒计时当前拍可传低数值高优先级。"""
     clean = " ".join(str(text or "").split())[:80]
     if not clean:
         raise HTTPException(status_code=400, detail="text 不能为空")
     v = voice if voice in VOICE_PROFILES else settings.default_voice
     spd = max(-1, min(1, int(speed)))
-    path = await app.state.tts.ensure_async(clean, v, spd)
+    prio = max(-5, min(3, int(priority)))
+    path = await app.state.tts.ensure_async(clean, v, spd, priority=prio)
     if path is None:
         return {"ok": False, "audio_url": None, "error": "本地语音合成不可用"}
     return {"ok": True, "audio_url": app.state.tts.url_for(clean, v, spd), "text": clean}

@@ -56,10 +56,10 @@ class DummyTTS:
     def url_for(self, text, voice="xiaoyu", speed=0):
         return None
 
-    async def ensure_async(self, text, voice="xiaoyu", speed=0, timeout=8.0):
+    async def ensure_async(self, text, voice="xiaoyu", speed=0, timeout=8.0, priority=0, lane="main"):
         return None
 
-    def ensure(self, text, voice="xiaoyu", speed=0, timeout=8.0):
+    def ensure(self, text, voice="xiaoyu", speed=0, timeout=8.0, priority=0, lane="main"):
         return None
 
     def close(self):

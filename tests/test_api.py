@@ -254,18 +254,22 @@ def test_ws_defense_end_phrase_auto_enters_qa(client, tmp_path):
 
 
 def test_tts_say_endpoint_for_countdown(client):
+    seen_priorities = []
+
     class _TTS(DummyTTS):
-        async def ensure_async(self, text, voice="xiaoyu", speed=0, timeout=8.0):
+        async def ensure_async(self, text, voice="xiaoyu", speed=0, timeout=8.0, priority=0, lane="main"):
+            seen_priorities.append(priority)
             return "/tmp/fake.wav"
 
         def url_for(self, text, voice="xiaoyu", speed=0):
             return "/api/audio/fake.wav"
 
     app.state.tts = _TTS()
-    r = client.get("/api/tts/say", params={"text": "三", "voice": "xiaoya"})
+    r = client.get("/api/tts/say", params={"text": "三", "voice": "xiaoya", "priority": -2})
     assert r.status_code == 200
     data = r.json()
     assert data["ok"] is True and data["audio_url"] == "/api/audio/fake.wav" and data["text"] == "三"
+    assert seen_priorities == [-2]
     assert client.get("/api/tts/say", params={"text": "  "}).status_code == 400
 
 

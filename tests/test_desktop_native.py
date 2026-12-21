@@ -137,6 +137,81 @@ def test_media_key_listener_start_stop(qapp):
     assert listener.hook_installed is False
 
 
+def test_window_countdown_voice_sequence_discards_stale(qapp, tmp_path: Path):
+    """倒计时每拍只播放最新数字：上一拍晚到的音频必须丢弃，且当前拍优先请求 TTS。"""
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    calls = []
+
+    class _Api:
+        def tts_say(self, text, voice="xiaoya", speed=0, priority=0):
+            calls.append((text, priority))
+            return {"ok": True, "audio_url": f"/api/audio/{text}.wav"}
+
+        def fetch_audio(self, url):
+            return str(url)
+
+    class _Player:
+        def __init__(self):
+            self.playing = False
+            self.current_id = ""
+            self.played = []
+            self.stops = 0
+
+        def stop(self):
+            self.stops += 1
+            self.playing = False
+            self.current_id = ""
+
+        def play_wav_bytes(self, data, item_id):
+            self.played.append(data)
+            self.playing = True
+            self.current_id = item_id
+            return True
+
+    pending = []
+    actions = []
+    window.connected = True
+    window.api = _Api()
+    window.player = _Player()
+    window.config["scene_mode"] = "speech"
+    window.config["voice"] = "xiaoya"
+    window._run = lambda fn, on_ok, on_err=None: pending.append((fn, on_ok))
+    try:
+        window._begin_countdown(2, lambda: actions.append("start"))
+        assert window._countdown_left == 2 and window._countdown_timer.isActive()
+        assert len(pending) == 1
+        # 第 2 秒（"二"）
+        second_fn, second_ok = pending[-1]
+        second_data = second_fn()
+        assert calls[-1] == ("二", -2)
+        # 推进到第 1 秒（"一"），触发新请求并停掉上一拍
+        window._on_countdown_tick()
+        assert window._countdown_left == 1 and len(pending) == 2
+        first_fn, first_ok = pending[-1]
+        first_data = first_fn()
+        assert calls[-1] == ("一", -2)
+        # 新的"一"先到并播放，随后旧的"二"才回来：旧音频必须被 seq 丢弃
+        first_ok(first_data)
+        assert window.player.played == ["/api/audio/一.wav"]
+        second_ok(second_data)
+        assert window.player.played == ["/api/audio/一.wav"]
+        # 倒计时归零：播放"开始"并执行启动动作
+        window._on_countdown_tick()
+        assert window._countdown_left == 0 and actions == ["start"]
+        start_fn, start_ok = pending[-1]
+        start_data = start_fn()
+        assert calls[-1] == ("开始", -2)
+        start_ok(start_data)
+        assert window.player.played[-1] == "/api/audio/开始.wav"
+        # 预热队列使用低优先级，且不晚于倒计时启动后触发
+        pending.clear()
+        window._on_countdown_warm_timeout()
+        assert pending == []  # 已结束不再预热
+    finally:
+        window._cancel_countdown(silent=True)
+        window.close()
+
+
 def test_window_media_key_pauses_and_resumes(qapp, tmp_path: Path):
     window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
     calls = []
