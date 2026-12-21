@@ -53,30 +53,29 @@
 ### 一键启动（Windows）
 
 ```powershell
-cd D:\Xuzj\ky\Project\ear
 .\start.bat
 # 或
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-- 首次运行若 `frontend\dist` 不存在会自动 `npm install && npm run build`；
-- 后端在前台启动并打印日志，就绪后自动打开 `http://127.0.0.1:8000`；
-- 按 `Ctrl+C` 停止服务；可用 `-NoBrowser` 不自动开浏览器，`-Port 8010` 换端口；
-- 若服务已在运行，脚本会直接打开页面。
+`start.ps1` 自动探测可用的 Python（`EAR_PYTHON` 环境变量 → 项目内 `.venv` → 已激活虚拟环境 → 系统 PATH），并跳过 Windows 应用商店占位程序。项目路径含中文等非 ASCII 字符时，会自动寻找纯英文路径下的同名兼容模型目录（`earwhisper-models`，见下方提示），找不到会给出明确指引。
+
+> **中文路径提示**：sherpa-onnx 内置 kaldifst 无法在含中文/非 ASCII 字符的路径下打开 TTS 的 `.fst` 文件（已知第三方库限制）。若项目位于中文路径下，请把 `models` 复制到纯英文路径（如 `D:\earwhisper-models`）并设置环境变量 `EAR_MODELS_DIR`，或只复制 TTS 目录后设置 `EAR_TTS_PIPER_DIR` / `EAR_TTS_MODEL_DIR`。启动日志与 `/api/health` 的 `capabilities` 字段会报告检测结果。
 
 ### 手动启动
 
 ```powershell
-cd D:\Xuzj\ky\Project\ear
-C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -m pip install -r requirements.txt
+cd 本项目目录
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 cd frontend
 npm install
 npm run build
 cd ..
-C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+.venv\Scripts\python.exe -X utf8 -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
-打开 <http://127.0.0.1:8000>。首次启动要加载 ASR 模型、两种神经语音模型并预热 Qwen，约 10–25 秒；`GET /api/health` 返回 `ok: true` 即就绪。
+打开 <http://127.0.0.1:8000>。首次启动要加载 ASR 模型与神经语音模型，约 3–20 秒；`GET /api/health` 返回 `ok: true` 即就绪。
 
 前端开发模式（热更新，代理 `/api` 与 `/ws` 到 8000）：
 
@@ -108,7 +107,7 @@ npm run dev
 
 ```text
 耳机/麦克风
-   │  Web Audio（16 kHz / 单声道 / 40 ms 一帧 PCM Int16）
+   │  Web Audio（16 kHz / 单声道 / 20 ms 一帧 PCM Int16）
    ▼
 浏览器 Console（React）
    │  WebSocket /ws/session?script_id=…（二进制音频 + JSON 控制/事件）
@@ -247,6 +246,12 @@ ear/
 | `EAR_LLM_PREWARM` | `1` | 启动时后台预热模型 |
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | 空 | 配置后启用 OpenAI 兼容 API（如 SiliconFlow、通义、vLLM 等），可在设置里选择「API 模型」 |
 | `EAR_MODELS_DIR` / `EAR_DATA_DIR` / `EAR_FRONTEND_DIST` | 项目下对应目录 | 目录覆盖 |
+| `EARWHISPER_BARGE_POLICY` | `r53_b_vad_confirm` | 播放窗口内 Barge-in 策略：默认 `r53_b_vad_confirm`（VAD 连续候选 + A/C 最终确认，保留 3 tick）；设 `joint_c3` 回滚 Round 5.2，设 `r51` 回滚 Round 5.1；未知值回退默认。实际生效策略与来源见启动日志及 `/api/health` 的 `barge_policy` 字段；系统环境变量优先于 `.env` |
+| `EARWHISPER_CORRECTION_ENABLED` | `1` | Round 6 离线转写纠错开关：`0` 关闭；开启时也只生成候选建议，不自动修改 `raw_text` |
+| `EARWHISPER_CORRECTION_MODE` | `retrieval` | 消融/降级模式：`baseline`(A) / `dictionary`(B) / `pinyin`(C) / `dict_pinyin`(D) / `retrieval`(E：词典+拼音/字形+本地 BM25)；非法值回退默认并标记降级；pypinyin 缺失时自动关闭拼音分量并显式降级 |
+| `EARWHISPER_CORRECTION_LLM` | `0` | 仅隔离实验用可选 LLM 重排；默认关闭，本轮成功与否不依赖 LLM，LLM 输出不能直接成为确认文本 |
+
+> Round 7 答辩复盘不新增环境变量，也不修改实时链路/Barge-in 默认策略：复盘默认使用本地确定性规则（`deterministic_rules_v1`），不调用 LLM、不上传资料；原始转写、术语来源与历史人工修订均保留，仅增量新增 `review_runs` / `review_items` / `review_actions` 表。
 
 ---
 
@@ -264,6 +269,14 @@ ear/
 | GET | `/api/audio/{key}.wav` | 读取已缓存的耳语音频 |
 | POST | `/api/llm/refresh` | 重新探测 Ollama / API 状态 |
 | WS | `/ws/session?script_id=…` | 实时会话：二进制帧为 16 kHz 单声道 Int16 PCM（建议 640 样本/帧）；JSON 消息见下 |
+| GET / POST / PATCH / DELETE | `/api/terms`、`/api/terms/import`、`/api/terms/{term_id}` | Round 6 项目术语库：仅接收明确 `authorized: true` 的授权来源；来源与术语可追溯；支持手工词条、启停与删除 |
+| GET / POST | `/api/correction/status`、`/api/offline/runs/{run_id}/suggestions` | 纠错配置/降级状态；生成或列出某转写版本的候选建议（未校准排序分，默认不自动应用） |
+| POST | `/api/offline/suggestions/{suggestion_id}/accept` / `reject` / `undo` | 人工接受（走既有 `offline_segment_edits` 修订记录）、拒绝、撤销接受；幂等且不静默覆盖既有手工修改；高风险候选接受需显式 `{"confirm_fact_change": true}` |
+| GET | `/api/review/status` | Round 7 复盘能力状态：确定性规则算法版本、`llm_used=false`、策略与引用验证说明 |
+| POST / GET | `/api/offline/runs/{run_id}/review` | 生成（幂等；输入变化或 `force_rerun` 生成新版本）或读取某转写版本的答辩复盘：问题与回答配对、老师明确意见、AI 推导建议（独立类型，非老师原话）、待确认事项、证据音频范围 |
+| GET | `/api/offline/runs/{run_id}/reviews`、`/api/review/runs/{review_run_id}` | 列出某转写版本的历史复盘版本 / 按复盘 ID 读取详情 |
+| PATCH / POST | `/api/review/runs/{review_run_id}/items/{item_id}`、`.../undo` | 人工确认/拒绝/修改备注/重新配对回答/撤销；记录 `review_actions`，刷新与重启后保持，重复操作幂等 |
+| GET | `/api/review/runs/{review_run_id}/export?format=json\|md` | 导出三层复盘结果；导出前再次校验证据引用，非法引用返回 422 |
 
 WebSocket 客户端 → 服务端：`ping`、`start`（可带 `config`：`threshold / llm_mode / voice / speed / whisper_enabled / repeat_limit`）、`pause`、`resume`、`stop`、`config`、`hold{on}`、`sim{text,final,settle}`、`settle`、`skip`、`restart`、`prev`、`next`、`seek{cue,offset}`、`control{action}`。
 
@@ -274,13 +287,14 @@ WebSocket 客户端 → 服务端：`ping`、`start`（可带 `config`：`thresh
 ## 9. 测试与验收
 
 ```powershell
-cd D:\Xuzj\ky\Project\ear
-C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pytest tests -q -p no:cacheprovider
+.venv\Scripts\python.exe -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-当前结果：**36 passed**（约 28 秒），覆盖：
+当前结果：**76 passed, 3 xfailed**（约 40 秒），覆盖：
 
 - `tests/test_aligner.py`：逐句精确对齐、同音错字、改口、整段跳过、句内回退重来、噪声忽略、手动定位/跳过/重来/到稿末、全文覆盖。
+- `tests/test_aligner_reallink.py`：真实链路协议（已提交前缀 + 当前识别混合文本）下的完整重讲上一句 / 从上一句中间重讲 / 重讲后继续 / 句内重复 / 历史前缀重复 / 相似句 / 连续多次重讲 / 重讲后再卡壳 / partial 回滚守卫 / 跳段位置与标签（2 项 xfail 为跳段标签与远跳防误判的已知项，见下方已知限制）。
+- `tests/test_pinyin_hotwords.py`：拼音路径真实验证（PY_MATCH 评分、开/关差异、依赖缺失降级探测）、中文热词构建/纠错/无误改、能力自检模块。
 - `tests/test_session.py`：语音指令解析、配置边界、卡顿触发时机与阈值、触发后恢复讲述、未到阈值不早触发、hold 抑制与自动解除、暂停/恢复重置计时、结束会话不再提词、同一轮停顿重复提醒与指标口径、自动跳稿清空旧耳语并给出新提示、手动跳过/重来清空耳语、慢模型不拖住耳语。
 - `tests/test_api.py`：示例与静态页、健康检查、稿本 CRUD 与校验、内置示例只读、WebSocket 握手/开始/卡顿耳语/跳稿补丁/手动 hold/结束、未知消息报错。
 
@@ -325,3 +339,13 @@ C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pyt
 - **延迟观测**：会话统计新增 `avg_asr_ms` / `last_asr_ms`、`hotword_fixes`、`semantic_jumps`，耳语消息新增 `tts_ms`、`parallel_tts`；`/api/health` 的 `features` / `semantic` 字段可查看各增强项是否启用。
 
 > 受本机环境限制未启用：GPU / CUDA / OpenVINO 加速（当前全部 CPU 线程推理）；Ollama 未拉取 `qwen2.5:1.5b`（继续使用已预热的 `qwen2.5:3b`）。相关开关均可用 `.env` 中对应环境变量单独关闭对比效果。
+
+---
+
+## 12. Round 8 自适应卡壳检测（实验选项，默认仍为固定策略 A）
+
+- 默认保持现有固定卡壳检测（策略 `A`）与 Barge-in 默认 `r53_b_vad_confirm`，不自动切换；`joint_c3` / `r51` 回滚能力保留。
+- 可选实验策略：`EARWHISPER_STALL_POLICY=A|B|C|D|E`（`A` 固定基线；`B` 自适应静音阈值；`C` +讲稿进度/句末宽限；`D` +语速/历史；`E` +他人插话/跳段/重讲/ASR 无输出保护与诊断）。仅显式设置环境变量才生效，非法值回退 `A`。
+- 状态查询：`GET /api/health` 的 `stall_policy` 字段与 `GET /api/stall/status`；会话 `tick` / `whisper` 消息在 B-E 下附带 `stall_policy`、`stall_decision`、`reasons`、`diagnostics.leak_cost` 等可诊断字段（默认 A 的 tick/whisper 不附加这些字段；session_state 仅新增兼容的 stall_policy 字段）。
+- 回滚：删除 `EARWHISPER_STALL_POLICY` 或设为 `A` 即可；本轮未修改实时 ASR、VAD、TTS、讲稿对齐默认策略，也未改变 Round 5–7 数据语义。
+- 验证范围说明：Round 8 对照/消融实验使用规则构造的 tick 级场景时间线（非真人录音、非声学实测）；真人演讲测试尚未完成，不对外宣称真人效果；详见 `EARWHISPER_OPTIMIZATION_ROUND8.md` 与 `docs/ROUND8_STATUS.md`。

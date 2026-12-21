@@ -55,6 +55,9 @@ export default function SettingsSheet({
   const [enrollProgress, setEnrollProgress] = useState(0)
   const [enrollLevel, setEnrollLevel] = useState(0)
   const [clearingProfile, setClearingProfile] = useState(false)
+  const [micTesting, setMicTesting] = useState(false)
+  const [micTestLevel, setMicTestLevel] = useState(0)
+  const [micTestResult, setMicTestResult] = useState(null)
 
   const loadDevices = useCallback(async (requestPermission = false) => {
     setLoadingDevices(true)
@@ -147,6 +150,48 @@ export default function SettingsSheet({
       notify(e.message || '清理缓存失败', 'error')
     } finally {
       setClearingCache(false)
+    }
+  }
+
+  async function handleTestMic() {
+    if (micTesting) return
+    setMicTesting(true)
+    setMicTestLevel(0)
+    setMicTestResult(null)
+    try {
+      const buf = await recordPcmClip({
+        deviceId: uiPrefs.micDeviceId,
+        durationMs: 2000,
+        onLevel: (lv) => setMicTestLevel(lv),
+      })
+      // 仅本地计算电平统计，不保存、不上传这段音频
+      const pcm = new Int16Array(buf)
+      let sumSq = 0
+      let peak = 0
+      let clipped = 0
+      for (let i = 0; i < pcm.length; i += 1) {
+        const v = pcm[i] / 32768
+        sumSq += v * v
+        const a = Math.abs(v)
+        if (a > peak) peak = a
+        if (a >= 0.98) clipped += 1
+      }
+      const rms = pcm.length ? Math.sqrt(sumSq / pcm.length) : 0
+      let verdict = '麦克风正常'
+      let tone = 'ok'
+      if (peak < 0.005) { verdict = '未检测到输入，请检查系统默认输入设备或静音键'; tone = 'error' }
+      else if (peak < 0.05) { verdict = '声音偏小，建议靠近麦克风或提高输入音量'; tone = 'error' }
+      if (clipped > pcm.length * 0.02) { verdict = '输入削波，请降低麦克风增益'; tone = 'error' }
+      setMicTestResult({
+        verdict, tone, rmsDb: Math.round(20 * Math.log10(Math.max(rms, 1e-5))),
+        peakDb: Math.round(20 * Math.log10(Math.max(peak, 1e-5))),
+        clipped, samples: pcm.length,
+      })
+    } catch (e) {
+      setMicTestResult({ verdict: e.message || '麦克风测试失败，请检查浏览器权限', tone: 'error' })
+    } finally {
+      setMicTesting(false)
+      setMicTestLevel(0)
     }
   }
 
@@ -420,6 +465,27 @@ export default function SettingsSheet({
                   ))}
                 </select>
               </label>
+              <div className="sheet-device-check" style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost sheet-mini-btn"
+                  onClick={handleTestMic}
+                  disabled={micTesting}
+                >
+                  {micTesting ? <Loader2 size={12} className="spin" /> : <Mic size={12} />}
+                  {micTesting ? `正在测试麦克风… ${Math.round(micTestLevel * 100)}%` : '测试麦克风（2 秒，不保存）'}
+                </button>
+                <span style={{ fontSize: 12, opacity: 0.7 }}>仅检查输入电平，不保存也不上传</span>
+                {micTestResult ? (
+                  <span
+                    className={`sheet-mic-test-result ${micTestResult.tone === 'ok' ? 'ok' : 'bad'}`}
+                    style={{ fontSize: 12, color: micTestResult.tone === 'ok' ? '#1f6f5c' : '#b42318' }}
+                  >
+                    {micTestResult.tone === 'ok' ? '✓ ' : '✕ '}{micTestResult.verdict}
+                    {micTestResult.rmsDb != null ? ` · RMS ${micTestResult.rmsDb} dBFS / 峰值 ${micTestResult.peakDb} dBFS` : ''}
+                  </span>
+                ) : null}
+              </div>
             </div>
           </section>
 

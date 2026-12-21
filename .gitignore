@@ -3,12 +3,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# 本地配置与运行数据
+# 本地配置与运行数据（录音、数据库、缓存、稿件等一律不入库）
 .env
-data/audio/
-data/cache/
-data/scripts.json
-data/speaker_profile.json
+data/
 
 # 前端依赖与构建缓存
 frontend/node_modules/
@@ -19,3 +16,10 @@ _scratch/
 
 # 本地模型体积较大，按 README 第 3 节自行准备
 models/
+# 本地虚拟环境
+.venv/
+
+# 评测产物与基准数据（不入库）
+benchmarks/results/
+benchmarks/datasets/*.wav
+benchmarks/manifests/*.jsonl

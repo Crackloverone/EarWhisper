@@ -18,7 +18,7 @@ registerProcessor('pcm-capture', PCMCaptureProcessor);
 
 export class AudioCapture {
   constructor({ onChunk, onLevel }) {
-    this.onChunk = onChunk
+    this.onChunk = onChunk          // (seq, pcmArrayBuffer) => void：seq 为采集阶段连续帧序号
     this.onLevel = onLevel
     this.ctx = null
     this.stream = null
@@ -26,6 +26,7 @@ export class AudioCapture {
     this.node = null
     this.workletUrl = null
     this.active = false
+    this._seq = 0
     this._out = []
     this._outLen = 0
     this._lastLevelAt = 0
@@ -194,7 +195,11 @@ export class AudioCapture {
         const v = Math.max(-1, Math.min(1, chunk[i]))
         pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff
       }
-      if (this.onChunk) this.onChunk(pcm.buffer)
+      if (this.onChunk) {
+        const seq = this._seq
+        this._seq += 1
+        this.onChunk(seq, pcm.buffer)
+      }
     }
   }
 
@@ -218,6 +223,24 @@ export class AudioCapture {
     this._resamplePhase = phase - consumed
     this._resampleBuf = consumed < buf.length ? buf.slice(consumed) : new Float32Array(0)
     return Float32Array.from(out)
+  }
+
+  flush() {
+    // 结束录音时把不足 20ms 的尾部缓存也作为最后一帧送出，避免尾帧丢失
+    if (!this._outLen) return
+    const chunk = this._out.splice(0, this._outLen)
+    this._outLen = 0
+    if (!chunk.length) return
+    const pcm = new Int16Array(chunk.length)
+    for (let i = 0; i < chunk.length; i += 1) {
+      const v = Math.max(-1, Math.min(1, chunk[i]))
+      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff
+    }
+    if (this.onChunk) {
+      const seq = this._seq
+      this._seq += 1
+      this.onChunk(seq, pcm.buffer)
+    }
   }
 
   stop() {
@@ -246,7 +269,7 @@ export async function recordPcmClip({ deviceId = '', durationMs = 3000, onProgre
   const chunks = []
   let totalBytes = 0
   const cap = new AudioCapture({
-    onChunk: (buf) => {
+    onChunk: (_seq, buf) => {          // 声纹录制只取 PCM，忽略序号
       chunks.push(new Uint8Array(buf))
       totalBytes += buf.byteLength
     },

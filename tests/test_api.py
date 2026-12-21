@@ -41,6 +41,7 @@ def test_health_shape(client):
     assert data["ok"] is True
     assert data["defaults"]["threshold"] >= 1.0
     assert "asr" in data["models"] and "tts" in data["models"] and "llm" in data["models"]
+    assert "barge_policy" in data and "name" in data["barge_policy"] and "source" in data["barge_policy"]
     assert data["commands"][0]["label"] == "跳过"
 
 

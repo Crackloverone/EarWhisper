@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -11,22 +13,35 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .asr import get_engine
+from .capabilities import probe_all, summary_lines
 from .config import VOICE_PROFILES, settings
+from .correction import correction_env_config
+from .defense import get_defense_manager, new_session_id
+from .offline import OfflineError, OfflineManager
+from .recorder import SessionRecorder
 from .hotwords import build_hotword_bias
 from .llm import get_llm
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
 from .speaker import get_speaker
-from .session import CoachSession
+from .session import CoachSession, barge_policy_info
+from .stall_policy import stall_policy_info
 from .storage import ScriptStore, sample_list
 from .tts import get_tts
+
+_log = logging.getLogger("earwhisper")
+if not _log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s earwhisper: %(message)s"))
+    _log.addHandler(_handler)
+_log.setLevel(logging.INFO)
 
 AUDIO_KEY_RE = re.compile(r"^[a-f0-9]{8,40}$")
 
@@ -58,6 +73,34 @@ async def lifespan(app: FastAPI):
     app.state.semantic = get_semantic() if settings.semantic_enabled else None
     app.state.speaker = get_speaker() if settings.speaker_enabled else None
     app.state.started_at = time.time()
+    # Barge-in 策略在启动时解析一次并输出日志，供 /api/health 与启动日志观测实际生效值
+    app.state.barge_policy = barge_policy_info()
+    _log.info("Barge-in 策略：%s（来源：%s）", app.state.barge_policy["name"], app.state.barge_policy["source"])
+    # Round 4：Defense Session 管理器与录音器注册表
+    app.state.defense_mgr = get_defense_manager()
+    app.state.recorders = {}
+
+    # Round 5：离线转写任务管理器（独立子进程 worker；实时答辩优先）
+    def _offline_realtime_active() -> bool:
+        for rec in (getattr(app.state, "recorders", {}) or {}).values():
+            if getattr(rec, "status", "") in ("recording", "finalizing"):
+                return True
+        return False
+
+    app.state.offline = OfflineManager(app.state.defense_mgr, realtime_active_fn=_offline_realtime_active)
+    try:
+        app.state.offline.start()
+    except Exception as exc:
+        _log.warning("离线转写调度器启动失败：%s", exc)
+
+    # 启动即输出核心能力状态与降级警告（禁止静默降级）
+    try:
+        caps = probe_all(app.state.engine, app.state.tts, app.state.semantic, app.state.speaker)
+        _log.info("核心能力状态：")
+        for line in summary_lines(caps):
+            _log.info(line)
+    except Exception as exc:  # 自检本身绝不能阻断启动
+        _log.warning("能力自检失败：%s", exc)
     try:
         await app.state.llm.startup()
     except Exception:
@@ -99,6 +142,10 @@ async def lifespan(app: FastAPI):
 
     threading.Thread(target=_warm_hotwords, daemon=True, name="hotword-warmup").start()
     yield
+    try:
+        app.state.offline.stop(timeout=3.0)
+    except Exception:
+        pass
     try:
         await app.state.llm.close()
     except Exception:
@@ -160,6 +207,13 @@ async def health():
         "ok": True,
         "version": settings.version,
         "uptime_seconds": round(time.time() - app.state.started_at, 1),
+        "barge_policy": getattr(app.state, "barge_policy", None) or barge_policy_info(),
+        "stall_policy": stall_policy_info(),
+        "correction": correction_env_config(),
+        "review": {
+            "enabled": True, "algorithm": "deterministic_rules_v1", "llm_used": False,
+            "note": "R7 答辩复盘默认本地确定性规则；不调用 LLM、不上传资料",
+        },
         "models": {
             "asr": engine.info.to_dict(),
             "vad": {"ready": engine.info.vad_ready},
@@ -188,6 +242,10 @@ async def health():
                 "tts_lookahead_cues": int(settings.tts_lookahead_cues),
                 "partial_stability_frames": settings.asr_stable_frames,
             },
+            "capabilities": probe_all(
+                app.state.engine, app.state.tts,
+                getattr(app.state, "semantic", None), getattr(app.state, "speaker", None),
+            ),
         },
         "defaults": {
             "threshold": settings.default_threshold,
@@ -404,6 +462,7 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         semantic=getattr(app.state, "semantic", None),
         speaker=getattr(app.state, "speaker", None),
     )
+    session.defense_mgr = getattr(app.state, "defense_mgr", None)
     session.start_ticker()
     session._schedule_lookahead(cue_index=0, force=True)
     try:
@@ -419,7 +478,24 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                 data = message["bytes"]
                 if len(data) > 256 * 1024:
                     continue
-                await session.feed_audio(data)
+                # 帧协议：4 字节大端序号 + PCM16（旧版 320 字节裸帧仍兼容，无序号跟踪）
+                seq = None
+                pcm = data
+                if len(data) != 320:
+                    try:
+                        seq = int.from_bytes(data[:4], "big")
+                        pcm = data[4:]
+                    except Exception:
+                        seq = None
+                        pcm = data
+                # 录音旁路：先于一切实时过滤（VAD/声纹/对齐/阶段）落盘
+                recorder = getattr(session, "recorder", None)
+                if recorder is not None:
+                    try:
+                        recorder.feed(pcm, seq)
+                    except Exception:
+                        pass
+                await session.feed_audio(pcm)
                 continue
             raw_text = message.get("text")
             if not raw_text:
@@ -442,14 +518,470 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         except Exception:
             pass
     finally:
+        # WS 断开：录音器保留已写数据并打时间轴标记（重连可续录）
+        if session.defense_id:
+            rec = app.state.recorders.get(session.defense_id)
+            if rec is not None:
+                try:
+                    rec.mark_disconnect()
+                except Exception:
+                    pass
         closed["v"] = True
         session.close()
 
 
+async def _handle_defense_session(session: CoachSession, data: dict, send_json) -> None:
+    """defense_session{action:start|end, recording_enabled, consent_ok, session_id, title}"""
+    action = data.get("action", "")
+    mgr = app.state.defense_mgr
+    if action == "start":
+        # 隐私与授权：录音默认关闭，须 consent_ok + recording_enabled 才开启
+        recording = bool(data.get("recording_enabled")) and bool(data.get("consent_ok"))
+        sid = str(data.get("session_id") or new_session_id())
+        existing = app.state.recorders.get(sid)
+        if existing is not None:
+            # 断线重连：复用录音器，续录；时间轴按已接收样本数续接
+            session.defense_id = sid
+            session.recorder = existing
+            session.attach_defense(sid, mgr)
+            rec_status = existing.status_dict()
+            # 时间轴续接按"时间轴样本"（含缺号占位），不能按实际收到样本（会被缺号压缩）
+            session.audio_offset_samples = rec_status.get("timeline_samples",
+                                                          rec_status["received_samples"])
+            existing.mark_reconnect()
+            if session.phase not in ("presentation", "qa", "feedback"):
+                await session.set_phase("presentation")
+            await send_json({"type": "defense_state", "session_id": sid, "reconnected": True,
+                             "recording_enabled": existing.enabled})
+            return
+        caps = probe_all(app.state.engine, app.state.tts,
+                         getattr(app.state, "semantic", None), getattr(app.state, "speaker", None))
+        mgr.create_session(
+            sid,
+            title=str(data.get("title") or session.script.title),
+            script_id=session.script.id,
+            script_version=str(getattr(session.script, "source", "")),
+            script_hash=hashlib.sha1(session.script.raw_text.encode("utf-8")).hexdigest()[:16],
+            model_config={"threshold": session.config.get("threshold"),
+                          "voice": session.config.get("voice"),
+                          "llm_mode": session.config.get("llm_mode")},
+            capability_snapshot={k: v for k, v in caps.items() if k != "models"},
+            recording_enabled=recording,
+        )
+        rec = SessionRecorder(sid, app.state.defense_mgr.data_root, enabled=recording)
+        rec.start()
+        app.state.recorders[sid] = rec
+        session.defense_id = sid
+        session.recorder = rec
+        session.attach_defense(sid, mgr)
+        session.phase = "preparation"          # Defense 流程的初始阶段
+        await session.set_phase("presentation")
+        await send_json({"type": "defense_state", "session_id": sid,
+                         "recording_enabled": recording,
+                         "recording_status": rec.status_dict()})
+        return
+    if action == "end":
+        sid = session.defense_id
+        if not sid:
+            await send_json({"type": "defense_state", "ended": False, "error": "无进行中的答辩会话"})
+            return
+        await _end_defense(session, send_json)
+        return
+    await send_json({"type": "error", "message": f"未知 defense_session 动作：{action}"})
+
+
+async def _end_defense(session: CoachSession, send_json) -> None:
+    sid = session.defense_id
+    mgr = app.state.defense_mgr
+    if session.phase != "finished":
+        await session.set_phase("finished")
+    session._cancel_pending(emit=False)
+    session._defense_event("defense_end", {"session_id": sid})
+    rec = app.state.recorders.pop(sid, None)
+    if rec is not None:
+        rec_status = rec.finalize()
+    else:
+        rec_status = {"enabled": False, "status": "disabled"}
+    duration_ms = session._audio_offset_ms()
+    mgr.update_session(
+        sid, ended_at=time.time(), duration_ms=duration_ms,
+        session_status="completed" if rec_status.get("status") in ("completed", "disabled") else "interrupted",
+        recording_status=str(rec_status.get("status", "disabled")),
+        audio_manifest=json.dumps(rec_status, ensure_ascii=False))
+    session.defense_id = None
+    session.recorder = None
+    await send_json({"type": "defense_state", "session_id": sid, "ended": True,
+                     "duration_ms": duration_ms, "recording_status": rec_status,
+                     "stats": session._stats_snapshot(session._now())})
+
+
+# ------------------------------------------------------------------ Defense Session REST
+@app.get("/api/defense/sessions")
+async def defense_sessions():
+    return {"sessions": app.state.defense_mgr.list_sessions()}
+
+
+@app.get("/api/defense/sessions/{session_id}")
+async def defense_session_detail(session_id: str):
+    s = app.state.defense_mgr.get_session(session_id)
+    if s is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"session": s,
+            "phases": app.state.defense_mgr.list_phases(session_id),
+            "segments": app.state.defense_mgr.list_segments(session_id)}
+
+
+@app.get("/api/defense/sessions/{session_id}/events")
+async def defense_session_events(session_id: str):
+    if app.state.defense_mgr.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"events": app.state.defense_mgr.list_events(session_id)}
+
+
+@app.get("/api/defense/sessions/{session_id}/audio")
+async def defense_session_audio(session_id: str):
+    rec = app.state.recorders.get(session_id)
+    path = rec.wav_path() if rec is not None else None
+    if path is None:
+        p = app.state.defense_mgr.data_root / "defense" / session_id / "recording.wav"
+        if p.exists():
+            path = p
+    if path is None:
+        raise HTTPException(status_code=404, detail="录音不存在或尚未结束封尾")
+    return FileResponse(str(path), media_type="audio/wav",
+                        filename=f"{session_id}.wav")
+
+
+@app.delete("/api/defense/sessions/{session_id}")
+async def defense_session_delete(session_id: str, delete_audio: bool = False):
+    rec = app.state.recorders.pop(session_id, None)
+    if rec is not None:
+        try:
+            rec.abort()
+        except Exception:
+            pass
+    try:
+        app.state.offline.cancel_for_session(session_id)
+    except Exception:
+        pass
+    ok = app.state.defense_mgr.delete_session(session_id, delete_audio=delete_audio)
+    if not ok:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"ok": True, "delete_audio": delete_audio}
+
+
+# ------------------------------------------------------------------ Round 5 离线转写 REST
+def _offline_http(exc: OfflineError) -> HTTPException:
+    return HTTPException(status_code=exc.http_status, detail={"code": exc.code, "message": exc.message})
+
+
+@app.get("/api/offline/capability")
+async def offline_capability():
+    return app.state.offline.capability()
+
+
+@app.post("/api/offline/sessions/{session_id}/transcribe")
+async def offline_transcribe(session_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.start_transcribe(session_id, force_rerun=bool(payload.get("force_rerun")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/sessions/{session_id}/jobs")
+async def offline_session_jobs(session_id: str):
+    if app.state.defense_mgr.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "session_not_found", "message": "会话不存在"})
+    return {"session_id": session_id, "jobs": app.state.offline.list_jobs(session_id)}
+
+
+@app.get("/api/offline/jobs/{job_id}")
+async def offline_job_detail(job_id: str):
+    job = app.state.offline.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "离线任务不存在"})
+    return job
+
+
+@app.post("/api/offline/jobs/{job_id}/cancel")
+async def offline_job_cancel(job_id: str):
+    try:
+        return app.state.offline.cancel_job(job_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/jobs/{job_id}/retry")
+async def offline_job_retry(job_id: str):
+    try:
+        return app.state.offline.retry_job(job_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/sessions/{session_id}/transcript")
+async def offline_session_transcript(session_id: str, run_id: str | None = None):
+    try:
+        return app.state.offline.get_session_transcript(session_id, run_id=run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/offline/runs/{run_id}/segments/{segment_id}")
+async def offline_edit_segment(run_id: str, segment_id: str, payload: dict = Body(...)):
+    text = payload["text"] if "text" in payload else None
+    cluster = payload["speaker_cluster"] if "speaker_cluster" in payload else None
+    role = payload["role"] if "role" in payload else None
+    try:
+        return app.state.offline.edit_segment(run_id, segment_id, text=text, speaker_cluster=cluster, role=role)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/runs/{run_id}/segments/{segment_id}/undo")
+async def offline_undo_segment(run_id: str, segment_id: str):
+    try:
+        return app.state.offline.undo_segment(run_id, segment_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/offline/runs/{run_id}/speakers/{cluster_id}")
+async def offline_edit_speaker(run_id: str, cluster_id: str, payload: dict = Body(...)):
+    name = payload["display_name"] if "display_name" in payload else None
+    role = payload["role"] if "role" in payload else None
+    merged = payload["merged_into"] if "merged_into" in payload else None
+    try:
+        return app.state.offline.update_speaker(run_id, cluster_id, display_name=name, role=role, merged_into=merged)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/runs/{run_id}/speakers/{cluster_id}/undo")
+async def offline_undo_speaker(run_id: str, cluster_id: str):
+    try:
+        return app.state.offline.undo_speaker(run_id, cluster_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/export")
+async def offline_export_run(run_id: str, format: str = "json"):
+    try:
+        name, mime, data = app.state.offline.export_run(run_id, format)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+    return Response(content=data, media_type=mime,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# ------------------------------------------------------------------ Round 6 术语库与纠错建议 REST
+@app.get("/api/stall/status")
+async def stall_status():
+    """Round 8 卡壳检测策略状态（默认 A 固定策略；B-E 需显式环境变量，可回滚）。"""
+    info = stall_policy_info()
+    info["experimental_switch"] = "EARWHISPER_STALL_POLICY"
+    info["default_unchanged"] = info["name"] == "A"
+    info["note"] = "默认保持现有固定阈值策略；自适应候选仅作实验选项，不自动切换默认。"
+    return info
+
+
+@app.get("/api/correction/status")
+async def correction_status():
+    off = getattr(app.state, "offline", None)
+    if off is not None:
+        return off.correction_status()
+    return correction_env_config()
+
+
+@app.get("/api/terms")
+async def terms_list(include_disabled: bool = True):
+    try:
+        return app.state.offline.list_terms(include_disabled=include_disabled)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/terms/import")
+async def terms_import(payload: dict = Body(...)):
+    try:
+        return app.state.offline.import_terms(payload)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/terms")
+async def terms_add_manual(payload: dict = Body(...)):
+    try:
+        return app.state.offline.add_manual_term(payload)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/terms/{term_id}")
+async def terms_update(term_id: str, payload: dict = Body(...)):
+    try:
+        return app.state.offline.update_term(term_id, payload)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.delete("/api/terms/{term_id}")
+async def terms_delete(term_id: str):
+    try:
+        return app.state.offline.delete_term(term_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/runs/{run_id}/suggestions")
+async def offline_generate_suggestions(run_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.generate_suggestions(
+            run_id, segment_id=payload.get("segment_id"), mode=payload.get("mode"))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/suggestions")
+async def offline_list_suggestions(run_id: str, segment_id: str | None = None):
+    try:
+        return app.state.offline.list_suggestions(run_id, segment_id=segment_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/suggestions/{suggestion_id}/accept")
+async def offline_accept_suggestion(suggestion_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.accept_suggestion(
+            suggestion_id, confirm_fact_change=bool((payload or {}).get("confirm_fact_change")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/suggestions/{suggestion_id}/reject")
+async def offline_reject_suggestion(suggestion_id: str):
+    try:
+        return app.state.offline.reject_suggestion(suggestion_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/offline/suggestions/{suggestion_id}/undo")
+async def offline_undo_suggestion(suggestion_id: str):
+    try:
+        return app.state.offline.undo_suggestion(suggestion_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+# ------------------------------------------------------------------ Round 7 答辩复盘 REST
+@app.get("/api/review/status")
+async def review_status():
+    off = getattr(app.state, "offline", None)
+    if off is not None and hasattr(off, "review_status"):
+        return off.review_status()
+    return {"enabled": False, "algorithm": "deterministic_rules_v1", "llm_used": False}
+
+
+@app.post("/api/offline/runs/{run_id}/review")
+async def offline_generate_review(run_id: str, payload: dict = Body(default={})):
+    try:
+        return app.state.offline.generate_review(run_id, force_rerun=bool((payload or {}).get("force_rerun")))
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/review")
+async def offline_get_review(run_id: str, review_run_id: str | None = None):
+    try:
+        return app.state.offline.get_review(run_id, review_run_id=review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/offline/runs/{run_id}/reviews")
+async def offline_list_reviews(run_id: str):
+    try:
+        return app.state.offline.list_reviews(run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/review/runs/{review_run_id}")
+async def review_get_by_id(review_run_id: str):
+    try:
+        return app.state.offline.get_review_by_id(review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.patch("/api/review/runs/{review_run_id}/items/{item_id}")
+async def review_update_item(review_run_id: str, item_id: str, payload: dict = Body(...)):
+    try:
+        return app.state.offline.update_review_item(item_id, payload, review_run_id=review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.post("/api/review/runs/{review_run_id}/items/{item_id}/undo")
+async def review_undo_item(review_run_id: str, item_id: str):
+    try:
+        return app.state.offline.undo_review_item(item_id, review_run_id=review_run_id)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+
+
+@app.get("/api/review/runs/{review_run_id}/export")
+async def review_export(review_run_id: str, format: str = "json"):
+    try:
+        name, mime, data = app.state.offline.export_review(review_run_id, format)
+    except OfflineError as exc:
+        raise _offline_http(exc)
+    return Response(content=data, media_type=mime,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> None:
     mtype = data.get("type")
+    if mtype == "debug_barge_trace":
+        action = str(data.get("action", "get"))
+        if action == "start":
+            session._barge_trace.clear()
+            session._barge_trace_enabled = True
+            await send_json({"type": "barge_trace", "ok": True, "action": "start"})
+        elif action == "stop":
+            trace = list(session._barge_trace)
+            session._barge_trace_enabled = False
+            await send_json({"type": "barge_trace", "ok": True, "action": "stop", "trace": trace})
+        else:
+            await send_json({"type": "barge_trace", "ok": True, "action": "get",
+                             "trace": list(session._barge_trace)})
+        return
     if mtype == "ping":
-        await send_json({"type": "pong", "t": int(time.time() * 1000)})
+        await send_json({"type": "pong", "t": int(time.time() * 1000),
+                         "stats": session._stats_snapshot(session._now())})
+        return
+    if mtype == "defense_session":
+        await _handle_defense_session(session, data, send_json)
+        return
+    if mtype == "phase":
+        await session.set_phase(str(data.get("phase", "")))
+        return
+    if mtype in ("play_started", "play_done", "play_cancelled", "play_error"):
+        await session.on_play_event(mtype, str(data.get("whisper_id", "")))
+        return
+    if mtype == "recording_toggle":
+        rec = getattr(session, "recorder", None)
+        enabled = bool(data.get("enabled"))
+        if rec is not None:
+            rec.enabled = enabled
+        if session.defense_id:
+            app.state.defense_mgr.update_session(
+                session.defense_id,
+                recording_status="recording" if enabled else "disabled")
+        await send_json({"type": "defense_state", "recording_enabled": enabled})
         return
     if mtype == "start":
         if data.get("config"):

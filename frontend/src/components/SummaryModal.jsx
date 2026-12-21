@@ -1,7 +1,7 @@
-import { CheckCircle2, Clock, Library, Mic, RotateCcw, Sparkles, Timer, X, Zap } from 'lucide-react'
+import { CheckCircle2, Clock, FileAudio, Library, Mic, RotateCcw, Sparkles, Timer, X, Zap } from 'lucide-react'
 import { fmtDuration, fmtMs, fmtSeconds } from '../lib/format'
 
-export default function SummaryModal({ script, stats, elapsedSeconds, onRestart, onLibrary, onClose, restarting }) {
+export default function SummaryModal({ script, stats, elapsedSeconds, onRestart, onLibrary, onClose, restarting, onOpenWorkbench }) {
   const st = stats || {}
   const progress = Math.max(0, Math.min(100, Math.round((Number(st.progress) || 0) * 100)))
   const duration = Number(st.duration_seconds || elapsedSeconds || 0)
@@ -50,6 +50,11 @@ export default function SummaryModal({ script, stats, elapsedSeconds, onRestart,
             <span>重来 <b>{st.restart_count || 0} 次</b></span>
           </div>
           <div className="summary-actions">
+            {onOpenWorkbench ? (
+              <button type="button" className="btn btn-ghost" onClick={onOpenWorkbench} title="回听录音、离线转写与人工校对">
+                <FileAudio size={16} /> 转写与回听
+              </button>
+            ) : null}
             <button type="button" className="btn btn-ghost" onClick={onLibrary}>
               <Library size={16} /> 返回稿本库
             </button>

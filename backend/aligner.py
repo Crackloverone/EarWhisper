@@ -186,6 +186,7 @@ def _align_suffix(t: str, s: str, offset: int,
     skipped_script = 0
     matched_positions: list[int] = []
     matched_cols: list[int] = []
+    skip_cols_global: list[int] = []      # 跳过稿字的位置（全局坐标），用于跳段标签判定
     while i > 0:
         op = P[i][j]
         if op == 1:
@@ -209,12 +210,25 @@ def _align_suffix(t: str, s: str, offset: int,
         elif op == 3:
             j -= 1
             skipped_script += 1
+            skip_cols_global.append(offset + j)
         else:
             break
     if not matched_positions:
         return None
     matched_positions.reverse()
     matched_cols.reverse()
+    # 连续跳过区间（全局坐标、闭区间），供跳段标签判定使用
+    skipped_ranges: list[list[int]] = []
+    if skip_cols_global:
+        skip_cols_global.sort()
+        lo = hi = skip_cols_global[0]
+        for c in skip_cols_global[1:]:
+            if c == hi + 1:
+                hi = c
+            else:
+                skipped_ranges.append([lo, hi])
+                lo = hi = c
+        skipped_ranges.append([lo, hi])
     last_matched_col = max(matched_cols)
     start_global = offset + j
     end_global = offset + last_matched_col
@@ -235,6 +249,7 @@ def _align_suffix(t: str, s: str, offset: int,
         "new_pos": end_global + 1,
         "aligned_script": s[min(matched_cols):last_matched_col + 1],
         "matched_positions": matched_positions,
+        "skipped_ranges": skipped_ranges,
         "suffix": t,
     }
 
@@ -394,12 +409,20 @@ class ScriptAligner:
 
                 if is_back:
                     back = pos - new_pos
-                    # 重来：尾缀必须从“回到的那一句”的句首开始，且证据足够强
-                    target_idx = script.cue_index_at(new_pos)
+                    # 重来判定：以「匹配起点所在句」为基准。cue_index_at 在句边界处
+                    # 归属下一句，若用落点所在句，会与“完整重讲上一句”（匹配从
+                    # 上一句句首开始、落点恰好落在两句边界）冲突，导致重讲检测失败。
+                    target_idx = script.cue_index_at(res["start"])
                     target_cue = script.cues[target_idx]
+                    # 证据一：匹配从目标句句首附近开始（完整重讲）；
+                    # 证据二：匹配覆盖目标句直到句末（从上一句中间重讲的情况）。
                     at_cue_start = (
                         abs(res["start"] - target_cue.char_start) <= 2
                         and res["end"] >= target_cue.char_start
+                    )
+                    covers_cue_end = (
+                        res["start"] >= target_cue.char_start
+                        and res["end"] >= target_cue.char_end - 2
                     )
                     strong_back = (
                         matches >= RESTART_MIN_MATCHES
@@ -410,12 +433,15 @@ class ScriptAligner:
                         target_idx in (cur_idx, cur_idx - 1)
                         and (back <= 6 or res["start"] >= target_cue.char_start - 2)
                     )
-                    if back <= 6 and matches >= 2 and within_same_or_prev:
-                        # 允许少量重复/回看，但不能跨句回退
+                    if (back <= 6 and matches >= 2 and within_same_or_prev
+                            and fuzzy >= NORMAL_MIN_FUZZY and score >= NORMAL_MIN_SCORE):
+                        # 允许少量重复/回看，但不能跨句回退；
+                        # 质量门槛与自然前进一致，避免负分噪声候选被当成回退
                         res["kind"] = "restart"
                         res["adj"] = score - 4
                         candidates.append(res)
-                    elif strong_back and at_cue_start and within_same_or_prev and back > 3:
+                    elif (strong_back and (at_cue_start or covers_cue_end)
+                          and within_same_or_prev and back > 3):
                         res["kind"] = "restart"
                         res["adj"] = score + 8
                         candidates.append(res)
@@ -463,6 +489,32 @@ class ScriptAligner:
                     if density < 0.35:
                         continue
                     if score < NORMAL_MIN_SCORE:
+                        continue
+                    # 跳段标签证据：DP 路径中的连续跳过区间是否完整覆盖了某个 cue
+                    # （跨越完整句），且其后仍有 ≥3 个新匹配（真实继续讲述的证据）。
+                    # 仅统计延伸到当前位置及之后的跳过区间——历史概括不补记跳段。
+                    skipped_full_cue = False
+                    for lo, hi in res.get("skipped_ranges") or []:
+                        if hi < pos:
+                            continue
+                        post_matches = sum(1 for p in res["matched_positions"] if p > hi)
+                        if post_matches < 3:
+                            continue
+                        for c in script.cues:
+                            if lo <= c.char_start and c.char_end - 1 <= hi:
+                                skipped_full_cue = True
+                                break
+                        if skipped_full_cue:
+                            break
+                    res["skipped_full_cue"] = skipped_full_cue
+                    # 重复文本小步前进守卫：尾缀的末尾（最新说出的 ≤12 字）在
+                    # 全文较早处已出现（重讲历史句），且前进极小（≤8 字）→
+                    # 视为重讲噪声而非真实进度，避免光标漂移。用 T_full 而非
+                    # 72 字尾窗（历史句的原始位置可能在尾窗之外）；只看末尾
+                    # 片段而非整个尾缀（尾缀常由"已提交文本+重讲句"混合而成）。
+                    _tail = res["suffix"][-min(12, len(res["suffix"])):]
+                    if (ahead <= 8 and len(res["suffix"]) >= 8 and len(_tail) >= 8
+                            and T_full.find(_tail, 0, len(T_full) - len(_tail)) >= 0):
                         continue
                     res["kind"] = "forward"
                     res["instant"] = True
@@ -521,7 +573,16 @@ class ScriptAligner:
                         and top_jump["adj"] > compare["adj"] + 12
                     )
             elif top_nat is None:
-                take_jump = True
+                # 无本地候选时，对非远距离跳段施加最小证据门槛：
+                # ① 尾缀（≥8 字）在全文较早处已出现 → 重讲历史句，不是跳段；
+                # ② 匹配规模过小（<10 匹配或跨度 <10 字）→ 短相似短语，证据不足。
+                # 两者均不彻底关闭远跳能力（远跳 >160 字或跨 4 句以上走 far 分支）。
+                suf = top_jump.get("suffix", "")
+                repeated = (len(suf) >= 8
+                            and T_full.find(suf, 0, len(T_full) - len(suf)) >= 0)
+                span = top_jump["end"] - top_jump["start"] + 1
+                enough = top_jump["matches"] >= 10 and span >= 10
+                take_jump = (not repeated) and enough
             elif top_jump["adj"] > top_nat["adj"] + 8:
                 take_jump = True
         if take_jump:
@@ -553,6 +614,10 @@ class ScriptAligner:
         old_pos = self.pos
         self.pos = new_pos
         kind = chosen["kind"]
+        if kind == "forward" and chosen.get("skipped_full_cue"):
+            # 位置已按自然前进接受；存在“跳过完整句”的证据时补记跳段语义
+            # （skip 事件 / 统计 / 耳语清理 / Session 历史重置）。
+            kind = "jump"
         jump_label = "skip" if kind == "jump" else ("restart" if kind == "restart" else "forward")
         if new_pos == old_pos:
             jump_label = None

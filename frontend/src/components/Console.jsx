@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, AudioLines, Check, Cpu, FastForward, Hand, Headphones, Info,
+  ArrowLeft, AudioLines, Check, Cpu, FastForward, FileAudio, Hand, Headphones, Info,
   Library, ListChecks, ListMusic, Loader2, MessageSquareText, Mic, MicOff,
-  Pause, Pencil, Play, Repeat2, RotateCcw, Settings, SkipForward, Square,
-  Wand2, X,
+  Pause, Pencil, Play, Repeat2, RotateCcw, Settings, Shield, SkipForward,
+  Square, Wand2, X,
 } from 'lucide-react'
 import { Brand } from './Brand'
 import SettingsSheet from './SettingsSheet'
 import ScriptEditorModal from './ScriptEditorModal'
 import SummaryModal from './SummaryModal'
+import TranscriptWorkbench from './TranscriptWorkbench'
 import { api, wsUrl } from '../lib/api'
 import { AudioCapture } from '../lib/audio'
 import { whisperPlayer } from '../lib/player'
@@ -161,7 +162,19 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const [summaryOpen, setSummaryOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
+  const [workbench, setWorkbench] = useState({ open: false, sessionId: '' })
   const [drawer, setDrawer] = useState(null)
+
+  // Round 4：答辩会话（EarWhisper 2.0 Defense Session）
+  const [defense, setDefense] = useState(() => ({
+    sessionId: '', active: false, recording: false, phase: 'presentation',
+    durationMs: 0, ended: false, endedInfo: null,
+  }))
+  const [defenseRecWanted, setDefenseRecWanted] = useState(false)
+  const [defenseConsent, setDefenseConsent] = useState(false)
+  const defenseRef = useRef(defense)
+  const defenseRecRef = useRef(false)
+  const defenseConsentRef = useRef(false)
 
   const playerState = useWhisperPlayer()
 
@@ -177,6 +190,20 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const onMessageRef = useRef(null)
 
   useEffect(() => { configRef.current = config }, [config])
+  useEffect(() => { defenseRef.current = defense }, [defense])
+  useEffect(() => { defenseRecRef.current = defenseRecWanted }, [defenseRecWanted])
+  useEffect(() => { defenseConsentRef.current = defenseConsent }, [defenseConsent])
+
+  // 播放生命周期上报：player.js 事件 → WS play_started/done/cancelled/error
+  useEffect(() => {
+    whisperPlayer.setPlayEventReporter((kind, whisperId) => {
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: kind, whisper_id: whisperId })) } catch (e) { /* ignore */ }
+      }
+    })
+    return () => whisperPlayer.setPlayEventReporter(null)
+  }, [])
   useEffect(() => {
     uiPrefsRef.current = uiPrefs
     whisperPlayer.setOutputOptions({
@@ -256,6 +283,32 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     switch (msg.type) {
       case 'session_state': {
         applyState(msg)
+        if (typeof msg.audio_offset_ms === 'number') {
+          setDefense((prev) => ({ ...prev, durationMs: msg.audio_offset_ms }))
+        }
+        break
+      }
+      case 'defense_state': {
+        if (msg.ended) {
+          setDefense((prev) => ({ ...prev, active: false, ended: true, endedInfo: msg }))
+          notify('答辩会话已结束，录音已保存到本机', 'ok')
+        } else if (msg.session_id) {
+          setDefense((prev) => ({
+            ...prev, sessionId: msg.session_id, active: true,
+            recording: !!msg.recording_enabled,
+          }))
+          notify('答辩会话已开始' + (msg.recording_enabled ? '，全程录音中' : '（未开启录音）'), 'ok')
+        } else if (msg.recording_enabled !== undefined) {
+          setDefense((prev) => ({ ...prev, recording: !!msg.recording_enabled }))
+          notify(msg.recording_enabled ? '已开启全程录音' : '已关闭全程录音', 'ok')
+        }
+        break
+      }
+      case 'phase': {
+        setDefense((prev) => ({ ...prev, phase: msg.phase || prev.phase }))
+        break
+      }
+      case 'play_state': {
         break
       }
       case 'tick': {
@@ -348,6 +401,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
       }
       case 'whisper_cancel': {
         setSession((prev) => ({ ...prev, whisper_pending: false }))
+        if (msg.reason === 'barge') {
+          notify('检测到你继续讲话，已停止耳语播放', 'ok')
+        }
+        // Barge-in：后端判定取消 → 前端立即停止播放（player 会上报 play_cancelled）
+        if (whisperPlayer.playing) {
+          try { whisperPlayer.stop() } catch (e) { /* ignore */ }
+        }
         break
       }
       case 'resume': {
@@ -415,7 +475,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         }
         if (msg.command === 'stop') {
           pausedRef.current = true
-          stopCapture()
+          if (!(defenseRef.current.active && defenseRef.current.recording)) stopCapture()
           whisperPlayer.stop()
           setSession((prev) => ({ ...prev, paused: true, whisper_pending: false }))
           notify('已识别语音指令「停」，耳语已暂停', 'ok')
@@ -532,30 +592,46 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     return () => { alive = false; window.clearInterval(timer) }
   }, [])
 
-  // 暂停或完成时收好麦克风与播放
+  // 暂停耳语时收好播放；若答辩录音正在进行，必须保持同一麦克风采集流连续，不能 stopCapture
   useEffect(() => {
-    if (session.paused) {
+    if (!session.paused) return
+    whisperPlayer.stop()
+    if (!(defense.active && defense.recording)) {
       stopCapture()
-      whisperPlayer.stop()
       setMicLevel(0)
     }
-  }, [session.paused, stopCapture])
+  }, [session.paused, defense.active, defense.recording, stopCapture])
 
   useEffect(() => {
     if (session.finished && session.started) {
-      stopCapture()
+      // 提词稿读完不应打断进行中的答辩全程录音；只有未开启答辩录音时才停采集
+      if (!(defenseRef.current.active && defenseRef.current.recording)) {
+        stopCapture()
+      }
       whisperPlayer.stop()
       setSummaryOpen(true)
     }
   }, [session.finished, session.started, stopCapture])
 
   // ---------- 音频块发送 ----------
-  const handleChunk = useCallback((buf) => {
+  const handleChunk = useCallback((seq, buf) => {
     const ws = wsRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN) return
-    if (!startedRef.current || pausedRef.current || finishedRef.current) return
+    if (!startedRef.current) return
+    // 答辩录音进行中：即使提词稿已读完（finished）也继续上送音频，直到结束答辩
+    if (finishedRef.current && !(defenseRef.current.active && defenseRef.current.recording)) return
+    // 答辩会话进行中：即使暂停耳返也继续上送音频（全程录音不中断）
+    if (pausedRef.current && !defenseRef.current.active) return
     if (uiPrefsRef.current.demoMode) return
-    try { ws.send(buf) } catch (e) { /* ignore */ }
+    try {
+      // 帧协议：4 字节大端序号 + PCM16（服务端据此检测缺帧/重复帧）
+      const pcm = new Uint8Array(buf)
+      const frame = new ArrayBuffer(4 + pcm.byteLength)
+      const view = new DataView(frame)
+      view.setUint32(0, seq, false)
+      new Uint8Array(frame, 4).set(pcm)
+      ws.send(frame)
+    } catch (e) { /* ignore */ }
   }, [])
 
   // ---------- 控制动作 ----------
@@ -600,7 +676,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   }, [handleChunk, notify, sendWs, stopCapture])
 
   const pauseSession = useCallback(() => {
-    stopCapture()
+    // 答辩会话录音进行中：暂停耳返但保留采集（全程录音继续，同一会话同一 WAV）
+    if (!(defenseRef.current.active && defenseRef.current.recording)) stopCapture()
     whisperPlayer.stop()
     pausedRef.current = true
     sendWs({ type: 'pause' })
@@ -618,6 +695,10 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     setSession((prev) => ({ ...prev, paused: false }))
     sendWs({ type: 'resume' })
     if (uiPrefsRef.current.demoMode) return
+    if (captureRef.current && defenseRef.current.active && defenseRef.current.recording) {
+      // 答辩会话录音继续期间复用现有采集流，避免重复申请麦克风或截断同一 WAV
+      return
+    }
     setRequesting(true)
     try {
       const stream = await AudioCapture.requestStream(uiPrefsRef.current.micDeviceId)
@@ -641,7 +722,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   }, [handleChunk, notify, sendWs, stopCapture])
 
   const finishSession = useCallback(() => {
-    stopCapture()
+    // 仅为结束提词；答辩录音仍在进行时保持同一麦克风采集流，避免“结束提词”造成录音中断
+    if (!(defenseRef.current.active && defenseRef.current.recording)) stopCapture()
     whisperPlayer.stop()
     sendWs({ type: 'stop' })
   }, [sendWs, stopCapture])
@@ -753,6 +835,60 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const resetSpeaker = useCallback((useSavedProfile = true) => {
     sendWs({ type: 'speaker_reset', use_saved_profile: useSavedProfile })
   }, [sendWs])
+
+  // ---------- 答辩会话（Round 4：EarWhisper 2.0 Defense Session） ----------
+  const startDefense = useCallback(() => {
+    if (defenseRef.current.active) return
+    if (uiPrefsRef.current.demoMode) {
+      notify('演示模式下无法开始答辩录音，请先关闭演示模式', 'error')
+      return
+    }
+    const rec = defenseRecRef.current && defenseConsentRef.current
+    sendWs({ type: 'defense_session', action: 'start',
+             recording_enabled: rec, consent_ok: rec, title: script.title })
+  }, [notify, sendWs, script.title])
+
+  const endDefense = useCallback(() => {
+    // 先送出尾部不足 20ms 的缓存帧，再发送 end 握手：WebSocket 同一连接内保持“尾帧在前、end 在后”
+    const cap = captureRef.current
+    if (cap) {
+      try { cap.flush() } catch (e) { /* ignore */ }
+    }
+    sendWs({ type: 'defense_session', action: 'end' })
+    if (cap) {
+      try { cap.stop() } catch (e) { /* ignore */ }
+      captureRef.current = null
+      setMicLevel(0)
+    }
+    whisperPlayer.stop()
+  }, [sendWs])
+
+  const switchPhase = useCallback((phase) => {
+    sendWs({ type: 'phase', phase })
+  }, [sendWs])
+
+  const toggleRecording = useCallback(async () => {
+    const next = !defenseRef.current.recording
+    sendWs({ type: 'recording_toggle', enabled: next })
+    if (!next && pausedRef.current) {
+      // 暂停期间关闭录音：界面显示未录音时同步停采集，保持一致
+      stopCapture()
+      return
+    }
+    if (next && defenseRef.current.active && pausedRef.current && !captureRef.current && !uiPrefsRef.current.demoMode) {
+      // 暂停期间重新开启录音：恢复同一答辩会话的麦克风采集（服务端 recorder 重新接收后续帧）
+      try {
+        const stream = await AudioCapture.requestStream(uiPrefsRef.current.micDeviceId)
+        const cap = new AudioCapture({ onChunk: handleChunk, onLevel: (lv) => setMicLevel(lv) })
+        await cap.start(stream)
+        captureRef.current = cap
+      } catch (err) {
+        const m = (err && err.message) || '无法访问麦克风'
+        setMicError(m)
+        notify(`录音采集没有恢复：${m}`, 'error')
+      }
+    }
+  }, [handleChunk, notify, sendWs, stopCapture])
 
   // ---------- 派生状态 ----------
   const align = session.align || { pos: 0, cue_index: 0, cue_offset: 0, overall_progress: 0 }
@@ -880,6 +1016,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           <button type="button" className="icon-btn" onClick={() => setSettingsOpen(true)} title="设置" aria-label="设置">
             <Settings size={18} />
           </button>
+          <button type="button" className="btn btn-sm btn-ghost top-library" onClick={() => setWorkbench({ open: true, sessionId: defense.sessionId || '' })} title="答辩记录、回听与离线转写工作台">
+            <FileAudio size={15} /> 答辩记录
+          </button>
           <button type="button" className="btn btn-sm btn-ghost top-library" onClick={onBackToLibrary} title="返回稿本库">
             <Library size={15} /> 稿本库
           </button>
@@ -935,6 +1074,19 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             onHold={toggleHold}
             onSkip={skipCue}
             onRestart={restartCue}
+          />
+
+          <DefenseBar
+            defense={defense}
+            demoMode={uiPrefs.demoMode}
+            recWanted={defenseRecWanted}
+            consent={defenseConsent}
+            onRecChange={(e) => setDefenseRecWanted(e.target.checked)}
+            onConsentChange={(e) => setDefenseConsent(e.target.checked)}
+            onStart={startDefense}
+            onEnd={endDefense}
+            onPhase={switchPhase}
+            onToggleRec={toggleRecording}
           />
         </section>
 
@@ -1001,7 +1153,34 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           restarting={requesting}
           onRestart={() => startSession()}
           onLibrary={onBackToLibrary}
+          onOpenWorkbench={() => {
+            setSummaryOpen(false)
+            setWorkbench({ open: true, sessionId: defense.sessionId || '' })
+          }}
           onClose={() => setSummaryOpen(false)}
+        />
+      ) : null}
+
+      {defense.ended && defense.endedInfo ? (
+        <DefenseEndModal
+          info={defense.endedInfo}
+          onClose={() => setDefense((prev) => ({ ...prev, ended: false, endedInfo: null }))}
+          onOpenWorkbench={(sid) => {
+            setDefense((prev) => ({ ...prev, ended: false, endedInfo: null }))
+            setWorkbench({ open: true, sessionId: sid })
+          }}
+        />
+      ) : null}
+
+      {workbench.open ? (
+        <TranscriptWorkbench
+          initialSessionId={workbench.sessionId}
+          onClose={() => setWorkbench({ open: false, sessionId: '' })}
+          onSessionDeleted={(sid, deleteAudio) => {
+            if (deleteAudio && defense.sessionId === sid) {
+              setDefense((prev) => ({ ...prev, sessionId: '', active: false, recording: false }))
+            }
+          }}
         />
       ) : null}
     </div>
@@ -1013,6 +1192,114 @@ function fmtClockDuration(seconds) {
   const m = Math.floor(s / 60)
   const r = s % 60
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+// ------------------------------------------------------------------ 答辩会话控制区（Round 4）
+function DefenseBar({ defense, demoMode, recWanted, consent, onRecChange, onConsentChange,
+                      onStart, onEnd, onPhase, onToggleRec }) {
+  if (!defense.active) {
+    return (
+      <section className="defense-bar">
+        <div className="defense-head">
+          <Shield size={14} />
+          <span>答辩会话 · EarWhisper 2.0</span>
+          <span className="defense-note">录音仅保存在本机，开启前需获得现场授权</span>
+        </div>
+        <div className="defense-actions">
+          <label className="defense-opt">
+            <input type="checkbox" checked={consent} onChange={onConsentChange} />
+            我已获得答辩场所录音授权
+          </label>
+          <label className="defense-opt">
+            <input type="checkbox" checked={recWanted} disabled={!consent} onChange={onRecChange} />
+            开启全程录音
+          </label>
+          <button type="button" className="btn btn-sm btn-dark" onClick={onStart} disabled={demoMode}
+                  title={demoMode ? '演示模式下无法录音' : ''}>
+            {demoMode ? '演示模式不可用' : '开始答辩'}
+          </button>
+        </div>
+      </section>
+    )
+  }
+  const phaseLabels = { presentation: '陈述', qa: '问答', feedback: '点评' }
+  return (
+    <section className="defense-bar is-active">
+      <div className="defense-head">
+        <Shield size={14} />
+        <span className="defense-live"><i /> 答辩进行中 · {fmtClockDuration(defense.durationMs)}</span>
+        <span className={cx('defense-rec', defense.recording && 'is-on')}>
+          {defense.recording ? '● 录音中' : '○ 未录音'}
+        </span>
+      </div>
+      <div className="defense-actions">
+        <div className="defense-phase-group">
+          {['presentation', 'qa', 'feedback'].map((p) => (
+            <button key={p} type="button"
+                    className={cx('defense-phase', defense.phase === p && 'is-on')}
+                    onClick={() => onPhase(p)}>
+              {phaseLabels[p]}
+            </button>
+          ))}
+        </div>
+        <button type="button" className="btn btn-sm btn-ghost" onClick={onToggleRec}>
+          {defense.recording ? '关闭录音' : '开启录音'}
+        </button>
+        <button type="button" className="btn btn-sm btn-primary" onClick={onEnd}>结束答辩</button>
+      </div>
+    </section>
+  )
+}
+
+function DefenseEndModal({ info, onClose, onOpenWorkbench }) {
+  const [detail, setDetail] = useState(null)
+  useEffect(() => {
+    let alive = true
+    if (info && info.session_id) {
+      api.defenseSession(info.session_id)
+        .then((d) => { if (alive) setDetail(d) })
+        .catch(() => {})
+    }
+    return () => { alive = false }
+  }, [info])
+  const sid = info.session_id || ''
+  const rec = info.recording_status || {}
+  const segCount = detail && detail.segments ? detail.segments.length : 0
+  return (
+    <div className="modal-overlay">
+      <section className="defense-end-card">
+        <header className="defense-end-head">
+          <Shield size={20} />
+          <h3>答辩会话已结束</h3>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+            <X size={16} />
+          </button>
+        </header>
+        <div className="defense-end-body">
+          <div className="defense-end-row"><span>会话</span><b>{sid}</b></div>
+          <div className="defense-end-row"><span>时长</span><b>{fmtClockDuration((info.duration_ms || 0) / 1000)}</b></div>
+          <div className="defense-end-row">
+            <span>录音</span>
+            <b>{rec.status === 'completed' ? '已保存' : (rec.status || '未开启')}</b>
+          </div>
+          <div className="defense-end-row"><span>实时转写段</span><b>{segCount} 段</b></div>
+          {rec.status === 'completed' ? (
+            <a className="btn btn-sm btn-dark" href={api.defenseAudioUrl(sid)} download>
+              下载录音 WAV
+            </a>
+          ) : null}
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => onOpenWorkbench && onOpenWorkbench(sid)}>
+            <FileAudio size={14} /> 打开转写工作台
+          </button>
+          <p className="defense-end-note">
+            {rec.status === 'completed' || rec.status === 'interrupted'
+              ? '录音已保存在本机，可在转写工作台回听录音、进行离线转写并人工核对说话人；原始录音与转写均在本地处理。'
+              : '本次会话没有可用录音（未开启录音或录音失败），因此无法进行离线转写。'}
+          </p>
+        </div>
+      </section>
+    </div>
+  )
 }
 
 // ------------------------------------------------------------------ 左侧提词稿

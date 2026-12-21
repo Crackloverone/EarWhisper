@@ -18,6 +18,7 @@ class WhisperPlayer {
     this._source = null
     this._sinkAudio = null
     this._playToken = 0
+    this._reporter = null          // (kind, whisperId) => void，播放生命周期上报
     this._options = {
       volume: 0.85,
       pan: 'both',
@@ -28,6 +29,17 @@ class WhisperPlayer {
   subscribe(fn) {
     this._listeners.add(fn)
     return () => this._listeners.delete(fn)
+  }
+
+  // 播放生命周期上报（play_started/play_done/play_cancelled/play_error）
+  setPlayEventReporter(fn) {
+    this._reporter = typeof fn === 'function' ? fn : null
+  }
+
+  _report(kind, id) {
+    if (this._reporter && id) {
+      try { this._reporter(kind, id) } catch (e) { /* ignore */ }
+    }
   }
 
   setOutputOptions(patch = {}) {
@@ -67,6 +79,9 @@ class WhisperPlayer {
   }
 
   stop() {
+    if (this._playing && this.currentId) {
+      this._report('play_cancelled', this.currentId)
+    }
     this._playToken += 1
     if (this._source) {
       try {
@@ -201,9 +216,11 @@ class WhisperPlayer {
           this._sinkAudio = null
         }
         this._playing = false
+        this._report('play_done', this.currentId)
         this._notify()
       }
       src.start(0)
+      this._report('play_started', this.currentId)
       return true
     } catch (e) {
       return false
@@ -225,6 +242,7 @@ class WhisperPlayer {
         if (this.audio === audio && token === this._playToken) {
           this._playing = false
           this.audio = null
+          this._report('play_done', this.currentId)
           this._notify()
         }
       }
@@ -234,11 +252,13 @@ class WhisperPlayer {
           if (fallbackText) this._fallbackSpeech(fallbackText)
           else {
             this._playing = false
+            this._report('play_error', this.currentId)
             this._notify()
           }
         }
       }
       await audio.play()
+      this._report('play_started', this.currentId)
       return true
     } catch (e) {
       this.audio = null
@@ -292,6 +312,7 @@ class WhisperPlayer {
         if (this._utter === utter) {
           this._playing = false
           this._utter = null
+          this._report('play_done', this.currentId)
           this._notify()
         }
       }
@@ -299,6 +320,7 @@ class WhisperPlayer {
         if (this._utter === utter) {
           this._playing = false
           this._utter = null
+          this._report('play_error', this.currentId)
           this._notify()
         }
       }
@@ -307,6 +329,7 @@ class WhisperPlayer {
       this._notify()
       window.speechSynthesis.cancel()
       window.speechSynthesis.speak(utter)
+      this._report('play_started', this.currentId)
       void notifyUser
       return true
     } catch (e) {

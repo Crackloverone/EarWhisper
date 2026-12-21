@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EarWhisper R8.1 演讲者自报与人工标注工具（本地）</title>
+<style>
+  :root { color-scheme: light; --bg:#f6f3ec; --card:#fffdf7; --ink:#22201c; --muted:#6f6a60; --line:#ddd5c6; --accent:#1f6f5c; --warn:#b4552d; --gold:#b5842b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; }
+  header { padding:14px 20px; background:#17241f; color:#f2efe6; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; font-weight:650; }
+  header .tag { font-size:12px; background:rgba(255,255,255,.12); padding:3px 8px; border-radius:999px; }
+  main { max-width:1180px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px; }
+  label.field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+  input, select, textarea, button { font:inherit; }
+  input[type=text], input[type=number], select, textarea { padding:6px 8px; border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); }
+  textarea { min-height:58px; resize:vertical; }
+  button { padding:6px 11px; border:1px solid var(--line); border-radius:8px; background:#fff; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.warn { background:#fff4ec; border-color:#e5b597; color:var(--warn); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:9px; align-items:center; flex-wrap:wrap; }
+  .grow { flex:1; }
+  audio { width:100%; }
+  .banner { background:#fff4e5; border:1px solid #e7c89a; border-radius:9px; padding:9px 12px; font-size:13px; }
+  .blind-on { background:#eaf5ef; border-color:#a8cdb8; color:#1d5b48; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { border-bottom:1px solid var(--line); padding:6px 5px; text-align:left; vertical-align:top; }
+  th { color:var(--muted); font-weight:600; white-space:nowrap; }
+  td input[type=text], td input[type=number], td select { width:100%; padding:4px 6px; }
+  .small { font-size:12px; color:var(--muted); }
+  .prompt-item { border:1px solid #e6d7b8; background:#fffaf0; border-radius:8px; padding:6px 9px; margin:5px 0; font-size:12.5px; }
+  .prompt-item b { color:#7a5514; }
+  .ok { color:#1f6f5c; } .bad { color:#b42318; }
+  .hidden { display:none !important; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:999px; background:#eee7d8; font-size:11.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>EarWhisper R8.1 演讲者自报 / 人工标注工具</h1>
+  <span class="tag">纯本地文件 · 不上传</span>
+  <span class="tag">真实忘词必须人工语义确认，不能由静音长度自动生成</span>
+</header>
+<main>
+  <div class="banner blind-on" id="modeBanner">
+    <b>当前：演讲者自报（盲标）模式。</b> 系统提示时间线默认隐藏；请只根据原声和演讲者本人的记忆标注。
+    完成自报后点「保存自报并进入第二标注者复核」，系统才显示提示事件；不得根据系统是否提示反推真实卡壳标签。
+  </div>
+
+  <section class="card">
+    <div class="row">
+      <b>1. 载入本地文件</b>
+      <label class="small">原始音频（16k WAV，仅读取本地）<input type="file" id="audioFile" accept="audio/*" /></label>
+      <label class="small">标注草稿 JSON（可选）<input type="file" id="draftFile" accept="application/json" /></label>
+      <label class="small">系统时间线 JSON（第二标注者复核用，可选）<input type="file" id="timelineFile" accept="application/json" /></label>
+      <button id="newDraftBtn">新建空标注</button>
+    </div>
+    <div style="margin-top:10px"><audio id="player" controls preload="metadata"></audio></div>
+    <div class="row" style="margin-top:8px">
+      <span class="pill">当前时间：<b id="curTime">0.00</b> s</span>
+      <button id="markStartBtn" class="primary">标记事件起点（当前时间）</button>
+      <span class="small">待结束事件起点：<b id="pendingStart">未标记</b> s</span>
+      <span class="grow"></span>
+      <span class="small">快捷键：空格 播放/暂停</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="margin-bottom:9px"><b>2. 会话与同意信息</b><span class="small">真人数据必须记录 consent_confirmed=true 与匿名编号；不要填写姓名/学号/电话。</span></div>
+    <div class="grid">
+      <label class="field">数据集层级 dataset_type
+        <select id="dataset_type"><option value="synthetic_audio">synthetic_audio（合成音频）</option><option value="human_speech">human_speech（真人演讲）</option></select>
+      </label>
+      <label class="field">匿名参与者 participant_id<input type="text" id="participant_id" placeholder="p01" /></label>
+      <label class="field">场景 scenario_id<input type="text" id="scenario_id" placeholder="p01_s01_A" /></label>
+      <label class="field">会话 session_id<input type="text" id="session_id" /></label>
+      <label class="field">策略 policy<select id="policy"><option>A</option><option>E</option></select></label>
+      <label class="field">稿件 script_id<input type="text" id="script_id" value="sample-defense" /></label>
+      <label class="field">音频相对路径（本地）<input type="text" id="audio_file" placeholder="defense/<sid>/recording.wav" /></label>
+      <label class="field">时长 duration_s<input type="number" id="duration_s" min="0" step="0.1" /></label>
+      <label class="field">语速/停顿自评<input type="text" id="self_reported_style" placeholder="正常/偏慢/偏快" /></label>
+      <label class="field">主观打扰程度（1-5，可选）<input type="number" id="subjective_disturbance_1_5" min="1" max="5" /></label>
+      <label class="field">主观及时性（1-5，可选）<input type="number" id="subjective_timeliness_1_5" min="1" max="5" /></label>
+      <label class="field">轮次 round_index（1/2）<input type="number" id="round_index" min="1" max="2" /></label>
+      <label class="field">策略顺序 policy_order<input type="text" id="policy_order" placeholder="A→E 或 E→A" /></label>
+      <label class="field">同意记录编号（仅编号，不写姓名）<input type="text" id="consent_record_id" placeholder="consent_p01_s01" /></label>
+      <label class="field">第二标注者 annotator<input type="text" id="annotator" placeholder="a01" /></label>
+      <label class="field">金标版本 gold_version<input type="number" id="gold_version" min="1" value="1" /></label>
+      <label class="field"><span>同意确认</span><span><input type="checkbox" id="consent_confirmed" /> 已取得明确知情同意且仅本地保存</span></label>
+      <label class="field"><span>鲁棒性场景</span><span><input type="checkbox" id="stress_script_position_error" /> 含讲稿位置异常/低置信度压力</span></label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="margin-bottom:9px">
+      <b>3. 事件标注</b>
+      <select id="newKind"></select>
+      <label class="small"><input type="checkbox" id="newShould" /> should_prompt</label>
+      <input type="number" id="newEarliest" step="0.01" placeholder="允许最早(s)" style="width:110px" />
+      <input type="number" id="newLatest" step="0.01" placeholder="允许最晚(s)" style="width:110px" />
+      <input type="text" id="newReason" class="grow" placeholder="语义依据（必填，例如：演讲者自报此处确实想不起来）" />
+      <input type="text" id="newSelfReport" style="width:190px" placeholder="演讲者自报/复核说明（必填）" />
+      <select id="newSource">
+        <option value="speaker_self_report">speaker_self_report</option>
+        <option value="speaker_self_report+annotator_confirm">speaker_self_report+annotator_confirm</option>
+        <option value="annotator_confirm">annotator_confirm</option>
+        <option value="protocol_arranged_simulated">protocol_arranged_simulated（仅模拟忘词）</option>
+        <option value="scripted_synthetic">scripted_synthetic（仅合成/规则数据）</option>
+      </select>
+      <button id="addEventBtn">结束当前时间并添加事件</button>
+      <button id="addManualBtn">手动添加空白事件（当前时间为起点）</button>
+    </div>
+    <div class="small" style="margin-bottom:6px">true_stall（自然忘词，只能由演讲者自报/人工复核确认）与 simulated_stall（协议安排的模拟忘词，单独分层统计）必须 should_prompt=true 且填写允许提示窗口 [earliest, latest]；natural_pause / emphasis_pause / thinking_pause / repeat_speech / script_position_error / asr_error / other_speaker_interruption / overlap 应 should_prompt=false、expected_max_prompts=0。每个事件需填 self_report。</div>
+    <div style="overflow:auto">
+      <table id="eventTable">
+        <thead><tr>
+          <th>ID</th><th>event_type</th><th>start(s)</th><th>end(s)</th><th>stall_onset(s)</th><th>should</th>
+          <th>允许窗口 earliest / latest</th><th>max提示</th><th>semantic_reason</th><th>self_report</th><th>source</th><th>overlap他人</th><th>压力场景</th><th>notes</th><th></th>
+        </tr></thead>
+        <tbody id="eventBody"></tbody>
+      </table>
+    </div>
+    <div id="validationBox" class="small" style="margin-top:8px"></div>
+  </section>
+
+  <section class="card" id="systemPanel">
+    <div class="row" style="margin-bottom:8px"><b>4. 系统事件（仅第二标注者复核模式可见；不得据此反推真实标签）</b>
+      <span class="small" id="timelineSummary">尚未载入时间线 JSON</span>
+    </div>
+    <div id="promptList" class="small">载入 export_timeline_r8_1.py 生成的 timeline JSON 后，这里显示系统实际提示时间（只读参考）。</div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <button id="saveDraftBtn" class="primary">保存标注 JSON（下载到本地）</button>
+      <button id="saveSelfReportBtn">保存自报并进入第二标注者复核</button>
+      <label class="small"><input type="checkbox" id="stripFree" /> 导出前提醒：本地草稿含自由文本，分享请用 export_anonymized_r8_1.py</label>
+      <span class="grow"></span>
+      <span class="small" id="fileStatus"></span>
+    </div>
+  </section>
+</main>
+<script>
+const KINDS = ['true_stall','simulated_stall','natural_pause','emphasis_pause','thinking_pause','repeat_speech','script_position_error','asr_error','other_speaker_interruption','overlap'];
+const POSITIVE = new Set(['true_stall','simulated_stall']);
+const state = { data: null, pendingStart: null, blind: true, timeline: null, audioUrl: null };
+const $ = (id) => document.getElementById(id);
+const player = $('player');
+
+function fmt(n){ return Number.isFinite(Number(n)) ? Number(n).toFixed(2) : ''; }
+function defaultData(){
+  return { schema_version:'r8.1', dataset_type:'human_speech', scenario_id:'', participant_id:'', session_id:'',
+    policy:'A', script_id:'sample-defense', audio_file:'', consent_confirmed:false, consent_record_id:'',
+    language:'zh-CN', duration_s:0, round_index:null, policy_order:'',
+    speech_rate_chars_per_s:null, self_reported_style:'',
+    subjective_disturbance_1_5:null, subjective_timeliness_1_5:null, stress_script_position_error:false, events:[],
+    speaker_self_report:{annotator:null, reviewed_at:null, events:[]}, annotator:'', reviewed_at:null, gold_version:1 };
+}
+function initKindSelect(){ $('newKind').innerHTML = KINDS.map(k=>`<option>${k}</option>`).join(''); }
+initKindSelect();
+
+function syncMetaToDom(){
+  const d = state.data;
+  ['dataset_type','participant_id','scenario_id','session_id','policy','script_id','audio_file',
+   'self_reported_style','consent_record_id','annotator','policy_order'].forEach(k => $(k).value = d[k] ?? '');
+  $('duration_s').value = d.duration_s || '';
+  $('round_index').value = d.round_index ?? '';
+  $('subjective_disturbance_1_5').value = d.subjective_disturbance_1_5 ?? '';
+  $('subjective_timeliness_1_5').value = d.subjective_timeliness_1_5 ?? '';
+  $('gold_version').value = d.gold_version || 1;
+  $('consent_confirmed').checked = !!d.consent_confirmed;
+  $('stress_script_position_error').checked = !!d.stress_script_position_error;
+}
+function syncDomToMeta(){
+  const d = state.data;
+  ['dataset_type','participant_id','scenario_id','session_id','policy','script_id','audio_file',
+   'self_reported_style','consent_record_id','annotator','policy_order'].forEach(k => d[k] = $(k).value.trim());
+  d.duration_s = Number($('duration_s').value) || 0;
+  const ri = Number($('round_index').value);
+  d.round_index = Number.isFinite(ri) && ri >= 1 ? Math.round(ri) : null;
+  const subj = Number($('subjective_disturbance_1_5').value);
+  d.subjective_disturbance_1_5 = Number.isFinite(subj) && subj >= 1 ? Math.round(subj) : null;
+  const tim = Number($('subjective_timeliness_1_5').value);
+  d.subjective_timeliness_1_5 = Number.isFinite(tim) && tim >= 1 ? Math.round(tim) : null;
+  d.gold_version = Math.max(1, Number($('gold_version').value) || 1);
+  d.consent_confirmed = $('consent_confirmed').checked;
+  d.stress_script_position_error = $('stress_script_position_error').checked;
+}
+function normalizeForSave(){
+  syncDomToMeta();
+  const d = state.data;
+  (d.events || []).forEach(ev => {
+    ev.kind = ev.event_type || ev.kind;
+    ev.event_type = ev.kind;
+    if (!ev.participant_id) ev.participant_id = d.participant_id || '';
+    if (!ev.session_id) ev.session_id = d.session_id || '';
+    if (ev.gold_version == null) ev.gold_version = d.gold_version || 1;
+    if (!ev.annotator) ev.annotator = d.annotator || (state.blind ? (d.participant_id || 'speaker') : '');
+    if (!ev.self_report) ev.self_report = ev.semantic_reason || '';
+  });
+}
+function renderEvents(){
+  const tb = $('eventBody'); tb.innerHTML = '';
+  (state.data.events || []).forEach((ev, idx) => {
+    const tr = document.createElement('tr');
+    const win = Array.isArray(ev.allowed_prompt_window_s) ? ev.allowed_prompt_window_s : ['',''];
+    const evType = ev.event_type || ev.kind || 'true_stall';
+    tr.innerHTML = `
+      <td><input type="text" data-i="${idx}" data-k="event_id" value="${ev.event_id || ''}" style="width:74px"/></td>
+      <td><select data-i="${idx}" data-k="kind">${KINDS.map(k=>`<option ${k===evType?'selected':''}>${k}</option>`).join('')}</select></td>
+      <td><input type="number" step="0.01" data-i="${idx}" data-k="start_s" value="${ev.start_s ?? ''}" style="width:72px"/></td>
+      <td><input type="number" step="0.01" data-i="${idx}" data-k="end_s" value="${ev.end_s ?? ''}" style="width:72px"/></td>
+      <td><input type="number" step="0.01" data-i="${idx}" data-k="stall_onset_s" value="${ev.stall_onset_s ?? ''}" style="width:72px"/></td>
+      <td><input type="checkbox" data-i="${idx}" data-k="should_prompt" ${ev.should_prompt?'checked':''}/></td>
+      <td><div class="row" style="flex-wrap:nowrap"><input type="number" step="0.01" data-i="${idx}" data-w="0" value="${win[0]}" style="width:66px"/> / <input type="number" step="0.01" data-i="${idx}" data-w="1" value="${win[1]}" style="width:66px"/></div></td>
+      <td><input type="number" min="0" data-i="${idx}" data-k="expected_max_prompts" value="${ev.expected_max_prompts ?? (ev.should_prompt?1:0)}" style="width:52px"/></td>
+      <td><textarea data-i="${idx}" data-k="semantic_reason" style="min-height:34px;width:160px">${ev.semantic_reason || ''}</textarea></td>
+      <td><textarea data-i="${idx}" data-k="self_report" style="min-height:34px;width:160px">${ev.self_report || ''}</textarea></td>
+      <td><input type="text" data-i="${idx}" data-k="source" value="${ev.source || ''}" style="width:140px"/></td>
+      <td><input type="checkbox" data-i="${idx}" data-k="overlap_with_other_speaker" ${ev.overlap_with_other_speaker?'checked':''}/></td>
+      <td><input type="checkbox" data-i="${idx}" data-k="stress_script_position_error" ${ev.stress_script_position_error?'checked':''}/></td>
+      <td><input type="text" data-i="${idx}" data-k="notes" value="${(ev.notes||'').replace(/"/g,'&quot;')}" style="width:110px"/></td>
+      <td><button data-del="${idx}" class="warn">删</button></td>`;
+    tb.appendChild(tr);
+  });
+  tb.querySelectorAll('[data-k]').forEach(el => {
+    el.addEventListener('input', () => {
+      const ev = state.data.events[Number(el.dataset.i)]; const k = el.dataset.k;
+      if (el.type === 'checkbox') ev[k] = el.checked;
+      else if (el.type === 'number') ev[k] = el.value === '' ? null : Number(el.value);
+      else ev[k] = el.value;
+      if (k === 'kind') {
+        ev.event_type = ev.kind;
+        if (POSITIVE.has(ev.kind)) { ev.should_prompt = true; if (!ev.expected_max_prompts) ev.expected_max_prompts = 1; }
+        else { ev.should_prompt = false; ev.expected_max_prompts = 0; }
+        renderEvents();
+      }
+    });
+  });
+  tb.querySelectorAll('[data-w]').forEach(el => {
+    el.addEventListener('input', () => {
+      const ev = state.data.events[Number(el.dataset.i)];
+      const cur = Array.isArray(ev.allowed_prompt_window_s) ? ev.allowed_prompt_window_s.map(Number) : [0,0];
+      cur[Number(el.dataset.w)] = el.value === '' ? 0 : Number(el.value);
+      ev.allowed_prompt_window_s = cur;
+    });
+  });
+  tb.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', () => {
+    state.data.events.splice(Number(b.dataset.del), 1); renderEvents();
+  }));
+}
+function validationMessages(){
+  const d = state.data, errs = [], warns = [];
+  if (!d.scenario_id) errs.push('缺少 scenario_id');
+  if (!d.session_id) errs.push('缺少 session_id');
+  if (d.dataset_type === 'human_speech' && !d.consent_confirmed) errs.push('真人数据必须勾选同意确认');
+  if (d.dataset_type === 'human_speech' && !d.participant_id) errs.push('真人数据缺少匿名 participant_id');
+  if (d.dataset_type === 'human_speech' && !d.annotator) errs.push('真人数据缺少第二标注者 annotator');
+  if (d.dataset_type === 'human_speech' && !d.gold_version) errs.push('真人数据缺少 gold_version');
+  (d.events || []).forEach((ev, i) => {
+    const tag = ev.event_id || `events[${i}]`;
+    const et = ev.event_type || ev.kind;
+    if (!ev.semantic_reason) errs.push(`${tag}: 缺少 semantic_reason`);
+    if (!et) errs.push(`${tag}: 缺少 event_type`);
+    if (d.dataset_type === 'human_speech') {
+      ['participant_id','session_id','self_report','annotator','gold_version'].forEach(k => {
+        if (ev[k] == null || ev[k] === '') errs.push(`${tag}: 真人事件缺少 ${k}`);
+      });
+      if (ev.participant_id && d.participant_id && ev.participant_id !== d.participant_id) errs.push(`${tag}: participant_id 与顶层不一致`);
+      if (ev.session_id && d.session_id && ev.session_id !== d.session_id) errs.push(`${tag}: session_id 与顶层不一致`);
+    }
+    if (POSITIVE.has(et)) {
+      const w = ev.allowed_prompt_window_s;
+      if (!(Array.isArray(w) && w.length === 2 && Number(w[1]) > Number(w[0]))) errs.push(`${tag}: ${et} 缺少合法 allowed_prompt_window_s`);
+      if (ev.should_prompt !== true) errs.push(`${tag}: ${et} 必须 should_prompt=true`);
+      if (d.dataset_type === 'human_speech' && et === 'true_stall' && !/speaker_self_report|annotator/i.test(ev.source || '')) errs.push(`${tag}: 真人 true_stall 来源必须含 speaker_self_report 或 annotator_confirm（不得由静音阈值自动生成）`);
+      if (d.dataset_type === 'human_speech' && et === 'simulated_stall' && !/protocol|simulated|arranged|annotator|speaker_self_report/i.test(ev.source || '')) errs.push(`${tag}: simulated_stall 来源须标明 protocol_arranged_simulated / annotator`);
+    } else if (ev.should_prompt === true) {
+      warns.push(`${tag}: 非忘词事件 ${et} 的 should_prompt 通常应为 false`);
+    }
+    if (ev.end_s != null && ev.start_s != null && Number(ev.end_s) <= Number(ev.start_s)) errs.push(`${tag}: end_s 必须大于 start_s`);
+  });
+  if (!(d.events || []).length) warns.push('尚无事件（请至少标注正常停顿与真实忘词事件）');
+  return {errs, warns};
+}
+function updateValidation(){
+  const {errs, warns} = validationMessages();
+  $('validationBox').innerHTML = errs.length
+    ? `<span class="bad">校验未通过 ${errs.length} 项：${errs.join('；')}</span>`
+    : `<span class="ok">校验通过</span>${warns.length ? ' · ' + warns.join('；') : ''}`;
+}
+function nextEventId(){
+  const ids = new Set((state.data.events||[]).map(e=>e.event_id));
+  let n = (state.data.events||[]).length + 1;
+  while (ids.has(`ev_${String(n).padStart(3,'0')}`)) n += 1;
+  return `ev_${String(n).padStart(3,'0')}`;
+}
+function currentTime(){ return Number(player.currentTime) || 0; }
+function addEvent(fromPending){
+  const now = currentTime();
+  const start = fromPending && state.pendingStart != null ? state.pendingStart : now;
+  const end = Math.max(now, start + 0.05);
+  const kind = $('newKind').value;
+  const positive = POSITIVE.has(kind);
+  const should = positive ? true : $('newShould').checked;
+  const e = Number($('newEarliest').value), l = Number($('newLatest').value);
+  const d = state.data;
+  const reason = $('newReason').value.trim();
+  const selfReport = $('newSelfReport').value.trim() || reason;
+  const ev = { event_id: nextEventId(), event_type: kind, kind,
+    participant_id: d.participant_id || '', session_id: d.session_id || '',
+    start_s: Number(start.toFixed(2)), end_s: Number(end.toFixed(2)),
+    stall_onset_s: Number(start.toFixed(2)), should_prompt: should,
+    semantic_reason: reason, self_report: selfReport, source: $('newSource').value,
+    annotator: d.annotator || (state.blind ? (d.participant_id || 'speaker') : ''),
+    gold_version: d.gold_version || 1,
+    overlap_with_other_speaker: false, notes: '', stress_script_position_error: false,
+    expected_max_prompts: should ? 1 : 0 };
+  if (positive && Number.isFinite(e) && Number.isFinite(l)) ev.allowed_prompt_window_s = [e, l];
+  state.data.events.push(ev);
+  state.pendingStart = null;
+  $('pendingStart').textContent = '未标记';
+  renderEvents(); updateValidation();
+}
+$('markStartBtn').addEventListener('click', () => {
+  if (!player.paused) player.pause();
+  state.pendingStart = Number(currentTime().toFixed(2));
+  $('pendingStart').textContent = fmt(state.pendingStart);
+});
+$('addEventBtn').addEventListener('click', () => addEvent(true));
+$('addManualBtn').addEventListener('click', () => addEvent(false));
+
+function saveDownload(name){
+  normalizeForSave();
+  updateValidation();
+  const blob = new Blob([JSON.stringify(state.data, null, 2)], {type:'application/json'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+  $('fileStatus').textContent = `已生成下载：${name}（仅保存到本机）`;
+}
+$('saveDraftBtn').addEventListener('click', () => {
+  const stem = (state.data.scenario_id || state.data.session_id || 'annotation').replace(/[^\w.-]+/g,'_');
+  saveDownload(`annotation_${stem}.json`);
+});
+$('saveSelfReportBtn').addEventListener('click', () => {
+  const {errs} = validationMessages();
+  if (state.data.dataset_type === 'human_speech' && !state.data.consent_confirmed) { alert('请先确认知情同意'); return; }
+  state.data.speaker_self_report = {annotator: state.data.participant_id || 'speaker', reviewed_at: new Date().toISOString(), events: JSON.parse(JSON.stringify(state.data.events))};
+  setBlind(false);
+  const stem = (state.data.scenario_id || 'annotation').replace(/[^\w.-]+/g,'_');
+  saveDownload(`annotation_${stem}_selfreport.json`);
+});
+function setBlind(v){
+  state.blind = v;
+  $('modeBanner').className = 'banner' + (v ? ' blind-on' : '');
+  $('modeBanner').innerHTML = v
+    ? '<b>当前：演讲者自报（盲标）模式。</b> 系统提示时间线默认隐藏；请只根据原声和演讲者本人的记忆标注。完成自报后点「保存自报并进入第二标注者复核」，系统才显示提示事件；不得根据系统是否提示反推真实卡壳标签。'
+    : '<b>当前：第二标注者复核模式。</b> 可参考下方系统提示时间线复核，但必须独立给出语义依据并递增 gold_version；不得仅因系统提示与否决定标签。';
+  $('systemPanel').classList.toggle('hidden', v);
+}
+
+$('newDraftBtn').addEventListener('click', () => {
+  state.data = defaultData(); state.pendingStart = null; state.timeline = null; setBlind(true);
+  syncMetaToDom(); renderEvents(); renderTimeline(); updateValidation();
+});
+$('audioFile').addEventListener('change', (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  if (state.audioUrl) URL.revokeObjectURL(state.audioUrl);
+  state.audioUrl = URL.createObjectURL(f); player.src = state.audioUrl;
+  $('fileStatus').textContent = `已载入本地音频：${f.name}（未上传）`;
+});
+$('draftFile').addEventListener('change', (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { try { state.data = JSON.parse(r.result); setBlind(!state.data.annotator && !(state.data.speaker_self_report?.events?.length)); syncMetaToDom(); renderEvents(); updateValidation(); $('fileStatus').textContent = `已载入草稿：${f.name}`; } catch(err){ alert('草稿 JSON 解析失败：'+err.message); } };
+  r.readAsText(f);
+});
+$('timelineFile').addEventListener('change', (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { try { state.timeline = JSON.parse(r.result); renderTimeline(); } catch(err){ alert('时间线 JSON 解析失败：'+err.message); } };
+  r.readAsText(f);
+});
+function renderTimeline(){
+  const tl = state.timeline;
+  if (!tl) { $('timelineSummary').textContent = '尚未载入时间线 JSON'; $('promptList').textContent = '载入 export_timeline_r8_1.py 生成的 timeline JSON 后，这里显示系统实际提示时间（只读参考）。'; return; }
+  const prompts = tl.prompts || [];
+  $('timelineSummary').textContent = `session=${tl.session_id || '?'} · 提示 ${prompts.length} 次 · 事件 ${(tl.events||[]).length} 条`;
+  $('promptList').innerHTML = prompts.length ? prompts.map((p, i) => {
+    const ms = p.effective_prompt_ms ?? p.emitted_audio_ms;
+    return `<div class="prompt-item"><b>提示 ${i+1}</b> · 音频时间 ${(Number(ms||0)/1000).toFixed(2)} s · 依据：${p.prompt_time_basis || 'n/a'} · is_repeat=${!!p.is_repeat} · 策略=${p.stall_policy || 'A(默认未写字段)'} · cue=${p.cue_index ?? '?'}<br/>文本：${p.text || '（无）'}</div>`;
+  }).join('') : '<div class="small">该时间线中没有系统提示事件。</div>';
+}
+['dataset_type','participant_id','scenario_id','session_id','policy','script_id','audio_file','duration_s',
+ 'round_index','policy_order','self_reported_style','subjective_disturbance_1_5','subjective_timeliness_1_5',
+ 'consent_record_id','annotator','gold_version','consent_confirmed','stress_script_position_error'].forEach(id => {
+  $(id).addEventListener('change', () => { syncDomToMeta(); updateValidation(); });
+});
+player.addEventListener('timeupdate', () => { $('curTime').textContent = fmt(currentTime()); });
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && !['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) {
+    e.preventDefault(); if (player.paused) player.play().catch(()=>{}); else player.pause();
+  }
+});
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { e.preventDefault(); });
+
+state.data = defaultData(); syncMetaToDom(); renderEvents(); renderTimeline(); setBlind(true); updateValidation();
+</script>
+</body>
+</html>

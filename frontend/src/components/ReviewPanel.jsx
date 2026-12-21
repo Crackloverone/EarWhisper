@@ -1,0 +1,396 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AlertTriangle, Check, Download, FileText, Loader2, Pencil, Play, RefreshCw,
+  RotateCcw, ShieldAlert, X,
+} from 'lucide-react'
+import { api } from '../lib/api'
+import { fmtMs } from '../lib/format'
+
+const STATUS_LABELS = {
+  pending_confirmation: '待确认', confirmed: '已确认', rejected: '已拒绝', resolved: '已处理',
+}
+const SUBTYPE_LABELS = {
+  unconfirmed_role: '说话人角色未确认（保持匿名，不判定为老师）',
+  unanswered_question: '老师问题未找到学生回答',
+  no_explicit_teacher_opinion: '未识别到明确老师修改意见（不编造）',
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 3000)
+}
+
+function StatusChip({ status }) {
+  return <span className={`rv-chip rv-status-${status}`} data-testid="rv-status">{STATUS_LABELS[status] || status}</span>
+}
+
+export default function ReviewPanel({ runId, sessionId }) {
+  const [review, setReview] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [editing, setEditing] = useState(null)
+  const [playingKey, setPlayingKey] = useState('')
+  const [stopAtMs, setStopAtMs] = useState(0)
+  const [currentMs, setCurrentMs] = useState(0)
+  const audioRef = useRef(null)
+
+  const loadReview = useCallback(async (reviewRunId = '') => {
+    if (!runId) { setReview(null); return }
+    setLoading(true); setError('')
+    try {
+      if (!reviewRunId) {
+        const listed = await api.offlineListReviews(runId)
+        if (!listed.reviews || listed.reviews.length === 0) { setReview(null); return }
+      }
+      const r = reviewRunId ? await api.reviewGetByRunId(reviewRunId) : await api.offlineGetReview(runId)
+      setReview(r)
+    } catch (e) {
+      if (e.status === 404) setReview(null)
+      else setError(e.message || '复盘数据加载失败')
+    } finally { setLoading(false) }
+  }, [runId])
+
+  useEffect(() => {
+    setReview(null); setEditing(null); setPlayingKey(''); setNotice(''); setError('')
+    loadReview()
+  }, [runId, loadReview])
+
+  const generate = async (force = false) => {
+    if (!runId) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const r = await api.offlineGenerateReview(runId, force)
+      setReview(r)
+      setNotice(r.reused ? '相同输入指纹已存在复盘版本，直接复用（未覆盖人工确认）' : `已生成复盘版本 v${r.review_run?.version_no}（本地确定性规则，未调用 LLM）`)
+    } catch (e) { setError(e.message || '生成答辩复盘失败') } finally { setBusy(false) }
+  }
+
+  const refresh = () => loadReview(review?.review_run?.review_run_id || '')
+
+  const updateItem = async (item, payload, okMsg) => {
+    if (!review) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      await api.reviewUpdateItem(review.review_run.review_run_id, item.item_id, payload)
+      setNotice(okMsg)
+      await loadReview(review.review_run.review_run_id)
+    } catch (e) { setError(e.message || '复盘修订失败') } finally { setBusy(false) }
+  }
+
+  const undoItem = async (item) => {
+    if (!review) return
+    setBusy(true); setError(''); setNotice('')
+    try {
+      const r = await api.reviewUndoItem(review.review_run.review_run_id, item.item_id)
+      setNotice(r.already ? '没有可撤销的人工修订' : '已撤销该复盘项最近一次人工操作')
+      await loadReview(review.review_run.review_run_id)
+    } catch (e) { setError(e.message || '撤销失败') } finally { setBusy(false) }
+  }
+
+  const saveEdit = async (item) => {
+    if (!editing) return
+    await updateItem(item, { confirmed_text: editing.text || '' }, '已保存人工确认/备注文本（不改动证据原话）')
+    setEditing(null)
+  }
+
+  const exportReview = async (format) => {
+    if (!review) return
+    setError('')
+    try {
+      const rr = review.review_run.review_run_id
+      const blob = await api.reviewExport(rr, format)
+      downloadBlob(blob, `earwhisper_review_${sessionId}_${rr}.${format === 'md' ? 'md' : 'json'}`)
+      setNotice(`已导出答辩复盘 ${format.toUpperCase()}`)
+    } catch (e) { setError(e.message || '复盘导出失败') }
+  }
+
+  const playRange = (range, key) => {
+    const a = audioRef.current
+    if (!a) return
+    if (playingKey === key && !a.paused) { a.pause(); setPlayingKey(''); return }
+    a.currentTime = Math.max(0, (range.wav_start_ms || 0) / 1000)
+    setStopAtMs(range.wav_end_ms || 0)
+    setPlayingKey(key)
+    a.play().catch(() => { setPlayingKey(''); setError('原声回听失败，请确认录音文件存在') })
+  }
+
+  const onTimeUpdate = () => {
+    const a = audioRef.current
+    if (!a) return
+    const ms = a.currentTime * 1000
+    setCurrentMs(ms)
+    if (playingKey && stopAtMs && ms >= stopAtMs) { a.pause(); setPlayingKey('') }
+  }
+
+  const rangesOf = (item) => (item.source_audio_ranges || [])
+
+  const renderRanges = (item, prefix) => (
+    <div className="rv-ranges" aria-label="证据音频范围">
+      {rangesOf(item).map((r, i) => {
+        const key = `${prefix}_${item.item_id}_${i}_${r.segment_id}`
+        return (
+          <button key={key} type="button" className="rv-range-btn" data-testid="rv-play-range"
+            data-segment-id={r.segment_id} onClick={() => playRange(r, key)} title="从原声 WAV 范围回听该证据段">
+            <Play size={11} /> WAV {fmtMs(r.wav_start_ms)}–{fmtMs(r.wav_end_ms)} · {r.segment_id}
+          </button>
+        )
+      })}
+    </div>
+  )
+
+  const renderActions = (item) => (
+    <div className="rv-actions">
+      {(item.source_audio_ranges || []).length ? (
+        <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-play-first"
+          onClick={(e) => {
+            const r = item.source_audio_ranges[0]
+            const key = `first_${item.item_id}`
+            const fake = e.currentTarget
+            playRange(r, key)
+            fake.blur()
+          }}><Play size={12} /> 原声回听</button>
+      ) : null}
+      {item.review_status === 'pending_confirmation' ? (
+        <>
+          <button type="button" className="btn btn-sm btn-primary" data-testid="rv-confirm" disabled={busy}
+            onClick={() => updateItem(item, { review_status: 'confirmed' }, '已人工确认该复盘项')}>
+            <Check size={12} /> 确认
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-reject" disabled={busy}
+            onClick={() => updateItem(item, { review_status: 'rejected' }, '已拒绝该复盘项')}>
+            <X size={12} /> 拒绝
+          </button>
+        </>
+      ) : null}
+      {['confirmed', 'rejected', 'resolved'].includes(item.review_status) || item.can_undo ? (
+        <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-undo" disabled={busy}
+          onClick={() => undoItem(item)}><RotateCcw size={12} /> 撤销</button>
+      ) : null}
+      {editing?.itemId === item.item_id ? (
+        <>
+          <textarea className="rv-edit-text" data-testid="rv-edit-input" rows={2} maxLength={2000}
+            value={editing.text} onChange={(e) => setEditing({ itemId: item.item_id, text: e.target.value })} />
+          <button type="button" className="btn btn-sm btn-primary" data-testid="rv-save-edit" disabled={busy}
+            onClick={() => saveEdit(item)}><Check size={12} /> 保存备注</button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setEditing(null)}>取消</button>
+        </>
+      ) : (
+        <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-edit" disabled={busy}
+          onClick={() => setEditing({ itemId: item.item_id, text: item.confirmed_text || '' })}>
+          <Pencil size={12} /> 修改确认文本
+        </button>
+      )}
+    </div>
+  )
+
+  const renderItem = (item, extra = null) => (
+    <div key={item.item_id} className={`rv-card rv-card-${item.item_type} ${item.review_status === 'rejected' ? 'is-rejected' : ''}`}
+      data-testid="rv-card" data-item-type={item.item_type} data-review-status={item.review_status}>
+      <div className="rv-card-top">
+        <span className="rv-speaker">{item.speaker_label || '未确认说话人'}</span>
+        <span className="rv-role">{item.role === 'teacher' ? '老师（已人工确认角色）' : item.role}</span>
+        <StatusChip status={item.review_status} />
+        {item.ai_generated ? <span className="rv-ai-badge">AI 推导 · 不是老师原话</span> : null}
+        {item.item_type === 'teacher_opinion' ? <span className="rv-quote-badge">老师明确要求 · 原话证据</span> : null}
+      </div>
+      <blockquote className="rv-quote" data-testid="rv-quote">{item.quote_text}</blockquote>
+      {item.item_type === 'teacher_question' && (item.metadata?.subquestions || []).length > 1 ? (
+        <div className="rv-meta" data-testid="rv-subquestions">
+          复合问题子问题：
+          {(item.metadata.subquestions || []).map((sub, si) => (
+            <span key={si}> {si + 1}) {sub.quote_text}</span>
+          ))}
+        </div>
+      ) : null}
+      {item.ai_generated ? (
+        <div className="rv-meta" data-testid="rv-ai-source">
+          {item.source_rejected ? '来源老师意见已被拒绝，AI 建议自动失效：' : '关联来源老师意见：'}
+          {(item.metadata?.derived_from_item_local_ids || []).map((lid, li) => {
+            const statuses = Object.values(item.source_opinion_statuses || {})
+            return <span key={lid}>{li ? '；' : ''}{lid}（{statuses[li] || '待确认'}）</span>
+          })}
+        </div>
+      ) : null}
+      {item.confirmed_text && item.confirmed_text !== item.quote_text ? (
+        <div className="rv-note" data-testid="rv-confirmed-note">人工确认/备注：{item.confirmed_text}</div>
+      ) : null}
+      <div className="rv-meta">
+        依据：{item.extraction_basis || item.extraction_method} · 排序分 {Number(item.confidence_or_rank || 0).toFixed(2)}（未校准，只作复核优先级）
+        {item.risk_flags?.length ? ` · 风险/提示标记：${item.risk_flags.join('、')}` : ''}
+      </div>
+      {renderRanges(item, 'rv')}
+      {extra}
+      {renderActions(item)}
+    </div>
+  )
+
+  if (!runId) return null
+
+  return (
+    <section className="tw-panel rv-panel" aria-label="答辩复盘">
+      <div className="rv-head">
+        <div>
+          <h3><ShieldAlert size={17} /> 答辩复盘</h3>
+          <p className="tw-muted">本地确定性规则 + 已人工确认角色 + 证据分段；未调用 LLM。老师原话与 AI 推导建议严格区分。</p>
+        </div>
+        <div className="rv-head-actions">
+          <button type="button" className="btn btn-sm btn-primary" data-testid="rv-generate" disabled={busy || loading}
+            onClick={() => generate(false)}>
+            {busy ? <Loader2 size={13} className="spin" /> : <FileText size={13} />} 生成答辩复盘
+          </button>
+          {review ? (
+            <>
+              <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-rerun" disabled={busy || loading}
+                onClick={() => {
+                  if (window.confirm('重新生成会创建新的复盘版本，不会覆盖旧版本和旧人工确认结果。继续？')) generate(true)
+                }}><RefreshCw size={13} /> 重跑新版本</button>
+              <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-export-json" onClick={() => exportReview('json')}>
+                <Download size={13} /> 导出 JSON
+              </button>
+              <button type="button" className="btn btn-sm btn-ghost" data-testid="rv-export-md" onClick={() => exportReview('md')}>
+                <Download size={13} /> 导出 Markdown
+              </button>
+            </>
+          ) : null}
+        </div>
+      </div>
+
+      {error ? <div className="tw-banner tw-banner-err"><AlertTriangle size={14} /> {error} <button type="button" className="tw-link" onClick={() => setError('')}>关闭</button></div> : null}
+      {notice ? <div className="tw-banner tw-banner-ok" data-testid="rv-notice">{notice} <button type="button" className="tw-link" onClick={() => setNotice('')}>关闭</button></div> : null}
+      {loading ? <div className="tw-empty"><Loader2 size={16} className="spin" /> 正在加载答辩复盘…</div> : null}
+
+      {!review && !loading ? (
+        <div className="tw-empty">
+          该转写版本还没有答辩复盘。点击「生成答辩复盘」建立结构化问答、老师意见与 AI 建议；
+          未确认角色保持匿名，不会因为出现问号就认定为老师提问。
+        </div>
+      ) : null}
+
+      {review ? (
+        <>
+          <div className="rv-toolbar">
+            <label>复盘版本
+              <select data-testid="rv-version-select" value={review.review_run.review_run_id}
+                onChange={(e) => loadReview(e.target.value)}>
+                {(review.versions || []).map((v) => (
+                  <option key={v.review_run_id} value={v.review_run_id}>
+                    v{v.version_no} · {new Date((v.created_at || 0) * 1000).toLocaleString()} · {v.review_run_id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span className="tw-muted" data-testid="rv-disclaimer">{review.disclaimer}</span>
+          </div>
+          <div className="rv-summary">
+            <div><span>复盘版本</span><b>v{review.review_run.version_no}</b></div>
+            <div><span>老师问题</span><b>{review.questions.length}</b></div>
+            <div><span>老师明确要求</span><b>{review.teacher_opinions.length}</b></div>
+            <div><span>AI 推导建议（非原话）</span><b>{review.ai_suggestions.length}</b></div>
+            <div><span>待人工确认</span><b>{review.pending_items.length}</b></div>
+            <div><span>证据引用校验</span><b>{review.evidence_validation?.valid ? '通过' : '异常'}</b></div>
+          </div>
+
+          <div className="rv-audio-row">
+            <audio ref={audioRef} controls preload="metadata" data-testid="rv-audio"
+              src={review.audio?.audio_url || api.defenseAudioUrl(sessionId)}
+              onTimeUpdate={onTimeUpdate} onEnded={() => setPlayingKey('')} />
+            <span className="tw-timepos">{fmtMs(currentMs)}</span>
+          </div>
+
+          <section className="rv-section" data-testid="rv-questions-section">
+            <h4>一、老师提问与学生回答 <span className="tw-muted">（仅已人工确认的教师角色）</span></h4>
+            {!review.questions.length ? <p className="tw-muted">未识别到符合规则的已确认教师提问（不等于没有提问，待人工确认）。</p> : null}
+            {review.questions.map((q, i) => (
+              <div key={q.item_id} className="rv-qa-block" data-testid="rv-question-block">
+                <div className="rv-q-title">Q{i + 1} · {q.is_follow_up ? '追问' : '提问'}</div>
+                {renderItem(q)}
+                <div className="rv-answers">
+                  {(q.answers || []).length ? (q.answers || []).map((a) => (
+                    <div key={a.item_id} className="rv-answer-wrap" data-testid="rv-answer-wrap">
+                      <div className="rv-answer-label">学生回答 · {a.speaker_label}</div>
+                      {renderItem(a, (
+                        <div className="rv-reassign">
+                          <label>纠正对应问题：
+                            <select data-testid="rv-reassign-select" value={a.question_id || ''} disabled={busy}
+                              onChange={(e) => updateItem(a, { question_id: e.target.value }, '已纠正回答与问题的对应关系')}>
+                              {review.questions.map((qq, qi) => (
+                                <option key={qq.item_id} value={qq.item_id}>Q{qi + 1} · {qq.quote_text.slice(0, 28)}</option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                      ))}
+                    </div>
+                  )) : (
+                    <div className="rv-unanswered" data-testid="rv-unanswered">学生回答：未找到（待人工确认，不代表一定没有回答）</div>
+                  )}
+                </div>
+              </div>
+            ))}
+            {(review.answers || []).filter((a) => a.item_type === 'student_response' || a.item_type === 'student_statement').length ? (
+              <div className="rv-extra-answers">
+                <h5>其他学生回应 / 陈述</h5>
+                {(review.answers || []).filter((a) => a.item_type === 'student_response' || a.item_type === 'student_statement').map((a) => renderItem(a))}
+              </div>
+            ) : null}
+          </section>
+
+          <section className="rv-section" data-testid="rv-opinions-section">
+            <h4>二、老师明确修改要求 <span className="tw-muted">（老师原话证据，仅已确认教师角色）</span></h4>
+            {!review.teacher_opinions.length ? <p className="tw-muted" data-testid="rv-no-opinion">未识别到明确老师修改意见（待人工确认；系统不编造意见）。</p> : null}
+            {review.teacher_opinions.map((op) => renderItem(op))}
+          </section>
+
+          <section className="rv-section rv-ai-section" data-testid="rv-ai-section">
+            <h4>三、AI 推导建议 <span className="rv-ai-warning">（AI 生成，不是老师原话，不得作为老师引用）</span></h4>
+            {!review.ai_suggestions.length ? <p className="tw-muted">无可用 AI 推导建议（未编造）。</p> : null}
+            {review.ai_suggestions.map((ai) => renderItem(ai))}
+          </section>
+
+          <section className="rv-section" data-testid="rv-pending-section">
+            <h4>四、待人工确认事项 <span className="tw-muted">（未确认角色保持匿名）</span></h4>
+            {!review.pending_items.length ? <p className="tw-muted">无待确认事项。</p> : null}
+            {review.pending_items.map((p) => (
+              <div key={p.item_id} className="rv-pending-wrap" data-testid="rv-pending-card" data-subtype={p.metadata?.subtype || ''}>
+                <div className="rv-pending-subtype">{SUBTYPE_LABELS[p.metadata?.subtype] || p.metadata?.subtype || '待确认'}</div>
+                {renderItem(p)}
+              </div>
+            ))}
+          </section>
+
+          <details className="rv-evidence-index">
+            <summary>五、证据分段索引（{review.evidence_segments.length} 段 · 可回听原声）</summary>
+            <table>
+              <thead><tr><th>分段</th><th>时间轴</th><th>WAV</th><th>说话人 / 角色</th><th>文本（人工确认优先）</th><th>回听</th></tr></thead>
+              <tbody>
+                {review.evidence_segments.map((s) => (
+                  <tr key={s.segment_id}>
+                    <td><code>{s.segment_id}</code></td>
+                    <td>{fmtMs(s.start_ms)}–{fmtMs(s.end_ms)}</td>
+                    <td>{fmtMs(s.wav_start_ms)}–{fmtMs(s.wav_end_ms)}</td>
+                    <td>{s.speaker_label} · {s.role}({s.role_source})</td>
+                    <td>{s.text}</td>
+                    <td>
+                      <button type="button" className="rv-range-btn" data-testid="rv-index-play"
+                        onClick={() => playRange({ wav_start_ms: s.wav_start_ms, wav_end_ms: s.wav_end_ms, segment_id: s.segment_id }, `idx_${s.segment_id}`)}>
+                        <Play size={11} /> 回听
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </details>
+        </>
+      ) : null}
+    </section>
+  )
+}

@@ -1,12 +1,17 @@
-# 耳语提词 EarWhisper 后端依赖（Python 3.10）
+# 耳语提词 EarWhisper 后端依赖（Python 3.10+）
 # 安装：python -m pip install -r requirements.txt
 fastapi==0.138.0
 uvicorn==0.34.0
 websockets==16.1.1
 httpx==0.28.1
 pydantic==2.12.4
-numpy==1.26.4
+# numpy 1.26.x 无 Python 3.13 的 wheel（实测 3.13 需 2.x；3.10–3.12 仍解析到 1.26.x）
+numpy>=1.26.4,<3
 scipy==1.15.3
 onnxruntime==1.23.2
 sherpa-onnx==2.0.1
+# 拼音容错对齐（backend/aligner.py）与中文热词纠错（backend/hotwords.py）的必需依赖
+# 缺失时功能静默降级，启动日志与 /api/health 的 capabilities 字段会明确报告
+pypinyin==0.55.0
+jieba==0.42.1
 pytest==8.3.5

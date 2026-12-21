@@ -6,10 +6,13 @@ session_state / tick / asr / align / jump / whisper / whisper_cancel / resume / 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 import time
 import uuid
 from collections import deque
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import numpy as np
@@ -22,6 +25,7 @@ from .llm import Hint, LLMService
 from .script_model import ScriptModel, normalize_text
 from .semantic import SemanticMatcher
 from .speaker import SpeakerGate, SpeakerVerifier
+from .stall_policy import StallFeatures, StallPolicyEvaluator, stall_policy_info
 from .tts import TTSService
 
 SAMPLE_RATE = 16000
@@ -37,6 +41,78 @@ MAX_REPEATS_PER_CUE = 2
 MIN_WHISPER_REPEAT_GAP = 4.2
 _SPEECH_CHARS_PER_SEC = 4.5
 _REPEAT_AUDIO_GUARD = 0.8
+
+
+# Round 5.2：Barge-in 联合证据判定预设（可用环境变量 EARWHISPER_BARGE_POLICY 选择，
+# 仅影响播放窗口内的打断放行策略；不改变 VAD/回声阈值常量与 3 tick 机制本身）。
+# r51 = Round 5.1 行为（回滚/对照用）；joint_c1/c2/c3 = 开发集候选方案；
+# probe_no_barge = 仅诊断用，窗口内不放行（采集原始 ASR/VAD 轨迹）。
+BARGE_POLICY_PRESETS = {
+    "r51": {"mode": "legacy"},
+    "probe_no_barge": {"mode": "joint", "min_a_len": 99, "cont_thresh": 0.60,
+                       "fresh_s": 0.45, "stable_s": 0.06, "require_stable": True,
+                       "c_timeout_s": 0.0, "c_timeout_min_len": 99},
+    "joint_c1": {"mode": "joint", "min_a_len": 3, "cont_thresh": 0.60,
+                 "fresh_s": 0.45, "stable_s": 0.06, "require_stable": False,
+                 "c_timeout_s": 0.80, "c_timeout_min_len": 2},
+    "joint_c2": {"mode": "joint", "min_a_len": 4, "cont_thresh": 0.65,
+                 "fresh_s": 0.40, "stable_s": 0.10, "require_stable": True,
+                 "c_timeout_s": 1.20, "c_timeout_min_len": 3},
+    "joint_c3": {"mode": "joint", "min_a_len": 3, "cont_thresh": 0.65,
+                 "fresh_s": 0.45, "stable_s": 0.06, "require_stable": True,
+                 "c_timeout_s": 0.80, "c_timeout_min_len": 2},
+    # Round 5.3 候选原型（Round 5.3 决策后默认切为 r53_b_vad_confirm；其余需显式设环境变量启用）：
+    # A = 保留 C3 阈值与 3 tick，但 A 类证据一到立即做一次 barge 评估（不等下一个 100ms tick 相位）；
+    # B = VAD 快速候选 + 最终确认：持续 VAD 已累计 >=3 tick 时，首个 A/C 超时确认 tick 即可取消；
+    # C = 两阶段播放控制原型：在 B 基础上发送 barge_candidate / barge_candidate_cleared 事件，
+    #     由隔离的浏览器原型控制器执行暂停/恢复（正式 player.js 不改）。
+    "r53_a_partial": {"mode": "joint", "min_a_len": 3, "cont_thresh": 0.65,
+                      "fresh_s": 0.45, "stable_s": 0.06, "require_stable": True,
+                      "c_timeout_s": 0.80, "c_timeout_min_len": 2, "immediate_on_a": True},
+    "r53_b_vad_confirm": {"mode": "joint", "min_a_len": 3, "cont_thresh": 0.65,
+                          "fresh_s": 0.45, "stable_s": 0.06, "require_stable": True,
+                          "c_timeout_s": 0.80, "c_timeout_min_len": 2,
+                          "vad_confirm": True, "confirm_vad_ticks": 3},
+    "r53_c_two_stage": {"mode": "joint", "min_a_len": 3, "cont_thresh": 0.65,
+                        "fresh_s": 0.45, "stable_s": 0.06, "require_stable": True,
+                        "c_timeout_s": 0.80, "c_timeout_min_len": 2,
+                        "vad_confirm": True, "confirm_vad_ticks": 3,
+                        "two_stage": True, "candidate_ticks": 2, "candidate_hold_s": 1.0},
+}
+
+
+DEFAULT_BARGE_POLICY = "r53_b_vad_confirm"
+BARGE_POLICY_ENV = "EARWHISPER_BARGE_POLICY"
+
+
+def _resolve_barge_policy_name() -> tuple[str, str, Optional[str]]:
+    raw = (os.environ.get(BARGE_POLICY_ENV) or "").strip().lower()
+    if not raw:
+        return DEFAULT_BARGE_POLICY, "default", None
+    if raw in BARGE_POLICY_PRESETS:
+        return raw, "env", raw
+    return DEFAULT_BARGE_POLICY, "env_invalid_fallback", raw
+
+
+def barge_policy_info() -> dict:
+    """当前生效的 Barge-in 策略与来源（供启动日志与 /api/health 观测）。"""
+    name, source, raw = _resolve_barge_policy_name()
+    return {
+        "name": name,
+        "default": DEFAULT_BARGE_POLICY,
+        "source": source,
+        "requested_env": raw,
+        "env_var": BARGE_POLICY_ENV,
+    }
+
+
+def load_barge_policy() -> dict:
+    # 技术负责人 Round 5.3 决策：默认采用 r53_b_vad_confirm（VAD 连续候选 + A/C 最终确认）；
+    # 显式设置 EARWHISPER_BARGE_POLICY=joint_c3 或 r51 可回滚；未知值回退默认。
+    name, _source, _raw = _resolve_barge_policy_name()
+    out = dict(BARGE_POLICY_PRESETS[name])
+    out["name"] = name
+    return out
 
 
 def whisper_repeat_gap(threshold: float, whisper: Optional[dict] = None) -> float:
@@ -136,6 +212,22 @@ class CoachSession:
         )
         if config:
             self._merge_config(config)
+        # Round 8：默认 A = 现有固定阈值策略（不创建自适应评估器，保持原逻辑零改变）；
+        # B/C/D/E 仅通过 EARWHISPER_STALL_POLICY 显式开启，可随时回滚到 A。
+        self.stall_policy_info: dict = stall_policy_info()
+        self.stall_policy_name: str = self.stall_policy_info["name"]
+        self._stall_evaluator: Optional[StallPolicyEvaluator] = (
+            StallPolicyEvaluator(self.stall_policy_name, base_threshold=float(self.config["threshold"]))
+            if self.stall_policy_name != "A" else None
+        )
+        self._stall_last_decision: Optional[dict] = None
+        self._stall_timeline: deque[dict] = deque(maxlen=1200)
+        self._recent_progress: deque[tuple[float, int]] = deque(maxlen=60)
+        self._last_alignment_jump_at: Optional[float] = None
+        self._last_alignment_restart_at: Optional[float] = None
+        self._last_other_speaker_at: Optional[float] = None
+        self._last_recovery_at: Optional[float] = None
+        self._last_stall_visual_feedback: Optional[str] = None
         self._last_lookahead_key: Optional[tuple] = None
 
         self.events: deque[dict] = deque(maxlen=40)
@@ -204,6 +296,44 @@ class CoachSession:
         else:
             self.vad = SileroVAD(None, session=None)
 
+        # ---- Round 4：Defense Session / 统一时间轴 / 阶段 / 播放生命周期 / 回声 / Barge-in
+        self.defense_id: Optional[str] = None
+        self.defense_mgr = None                # backend.defense.DefenseSessionManager（app 注入）
+        # 默认 presentation：独立耳返模式（无 Defense Session）行为与历史版本一致；
+        # Defense 流程由 app 显式置为 preparation 再切 presentation（记录阶段历史）。
+        self.phase: str = "presentation"       # preparation / presentation / qa / feedback / finished
+        self.audio_offset_samples = 0          # 统一时间轴：已接收原始音频样本总数
+        self.play_state: dict = {"whisper_id": None, "state": "idle", "started_at": None,
+                                 "est_duration_ms": 0, "updated_at": None, "stale_events": 0}
+        self._echo_guard: dict = {"active": False, "text": "", "until": -1e9}
+        self._echo_suspect_count = 0
+        # Barge-in 与回声的联合判定证据：最近一帧识别文本及其"是否疑似回声"
+        self._recent_asr_text = ""
+        self._recent_asr_is_echo = True
+        self._recent_asr_at: Optional[float] = None
+        # Round 5.2 可观测性：仅在调试 WS 指令开启时逐帧记录（默认关闭，零业务影响）
+        self._barge_trace: deque[dict] = deque(maxlen=6000)
+        self._barge_trace_enabled: bool = False
+        self._barge_policy: dict = load_barge_policy()
+        self._barge_vad_ticks = 0
+        self._barge_first_vad_at: Optional[float] = None
+        self._play_vad_first_at: Optional[float] = None
+        # Round 5.3 候选 B/C 原型状态：持续 VAD 候选 tick / 两阶段暂停候选状态
+        self._vad_run_ticks: int = 0
+        self._vad_run_started_at: Optional[float] = None
+        self._two_stage_active: bool = False
+        self._two_stage_armed_at: Optional[float] = None
+        self._two_stage_holdoff: bool = False
+        self._last_barge_grade: str = ""
+        # Round 5.2 联合证据判定状态
+        self._c_vad_since: Optional[float] = None
+        self._asr_evidence_norm: str = ""
+        self._asr_evidence_since: Optional[float] = None
+        self._asr_evidence_count: int = 0
+        self._utt_start_offset = 0             # 当前句起点（样本偏移，供转写段定位）
+        self._audio_inflight = 0               # 实时处理在途帧计数（背压保护）
+        self._audio_inflight_max = 0           # 本会话观测到的背压在途峰值（仅统计观测）
+
     # ------------------------------------------------------------------ 配置
     def _merge_config(self, data: dict) -> None:
         cfg = self.config
@@ -240,6 +370,9 @@ class CoachSession:
                     self.speaker_gate.set_threshold(th)
             except (TypeError, ValueError):
                 pass
+        if getattr(self, "_stall_evaluator", None) is not None:
+            self._stall_evaluator.base_threshold = float(cfg["threshold"])
+            self._stall_evaluator.baseline.base_threshold = float(cfg["threshold"])
 
     async def set_config(self, data: dict) -> None:
         prev_voice = self.config.get("voice")
@@ -299,9 +432,28 @@ class CoachSession:
             pass
 
     # ------------------------------------------------------------------ 发送
+    def _capture_ws_event(self, payload: dict) -> None:
+        """Round 8.1 可选事件日志：环境变量显式开启时，把每条下行事件按统一时间轴
+        追加到 data/defense/<session_id>/ws_events.jsonl（默认关闭，零行为变化）。"""
+        if os.getenv("EARWHISPER_WS_EVENT_LOG", "0") in ("0", "", "false", "False"):
+            return
+        if not self.defense_id or self.defense_mgr is None:
+            return
+        try:
+            d = Path(self.defense_mgr.data_root) / "defense" / self.defense_id
+            d.mkdir(parents=True, exist_ok=True)
+            rec = {"wall_ms": int(time.time() * 1000),
+                   "audio_offset_ms": self._audio_offset_ms(),
+                   "payload": payload}
+            with open(d / "ws_events.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
     async def _emit(self, payload: dict) -> None:
         if self.closed:
             return
+        self._capture_ws_event(payload)
         try:
             await self._send(payload)
         except Exception:
@@ -321,6 +473,40 @@ class CoachSession:
 
     def _now(self) -> float:
         return asyncio.get_running_loop().time()
+
+    def _barge_trace_add(self, kind: str, **fields: Any) -> None:
+        if not self._barge_trace_enabled:
+            return
+        now = self._now()
+        rec: dict[str, Any] = {
+            "kind": kind,
+            "epoch_ms": round(time.time() * 1000, 1),
+            "mono": round(now, 4),
+            "play_state": self.play_state.get("state"),
+            "play_elapsed_ms": (round((now - self.play_state["started_at"]) * 1000, 1)
+                                if self.play_state.get("started_at") is not None else None),
+            "guard_active": bool(self._echo_guard_active(now)),
+            "guard_until": self._echo_guard.get("until"),
+            "recent_asr_text": self._recent_asr_text[:80],
+            "recent_asr_is_echo": bool(self._recent_asr_is_echo),
+            "recent_asr_age_ms": (round((now - self._recent_asr_at) * 1000, 1)
+                                  if self._recent_asr_at is not None else None),
+        }
+        rec.update(fields)
+        self._barge_trace.append(rec)
+
+    def _echo_overlap_metrics(self, text: str) -> dict:
+        """只读诊断：与当前回声守卫文本的重合度。"""
+        from .llm import longest_common_substring
+        n = normalize_text(text or "")
+        t = str(self._echo_guard.get("text") or "")
+        if not n or not t:
+            return {"overlap": 0.0, "containment": 0.0}
+        lcs = longest_common_substring(n, t)
+        return {
+            "overlap": round(lcs / max(len(n), len(t)), 3),
+            "containment": round(lcs / max(1, min(len(n), len(t))), 3),
+        }
 
     # ------------------------------------------------------------------ 生命周期
     async def start(self) -> None:
@@ -347,6 +533,31 @@ class CoachSession:
         self.cue_whisper_count = 0
         self.whispered_in_excursion = False
         self.trigger_count = 0
+        self._stall_last_decision = None
+        self._stall_timeline.clear()
+        self._recent_progress.clear()
+        self._last_alignment_jump_at = None
+        self._last_alignment_restart_at = None
+        self._last_other_speaker_at = None
+        self._last_recovery_at = None
+        self._last_stall_visual_feedback = None
+        if self._stall_evaluator is not None:
+            self._stall_evaluator.base_threshold = float(self.config["threshold"])
+            self._stall_evaluator.baseline.base_threshold = float(self.config["threshold"])
+            self._stall_evaluator.reset_personalization()
+        self.play_state = {"whisper_id": None, "state": "idle", "started_at": None,
+                           "est_duration_ms": 0, "updated_at": None, "stale_events": 0}
+        self._echo_guard = {"active": False, "text": "", "until": -1e9}
+        self._echo_suspect_count = 0
+        self._barge_vad_ticks = 0
+        self._barge_first_vad_at = None
+        self._play_vad_first_at = None
+        self._vad_run_ticks = 0
+        self._vad_run_started_at = None
+        self._two_stage_active = False
+        self._two_stage_armed_at = None
+        self._two_stage_holdoff = False
+        self._utt_start_offset = self._audio_offset_ms()
         self.aligner.reset(0)
         self.align_committed = ""
         if self.speaker_gate is not None:
@@ -446,6 +657,226 @@ class CoachSession:
             self._add_event("unhold", "恢复监听", "继续讲，耳语会在卡顿时出现")
         await self.send_state()
 
+    # ------------------------------------------------------------------ Round 4：阶段 / 播放生命周期 / 回声 / Barge-in
+    def _audio_offset_ms(self) -> int:
+        return self.audio_offset_samples // 16
+
+    def _defense_event(self, event_type: str, payload: Optional[dict] = None,
+                       source: str = "realtime") -> None:
+        """统一时间轴事件落库（有 defense 会话时才记录）。"""
+        if self.defense_mgr is None or not self.defense_id:
+            return
+        try:
+            self.defense_mgr.record_event(
+                self.defense_id, event_type, self._audio_offset_ms(), payload or {},
+                monotonic_ms=self._now() if self._has_loop() else None, source=source)
+        except Exception:
+            pass
+
+    def _defense_segment(self, raw_text: str) -> None:
+        if self.defense_mgr is None or not self.defense_id:
+            return
+        try:
+            self.defense_mgr.record_transcript_segment(
+                self.defense_id,
+                min(self._utt_start_offset, self._audio_offset_ms()) or None,
+                self._audio_offset_ms(), raw_text, "streaming")
+        except Exception:
+            pass
+
+    def attach_defense(self, session_id: str, manager) -> None:
+        """绑定 Defense Session（由 app 在 defense_session 消息时调用）。"""
+        self.defense_id = session_id
+        self.defense_mgr = manager
+        if manager is not None:
+            try:
+                manager.update_session(session_id, started_at=time.time(),
+                                       session_status="active")
+            except Exception:
+                pass
+        self._defense_event("session_attach", {"session_id": session_id})
+
+    async def set_phase(self, phase: str) -> None:
+        """答辩阶段切换（第一版手动切换）。qa/feedback 阶段：
+        录音与识别继续，但不再进入讲稿对齐/卡壳提示/语音跳段。"""
+        if phase not in ("preparation", "presentation", "qa", "feedback", "finished"):
+            return
+        if phase == self.phase:
+            return
+        prev = self.phase
+        self.phase = phase
+        # 切换即取消旧耳语与生成中提示；对齐上下文重置为稿本前缀（位置保留）
+        self._cancel_pending(emit=False)
+        self.partial = ""
+        self.align_committed = self.script.norm[: int(self.aligner.pos)]
+        self._reset_audio_pipeline(keep_pos=True)
+        if self.defense_mgr is not None and self.defense_id:
+            try:
+                self.defense_mgr.record_phase(self.defense_id, phase, self._audio_offset_ms())
+            except Exception:
+                pass
+        ev = self._add_event("phase", f"答辩阶段：{phase}", f"由 {prev} 切换为 {phase}")
+        await self._emit({"type": "phase", "phase": phase, "prev": prev,
+                          "audio_offset_ms": self._audio_offset_ms(), "event": ev})
+        await self.send_state()
+
+    async def on_play_event(self, kind: str, whisper_id: str) -> None:
+        """前端播放生命周期上报。过期 whisper_id 直接忽略（stale 防护）。"""
+        now = self._now()
+        ps = self.play_state
+        if ps.get("whisper_id") != whisper_id:
+            ps["stale_events"] = int(ps.get("stale_events", 0)) + 1
+            return
+        if kind not in ("play_started", "play_done", "play_cancelled", "play_error"):
+            return
+        ps["state"] = {
+            "play_started": "playing", "play_done": "completed",
+            "play_cancelled": "cancelled", "play_error": "error",
+        }[kind]
+        ps["updated_at"] = now
+        if kind == "play_started":
+            ps["started_at"] = now
+            self._play_vad_first_at = None
+            # 新一轮播放开始时丢弃上一轮/提示前的 ASR 证据，避免陈旧文本绕过回声保护
+            self._reset_asr_evidence()
+            self._echo_guard = {"active": True, "text": self._echo_guard.get("text", ""),
+                                "until": now + max(0.3, ps.get("est_duration_ms", 3000) / 1000) + 0.3}
+        else:
+            # 播放结束/取消/错误后保留 0.3s 残余回声尾巴
+            self._echo_guard = {"active": True, "text": self._echo_guard.get("text", ""),
+                                "until": now + 0.3}
+        self._barge_trace_add("play_event", event=kind, whisper_id=whisper_id,
+                              echo_guard_text=str(self._echo_guard.get("text", ""))[:80],
+                              echo_guard_until=self._echo_guard.get("until"),
+                              echo_suspect_count=int(self._echo_suspect_count))
+        self._defense_event(kind, {"whisper_id": whisper_id})
+        await self._emit({"type": "play_state", "state": ps["state"], "whisper_id": whisper_id,
+                          "audio_offset_ms": self._audio_offset_ms()})
+
+    def _echo_guard_active(self, now: float) -> bool:
+        g = self._echo_guard
+        return bool(g.get("active")) and now < float(g.get("until", -1e9))
+
+    def _echo_metrics(self, text: str) -> dict:
+        return self._echo_overlap_metrics(text)
+
+    def _evidence_kind(self, text: str, now: float) -> str:
+        """Round 5.2 证据三态：A=可确认用户讲话；B=疑似回声；C=证据不足。
+
+        仅基于当前播放窗口内的最近 ASR 文本、新鲜度、稳定性与回声文本相似度；
+        不读取测试场景名称，不依赖外部声学参考信号。
+        """
+        p = self._barge_policy
+        n = normalize_text(text or "")
+        if not n:
+            return "C"
+        if self._recent_asr_is_echo or self._barge_echo_suspect(text, now):
+            return "B"
+        if len(n) < int(p.get("min_a_len", 3)):
+            return "C"
+        ts = self._recent_asr_at
+        if ts is not None:
+            if (now - ts) > float(p.get("fresh_s", 0.45)):
+                return "C"
+            if p.get("require_stable"):
+                same_for = 0.0
+                if self._asr_evidence_since is not None:
+                    same_for = now - self._asr_evidence_since
+                if self._asr_evidence_count < 2 and same_for < float(p.get("stable_s", 0.06)):
+                    return "C"
+        return "A"
+
+    def _barge_allowed(self, now: float) -> bool:
+        """Barge-in 是否放行（R5.1 旧策略 / Round 5.2 联合证据策略）。
+
+        窗口外：纯 VAD 证据即可打断。
+        窗口内：A 类（新鲜、稳定、足够长且与当前耳语不同的 ASR 文本）放行；
+        B 类（疑似回声/提示复述）保护；C 类（短 partial/单字/不稳定/证据不足）
+        不放行，由 _tick 中的有界观察窗口处理超时。"""
+        p = self._barge_policy
+        if not self._echo_guard_active(now):
+            return True
+        txt = (self._recent_asr_text or "").strip()
+        if not txt:
+            return False
+        if p.get("mode") == "legacy":
+            return not self._recent_asr_is_echo
+        return self._evidence_kind(txt, now) == "A"
+
+    def _barge_echo_suspect(self, text: str, now: float) -> bool:
+        """Barge-in 证据层的疑似回声判定（仅用于播放中的打断放行决策）。
+
+        与对齐/恢复过滤用的 _echo_suspect() 分离：R5.1 的 overlap（除以 max）
+        对 4~8 字回声前缀几乎为 0，无法阻止早期 partial 误放行；这里改用包含度
+        （LCS / min(len)），在保留"用户按提示接话可恢复/对齐"核心循环的同时，
+        只收紧播放窗口内的打断证据。"""
+        g = self._echo_guard
+        if not g.get("active") or not g.get("text") or now >= float(g.get("until", -1e9)):
+            return False
+        from .llm import longest_common_substring
+        n = normalize_text(text)
+        t = str(g.get("text") or "")
+        if not n or not t:
+            return False
+        p = self._barge_policy
+        if p.get("mode") != "joint":
+            return self._echo_suspect(text, now)
+        lcs = longest_common_substring(n, t)
+        containment = lcs / max(1, min(len(n), len(t)))
+        return containment >= float(p.get("cont_thresh", 0.65))
+
+    def _echo_suspect(self, text: str, now: float) -> bool:
+        """文本层疑似回声判定（用于 ASR 抑制/对齐/恢复过滤，保持 R5.1 语义）：
+        窗口内且与正在播放的耳语文本接近完整重合（overlap≥0.75）。
+        仅用于实时决策（不进对齐/不触发 resume）；原始录音不受影响。"""
+        g = self._echo_guard
+        if not g.get("active") or not g.get("text") or now >= float(g.get("until", -1e9)):
+            return False
+        from .llm import longest_common_substring
+        n = normalize_text(text)
+        t = str(g.get("text") or "")
+        if len(n) < 4 or not t:
+            return False
+        overlap = longest_common_substring(n, t) / max(len(n), len(t))
+        return overlap >= 0.75
+
+    def _record_asr_evidence(self, text: str, now: float, stable: bool = False) -> None:
+        """记录最近 ASR 证据与稳定性（供 A/B/C 三态与新鲜度判定使用）。
+
+        与 _partial_stable_ready 的稳定性语义保持一致：单调增长（新文本是旧文本的前缀扩展）
+        立即可视为已确认；只有回退/改写才需要连续确认。避免 ASR 正常续写一个字时
+        恰好撞上 tick，把已经满足 A 类的证据瞬间打回 C 类并清零 VAD tick。"""
+        norm = normalize_text(text or "")
+        if not norm:
+            return
+        prev_norm = self._asr_evidence_norm
+        if norm == prev_norm:
+            self._asr_evidence_count += 1
+            if stable:
+                self._asr_evidence_count = max(self._asr_evidence_count, 2)
+        else:
+            monotonic_growth = bool(prev_norm) and norm.startswith(prev_norm)
+            self._asr_evidence_norm = norm
+            self._asr_evidence_since = now
+            self._asr_evidence_count = 2 if (stable or monotonic_growth) else 1
+        self._recent_asr_text = text
+        self._recent_asr_at = now
+
+    def _reset_asr_evidence(self) -> None:
+        self._recent_asr_text = ""
+        self._recent_asr_is_echo = True
+        self._recent_asr_at = None
+        self._c_vad_since = None
+        self._asr_evidence_norm = ""
+        self._asr_evidence_since = None
+        self._asr_evidence_count = 0
+        self._last_barge_grade = ""
+        self._vad_run_ticks = 0
+        self._vad_run_started_at = None
+        self._two_stage_active = False
+        self._two_stage_armed_at = None
+        self._two_stage_holdoff = False
+
     # ------------------------------------------------------------------ 手动控制
     async def seek_cue(self, cue_index: int, offset: int = 0, kind: str = "seek") -> None:
         res = self.aligner.seek_cue(int(cue_index), int(offset))
@@ -484,8 +915,11 @@ class CoachSession:
             self.excursion_start = now
             if kind == "skip":
                 self.stats["jump_count"] += 1
+                self._last_alignment_jump_at = now
             elif kind == "restart":
                 self.stats["restart_count"] += 1
+                self._last_alignment_restart_at = now
+            self._last_recovery_at = now
         if res.finished and self.started:
             self.finished = True
             self.paused = False
@@ -494,6 +928,8 @@ class CoachSession:
         elif self.started:
             self.finished = False
             self._schedule_lookahead(cue_index=res.cue_index, force=True)
+        # 手动跳转后同样重置已提交历史为稿本前缀，避免旧位置文本干扰对齐
+        self.align_committed = self.script.norm[: int(res.pos)]
         title = {
             "skip": "跳过这一段",
             "restart": "回到句首",
@@ -553,6 +989,7 @@ class CoachSession:
             buf = samples
         pos = 0
         voiced = False
+        prob_max = 0.0
         while len(buf) - pos >= VAD_FRAME:
             frame = buf[pos:pos + VAD_FRAME]
             pos += VAD_FRAME
@@ -560,6 +997,7 @@ class CoachSession:
                 prob, self._vad_state = self.vad.prob(frame, self._vad_state)
             except Exception:
                 prob = 1.0 if float(np.sqrt(np.mean(frame ** 2))) > 0.02 else 0.0
+            prob_max = max(prob_max, float(prob))
             self._vad_probs.append(prob)
             if prob >= settings.vad_threshold:
                 self.last_vad_activity = now
@@ -567,6 +1005,7 @@ class CoachSession:
         # VAD 帧是 512 样本（32ms）、音频块是 20ms；短块跨帧时用最近概率兜底判断有声
         if not voiced and self._vad_probs and self._vad_probs[-1] >= settings.vad_threshold:
             voiced = True
+            prob_max = max(prob_max, float(self._vad_probs[-1]))
         self._vad_buf = buf[pos:].copy() if pos < len(buf) else np.zeros(0, dtype=np.float32)
 
         # 2) 声纹门控：开局记录讲者声纹，之后非讲者声音不送入 ASR
@@ -608,16 +1047,19 @@ class CoachSession:
         return {
             "text": text, "endpoint": bool(endpoint), "accepted": accepted,
             "speaker_event": gate_event, "similarity": similarity,
-            "voiced": bool(voiced), "action": "pass",
+            "voiced": bool(voiced), "vad_prob": round(prob_max, 3), "action": "pass",
         }
 
     async def feed_audio(self, pcm: bytes) -> None:
-        if self.closed or not self.started or self.paused or self.finished:
-            return
-        if not pcm:
+        if self.closed or not pcm:
             return
         if len(pcm) % 2 == 1:
             pcm = pcm[:-1]
+        # 统一时间轴：无论暂停/阶段如何，收到的原始音频都计入样本偏移
+        # （录音旁路在 ws 层独立进行，此处只维护时间轴计数）。
+        self.audio_offset_samples += len(pcm) // 2
+        if not self.started or self.paused or self.finished:
+            return
         try:
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         except Exception:
@@ -628,9 +1070,24 @@ class CoachSession:
         if self._utt_started_at is None:
             self._utt_started_at = now
 
-        t0 = time.perf_counter()
-        res = await asyncio.to_thread(self._process_audio_sync, samples, now)
+        # 实时管线背压保护：在途处理积压过大时跳过本帧识别（避免事件循环
+        # 被洪泛音频压垮、WS 心跳饿死）。录音旁路在 ws 层独立进行，不受影响。
+        if self._audio_inflight > 24:
+            self.stats["realtime_skipped"] = int(self.stats.get("realtime_skipped", 0)) + 1
+            return
+
+        self._audio_inflight += 1
+        if self._audio_inflight > self._audio_inflight_max:
+            self._audio_inflight_max = self._audio_inflight
+        try:
+            t0 = time.perf_counter()
+            res = await asyncio.to_thread(self._process_audio_sync, samples, now)
+        finally:
+            self._audio_inflight -= 1
         dec_ms = int((time.perf_counter() - t0) * 1000)
+        if (res.get("voiced") and self.play_state.get("state") == "playing"
+                and self._play_vad_first_at is None):
+            self._play_vad_first_at = now
         self.stats["asr_ms"].append(dec_ms)
         if len(self.stats["asr_ms"]) > 200:
             self.stats["asr_ms"] = self.stats["asr_ms"][-200:]
@@ -655,6 +1112,7 @@ class CoachSession:
         if not accepted and res.get("voiced"):
             # 其他人的声音持续存在时，不要让卡顿计时误以为讲者安静下来而触发耳语
             self.last_substantive_voice_at = now
+            self._last_other_speaker_at = now
 
         if speaker_event == "enrolled":
             ev = self._add_event("speaker", "声纹已记录", "已悄悄记住你的声音，之后会自动忽略其他人的说话")
@@ -671,6 +1129,17 @@ class CoachSession:
             })
 
         await self._on_asr_update(res.get("text", ""), bool(res.get("endpoint")), now)
+        if self._barge_trace_enabled:
+            raw_text = res.get("text") or ""
+            ov = self._echo_overlap_metrics(raw_text)
+            self._barge_trace_add(
+                "frame", offset_ms=self._audio_offset_ms(), feed_mono=round(now, 4),
+                voiced=bool(res.get("voiced")), vad_prob=float(res.get("vad_prob", 0.0)),
+                raw_text=raw_text[:120], endpoint=bool(res.get("endpoint")), asr_ms=dec_ms,
+                norm_len=len(normalize_text(raw_text)), echo_overlap=ov["overlap"],
+                echo_containment=ov["containment"], partial=self.partial[:120],
+                echo_suspect_count=int(self._echo_suspect_count), barge_vad_ticks=int(self._barge_vad_ticks),
+            )
         if speaker_event in ("enrolled", "accepted", "window_ok"):
             self._speaker_snapshot = self._take_speaker_snapshot()
 
@@ -711,6 +1180,7 @@ class CoachSession:
         self._utt_audio = []
         self._utt_audio_len = 0
         self._utt_started_at = None
+        self._utt_start_offset = self._audio_offset_ms()
         self._pending_partial = ""
         self._pending_partial_count = 0
         self._last_applied_partial_norm = ""
@@ -747,6 +1217,7 @@ class CoachSession:
     async def _handle_speaker_rejected(self, similarity: Optional[float]) -> None:
         """检测到非讲者：丢弃这一小段并回滚到上一个已确认的讲者进度。"""
         self.stats["speaker_rejected"] = int(self.stats.get("speaker_rejected", 0)) + 1
+        self._last_other_speaker_at = self._now()
         snap = self._speaker_snapshot
         if snap is not None:
             self._restore_speaker_snapshot(snap)
@@ -810,22 +1281,64 @@ class CoachSession:
                 await self._handle_voice_command(cmd, final_text)
                 self._reset_utt_buffers(reset_stream=True)
                 return
-            self.align_committed = (self.align_committed + final_text)[-MAX_ALIGN_CHARS:]
+            # 会话历史隔离：仅陈述阶段把识别文本提交进"对齐计算上下文"；
+            # heard（原始 ASR 历史）与转写段在所有阶段都保留。
+            if self.phase == "presentation":
+                self.align_committed = (self.align_committed + final_text)[-MAX_ALIGN_CHARS:]
             self.heard.append(final_text)
             if len(self.heard) > 30:
                 self.heard = self.heard[-30:]
             self.stats["asr_chars"] += len(normalize_text(final_text))
+            self._defense_segment(final_text)
             await self._emit({
                 "type": "asr",
                 "heard": self._heard_text(),
                 "partial": "",
                 "final": final_text,
+                "audio_offset_ms": self._audio_offset_ms(),
             })
         self._reset_utt_buffers(reset_stream=True)
 
     async def _on_asr_update(self, text: str, endpoint: bool, now: float) -> None:
         raw_text = (text or "").strip()
         text, _fixed = self._apply_hotwords(raw_text)
+
+        # 记录最近识别证据（Barge-in 与回声联合判定使用）
+        if text:
+            self._record_asr_evidence(text, now, stable=bool(endpoint))
+        self._recent_asr_is_echo = bool(self._echo_guard_active(now) and self._echo_suspect(text, now))
+        _grade = self._evidence_kind(text, now) if (text and self._echo_guard_active(now)) else "C"
+        _prev_grade = self._last_barge_grade
+        self._last_barge_grade = _grade
+        stable_ready: Optional[bool] = None
+        if self._barge_trace_enabled:
+            ov = self._echo_overlap_metrics(text)
+            self._barge_trace_add(
+                "asr_update", raw_text=raw_text[:120], text=text[:120], endpoint=bool(endpoint),
+                norm_len=len(normalize_text(text)), echo_suspect=bool(self._echo_suspect(text, now)),
+                echo_overlap=ov["overlap"], echo_containment=ov["containment"],
+                recent_asr_is_echo=bool(self._recent_asr_is_echo),
+                evidence_kind=_grade, policy=self._barge_policy.get("name"),
+                echo_suspect_count=int(self._echo_suspect_count),
+            )
+
+        # Round 5.3 候选 A 原型：A 类证据首次到达时立即评估一次，避免等下一个 100ms tick 相位；
+        # 仍保留 3 tick 要求，不改变阈值、不把单字/两字幻觉放为 A。
+        if (self._barge_policy.get("immediate_on_a") and _grade == "A" and _prev_grade != "A"
+                and self.play_state.get("state") == "playing"
+                and self._echo_guard_active(now) and self._vad_active(now)):
+            await self._barge_step(now)
+
+        # 疑似回声（播放窗口内与耳语文本高度重合）：不进对齐/指令/恢复判定，
+        # 不推进进度、不触发 resume。原始录音在 ws 层旁路，完全不受影响。
+        if self._recent_asr_is_echo:
+            self._echo_suspect_count += 1
+            self._defense_event("echo_suspect", {
+                "text": text[:40], "whisper_id": self.play_state.get("whisper_id")})
+            if endpoint:
+                self._reset_utt_buffers(reset_stream=True)
+            return
+
         changed = text != self.partial
 
         if changed and text:
@@ -836,17 +1349,31 @@ class CoachSession:
 
         if changed:
             if text:
-                if self._partial_stable_ready(text, endpoint):
+                stable_ready = self._partial_stable_ready(text, endpoint)
+                if stable_ready:
+                    if not self.partial:
+                        self._utt_start_offset = self._audio_offset_ms()
                     self.partial = text
                     self._last_applied_partial_norm = normalize_text(text)
                     self._pending_partial = ""
                     self._pending_partial_count = 0
                     if is_substantive(text):
                         self.last_substantive_voice_at = now
-                    await self._apply_alignment(self.align_committed + self.partial, "asr")
+                    # 仅陈述阶段进入讲稿对齐；问答/点评阶段的识别只用于记录，
+                    # 不推进讲稿位置、不触发跳段（老师发言不得污染对齐上下文）
+                    if self.phase == "presentation":
+                        await self._apply_alignment(self.align_committed + self.partial, "asr")
             else:
                 self.partial = ""
             # 空结果：不推进，也不重置任何计时
+
+        if self._barge_trace_enabled:
+            self._barge_trace_add(
+                "asr_update_result", text=text[:120], endpoint=bool(endpoint),
+                changed=bool(changed), stable_ready=stable_ready, partial=self.partial[:120],
+                pending_partial=self._pending_partial[:80],
+                pending_partial_count=int(self._pending_partial_count),
+            )
 
         if endpoint:
             # 先把当前端点的完整识别结果复核、提交，再重置流
@@ -861,27 +1388,39 @@ class CoachSession:
         text = (text or "").strip()
         if not text:
             return
+        # 与真实 ASR 路径对称：疑似回声不进入对齐；非陈述阶段只记录不对齐
+        self._record_asr_evidence(text, now, stable=bool(final))
+        self._recent_asr_is_echo = bool(self._echo_guard_active(now) and self._echo_suspect(text, now))
+        if self._recent_asr_is_echo:
+            self._echo_suspect_count += 1
+            self._defense_event("echo_suspect", {
+                "text": text[:40], "whisper_id": self.play_state.get("whisper_id")})
+            return
         cmd = detect_voice_command(text)
         if cmd:
             await self._handle_voice_command(cmd, text)
             return
         if final:
             self.partial = ""
-            self.align_committed = (self.align_committed + text)[-MAX_ALIGN_CHARS:]
+            if self.phase == "presentation":
+                self.align_committed = (self.align_committed + text)[-MAX_ALIGN_CHARS:]
             self.heard.append(text)
             if len(self.heard) > 30:
                 self.heard = self.heard[-30:]
             self.stats["asr_chars"] += len(normalize_text(text))
             if is_substantive(text):
                 self.last_substantive_voice_at = now
+            self._defense_segment(text)
             await self._emit({"type": "asr", "heard": self._heard_text(), "partial": "", "final": text})
-            await self._apply_alignment(self.align_committed, "sim")
+            if self.phase == "presentation":
+                await self._apply_alignment(self.align_committed, "sim")
         else:
             self.partial = text
             if is_substantive(text):
                 self.last_substantive_voice_at = now
             await self._emit({"type": "asr", "heard": self._heard_text(), "partial": self.partial})
-            await self._apply_alignment(self.align_committed + self.partial, "sim")
+            if self.phase == "presentation":
+                await self._apply_alignment(self.align_committed + self.partial, "sim")
         self.last_substantive_voice_at = now
 
     def sim_settle(self) -> None:
@@ -1009,6 +1548,7 @@ class CoachSession:
         prev_progress_at = self.last_progress_at
         had_pending = self.whisper_pending
         had_whisper = self.whispered_in_excursion
+        pause_duration = (now - prev_progress_at) if prev_progress_at > 0 else 0.0
 
         # 手动停顿期间再次开口 → 自动解除 hold
         auto_unhold = self.holding
@@ -1029,6 +1569,9 @@ class CoachSession:
                 f"停顿 {total_stall_ms / 1000:.1f} 秒后接上，提词用了 {inferred_resume_ms / 1000:.1f} 秒",
                 cue_index=res.cue_index,
             )
+            self._defense_event("resume", {"resumed_after_ms": inferred_resume_ms,
+                                           "total_stall_ms": total_stall_ms,
+                                           "cue": res.cue_index})
             await self._emit({
                 "type": "resume",
                 "had_whisper": True,
@@ -1070,9 +1613,35 @@ class CoachSession:
         if res.jump == "skip":
             self.stats["jump_count"] += 1
             auto_event = self._add_event("skip", "自动跳稿 · 已重新对齐", f"跟到了第 {res.cue_index + 1} 句")
+            self._defense_event("align_skip", {"cue": res.cue_index, "pos": res.pos,
+                                               "confidence": res.confidence})
         elif res.jump == "restart":
             self.stats["restart_count"] += 1
             auto_event = self._add_event("restart", "识别到重讲 · 已回到句首", f"第 {res.cue_index + 1} 句")
+            self._defense_event("align_restart", {"cue": res.cue_index, "pos": res.pos})
+
+        if res.jump in ("skip", "restart"):
+            # 位置跳变后把已提交历史重置为稿本前缀：旧位置的识别文本
+            # （含重讲造成的重复片段）不再参与后续对齐，避免光标在
+            # 新旧位置之间反复振荡（重讲 → 前进 → 重讲 → 前进）。
+            self.align_committed = self.script.norm[: int(res.pos)]
+
+        if self._stall_evaluator is not None:
+            # 只在“自然停顿后正常恢复”时采集个人基线：真正卡壳（已提示）或跳段/重讲不进入基线；
+            # 单次异常停顿由 PersonalPauseBaseline winsorize 保护，且基线只属于当前会话/演讲者。
+            if (not had_whisper and not had_pending and prev_progress_at > 0 and res.delta > 0
+                    and res.jump not in ("skip", "restart") and 0.15 <= pause_duration <= 5.0):
+                self._stall_evaluator.observe_natural_pause(pause_duration)
+            if res.delta > 0:
+                self._recent_progress.append((now, int(res.delta)))
+                self._last_recovery_at = now
+            if had_whisper or had_pending:
+                self._last_recovery_at = now
+            if res.jump == "skip":
+                self._last_alignment_jump_at = now
+            elif res.jump == "restart":
+                self._last_alignment_restart_at = now
+            self._stall_last_decision = None
 
         self.last_progress_at = now
         self.excursion_start = now
@@ -1109,6 +1678,57 @@ class CoachSession:
             await self.send_state()
 
     # ------------------------------------------------------------------ 卡顿检测与耳语
+    def _recent_speech_rate(self, now: float) -> tuple[float, int]:
+        """最近 12 秒有效讲稿推进语速（字/秒）；不足以估计时返回 0。"""
+        recent = [(t, c) for t, c in self._recent_progress if (now - t) <= 12.0 and c > 0]
+        if not recent:
+            return 0.0, 0
+        chars = sum(c for _, c in recent)
+        if len(recent) == 1:
+            return round(min(12.0, chars / 1.0), 3), int(chars)
+        span = max(1.0, recent[-1][0] - recent[0][0])
+        return round(min(12.0, chars / span), 3), int(chars)
+
+    def _build_stall_features(self, now: float, no_prog: float, vad_active: bool) -> StallFeatures:
+        pos = int(self.aligner.pos)
+        cue_index = self.script.cue_index_at(pos)
+        cue_progress = float(self.script.cue_progress_at(pos))
+        remaining = self.script.remaining_text(cue_index, pos)
+        at_cue_end = bool(cue_progress >= 0.86 or len(normalize_text(remaining)) <= 3)
+        last_result = getattr(self.aligner, "last_result", None)
+        align_conf = float(getattr(last_result, "confidence", 0.0) or 0.0) if last_result is not None else 1.0
+        rate, recent_chars = self._recent_speech_rate(now)
+        if rate <= 0.0:
+            rate = 4.5
+        quiet_for = now - self.last_substantive_voice_at
+        base = self._stall_evaluator.baseline.stats() if self._stall_evaluator is not None else {}
+        return StallFeatures(
+            now=now,
+            no_prog=no_prog,
+            base_threshold=float(self.config["threshold"]),
+            vad_active=bool(vad_active),
+            quiet_for=quiet_for,
+            at_cue_end=at_cue_end,
+            cue_progress=cue_progress,
+            align_confidence=align_conf,
+            recent_speech_rate=rate,
+            recent_chars=recent_chars,
+            last_jump_age=(now - self._last_alignment_jump_at) if self._last_alignment_jump_at is not None else None,
+            last_restart_age=(now - self._last_alignment_restart_at) if self._last_alignment_restart_at is not None else None,
+            last_whisper_age=(now - self.last_whisper_time) if self.last_whisper_time is not None else None,
+            whispered_in_excursion=bool(self.whispered_in_excursion),
+            whisper_count_in_excursion=int(self.cue_whisper_count),
+            repeat_limit=int(self.config.get("repeat_limit", MAX_REPEATS_PER_CUE)),
+            other_speaker_active=bool(
+                self._last_other_speaker_at is not None and (now - self._last_other_speaker_at) < 0.8
+            ),
+            speech_active_no_progress=bool(vad_active and quiet_for < 1.0 and no_prog >= 1.0),
+            last_recovery_age=(now - self._last_recovery_at) if self._last_recovery_at is not None else None,
+            baseline_median=base.get("median"),
+            baseline_samples=int(base.get("count") or 0),
+            recent_asr_chars=int(self.stats.get("asr_chars", 0)),
+        )
+
     def _compute_status(self, now: float, no_prog: float, vad_active: bool) -> str:
         if not self.started:
             return "idle"
@@ -1131,8 +1751,10 @@ class CoachSession:
             return "speaking"
         return "tracking"
 
-    def _schedule_whisper(self, now: float, no_prog: float) -> None:
-        threshold = float(self.config["threshold"])
+    def _schedule_whisper(self, now: float, no_prog: float, *,
+                          threshold_override: Optional[float] = None,
+                          stall_decision: Optional[dict] = None) -> None:
+        threshold = float(threshold_override if threshold_override is not None else self.config["threshold"])
         cue_index = self.script.cue_index_at(self.aligner.pos)
         anchor_pos = self.aligner.pos
         anchor_progress_t = self.last_progress_at
@@ -1159,6 +1781,7 @@ class CoachSession:
             triggered_wall=trig,
             due_at=due_at,
             is_repeat=is_repeat,
+            stall_decision=stall_decision,
         ))
 
     def _resolve_target_local(self, trigger_cue: int, anchor_pos: int) -> tuple[int, str]:
@@ -1180,7 +1803,8 @@ class CoachSession:
                                 threshold_at_trigger: float, trigger_cue: int,
                                 triggered_at: float, triggered_wall: int,
                                 due_at: Optional[float] = None,
-                                is_repeat: bool = False) -> None:
+                                is_repeat: bool = False,
+                                stall_decision: Optional[dict] = None) -> None:
         t0 = time.perf_counter()
         cfg = dict(self.config)
         voice = cfg["voice"]
@@ -1337,7 +1961,28 @@ class CoachSession:
             "triggered_at_mono": triggered_at,
             "anchor_pos": anchor_pos,
             "is_repeat": bool(is_repeat),
+            "audio_offset_ms": self._audio_offset_ms(),
         }
+        if stall_decision:
+            whisper["stall_policy"] = self.stall_policy_name
+            whisper["stall_reasons"] = list(stall_decision.get("reasons") or [])
+            whisper["stall_decision"] = stall_decision
+
+        # 播放生命周期：queued（前端收到事件后上报 play_started 转为 playing）
+        est_ms = max(600, int(len(normalize_text(hint.text)) / _SPEECH_CHARS_PER_SEC * 1000) + 300)
+        self.play_state = {"whisper_id": whisper["id"], "state": "queued",
+                           "started_at": None, "est_duration_ms": est_ms,
+                           "updated_at": now, "stale_events": 0}
+        self._echo_guard = {"active": True, "text": normalize_text(hint.text),
+                            "until": now + est_ms / 1000 + 1.0}
+        # 新耳语开始：提示发出前的 ASR 文本不属于本轮播放窗口，清空陈旧证据
+        self._reset_asr_evidence()
+        self._echo_suspect_count = 0
+        self._barge_trace_add("whisper_emitted", whisper_id=whisper["id"], text=whisper["text"][:120],
+                              echo_guard_until=self._echo_guard.get("until"),
+                              est_duration_ms=est_ms)
+        self._defense_event("whisper", {"whisper_id": whisper["id"], "cue": whisper["cue_index"],
+                                        "text": whisper["text"][:60]})
 
         self.whisper_pending = False
         self.last_whisper = whisper
@@ -1419,11 +2064,190 @@ class CoachSession:
         final_text = self.partial.strip()
         await self._finalize_utterance(final_text)
 
+    async def _emit_two_stage_clear(self, reason: str, now: float) -> None:
+        armed = self._two_stage_armed_at
+        held_ms = round((now - armed) * 1000, 1) if armed is not None else None
+        self._two_stage_active = False
+        self._two_stage_armed_at = None
+        self._barge_trace_add("two_stage_cleared", reason=reason, held_ms=held_ms,
+                              grade=self._last_barge_grade, vad_run_ticks=int(self._vad_run_ticks))
+        await self._emit({"type": "barge_candidate_cleared", "reason": reason,
+                          "whisper_id": self.play_state.get("whisper_id"),
+                          "epoch_ms": round(time.time() * 1000, 1), "held_ms": held_ms})
+
+    async def _two_stage_step(self, now: float, vad_active: bool, playing: bool,
+                              guard_now: bool, grade: str, final_confirmed: bool) -> None:
+        """Round 5.3 候选 C 隔离原型：只发事件，不直接改正式播放器行为。
+        候选 = 持续 VAD 达到 candidate_ticks 且当前证据非 B（非疑似回声）且有最近 ASR 文本；
+        若证据转为 B（回声）、VAD 结束、播放结束或候选超时，发 cleared 让前端恢复；最终取消仍由
+        A 类新鲜非回声文本或 C 类有界超时确认（与候选 B 相同的安全最终门）。"""
+        p = self._barge_policy
+        if not playing or not guard_now:
+            if self._two_stage_active:
+                await self._emit_two_stage_clear("play_inactive" if not playing else "guard_end", now)
+            self._two_stage_holdoff = False
+            return
+        if not vad_active:
+            if self._two_stage_active:
+                await self._emit_two_stage_clear("vad_inactive", now)
+            self._two_stage_holdoff = False
+            return
+        if self._two_stage_active:
+            held = now - (self._two_stage_armed_at if self._two_stage_armed_at is not None else now)
+            if grade == "B":
+                await self._emit_two_stage_clear("echo_B", now)
+            elif held >= float(p.get("candidate_hold_s", 1.0)):
+                await self._emit_two_stage_clear("timeout", now)
+                self._two_stage_holdoff = True
+            elif final_confirmed:
+                # 已获最终确认：不恢复；随后本 tick 会发 whisper_cancel 让播放器 stop()
+                self._two_stage_active = False
+                self._two_stage_armed_at = None
+            return
+        recent = (self._recent_asr_text or "").strip()
+        candidate_ok = (
+            not self._two_stage_holdoff
+            and grade != "B"
+            and bool(recent)
+            and self._vad_run_ticks >= int(p.get("candidate_ticks", 2))
+        )
+        if candidate_ok:
+            self._two_stage_active = True
+            self._two_stage_armed_at = now
+            self._barge_trace_add("two_stage_candidate", grade=grade,
+                                  vad_run_ticks=int(self._vad_run_ticks), recent_asr_text=recent[:80])
+            await self._emit({"type": "barge_candidate", "action": "pause",
+                              "whisper_id": self.play_state.get("whisper_id"),
+                              "epoch_ms": round(time.time() * 1000, 1),
+                              "vad_run_ticks": int(self._vad_run_ticks),
+                              "evidence_kind": grade})
+
+    async def _barge_step(self, now: float) -> None:
+        """Barge-in 判定（由 _tick 调用；候选 A 会在 A 类证据首次到达时额外调用一次）。"""
+        vad_active = self._vad_active(now) if (self.started and not self.paused and not self.finished) else False
+        _playing = self.play_state.get("state") == "playing"
+        _guard_now = self._echo_guard_active(now)
+        _policy = self._barge_policy
+        _joint = _policy.get("mode") == "joint"
+        _vad_confirm = bool(_policy.get("vad_confirm"))
+        _two_stage = bool(_policy.get("two_stage"))
+        _grade = self._evidence_kind(self._recent_asr_text, now) if (_playing and _guard_now) else "A"
+        _c_elapsed = 0.0
+        _c_eligible = False
+        _c_timeout_ok = False
+        if _joint and vad_active and _playing and _guard_now and _grade == "C":
+            if self._c_vad_since is None:
+                self._c_vad_since = now
+            _nlen = len(normalize_text(self._recent_asr_text or ""))
+            _c_eligible = bool(self._recent_asr_text.strip()) and self._recent_asr_at is not None and _nlen >= int(_policy.get("c_timeout_min_len", 2))
+            _c_elapsed = max(0.0, now - self._c_vad_since)
+            if _c_eligible and float(_policy.get("c_timeout_s", 0.0)) > 0 and _c_elapsed >= float(_policy.get("c_timeout_s", 0.0)):
+                _c_timeout_ok = True
+        elif _joint:
+            self._c_vad_since = None
+        # Round 5.3 候选 B/C：持续 VAD 候选只提供“去抖已满足”的计数；最终取消仍必须 A 类或 C 超时确认
+        if _joint and vad_active and _playing and _guard_now:
+            if self._vad_run_ticks == 0:
+                self._vad_run_started_at = now
+            self._vad_run_ticks += 1
+        elif _joint:
+            self._vad_run_ticks = 0
+            self._vad_run_started_at = None
+        _confirm_vad_ticks = max(1, int(_policy.get("confirm_vad_ticks", 3)))
+        if _joint:
+            if _vad_confirm:
+                _final_ok = (not _guard_now) or _grade == "A" or _c_timeout_ok
+                _vad_ready = (not _guard_now) or self._vad_run_ticks >= _confirm_vad_ticks
+                allowed_now = bool(vad_active and _playing and _final_ok and _vad_ready)
+            else:
+                allowed_now = bool(vad_active and _playing and ((not _guard_now) or _grade == "A" or _c_timeout_ok))
+        else:
+            allowed_now = bool(vad_active and _playing and self._barge_allowed(now))
+        if _two_stage:
+            await self._two_stage_step(now, vad_active, _playing, _guard_now, _grade, allowed_now)
+        if allowed_now:
+            if self._barge_first_vad_at is None:
+                self._barge_first_vad_at = now
+            if _vad_confirm:
+                self._barge_vad_ticks = max(self._barge_vad_ticks + 1, 3)
+            else:
+                self._barge_vad_ticks += 1
+        else:
+            self._barge_vad_ticks = 0
+            self._barge_first_vad_at = None
+        if (self._barge_trace_enabled
+                and (self.play_state.get("state") in ("playing", "stopping")
+                     or self._echo_guard_active(now) or self._barge_vad_ticks > 0 or vad_active)):
+            self._barge_trace_add(
+                "tick", vad_active=bool(vad_active), barge_allowed=allowed_now,
+                barge_vad_ticks=int(self._barge_vad_ticks),
+                vad_run_ticks=int(self._vad_run_ticks),
+                vad_confirm=bool(_vad_confirm),
+                last_vad_age_ms=round((now - self.last_vad_activity) * 1000, 1),
+                barge_first_vad_at=self._barge_first_vad_at,
+                evidence_kind=_grade, c_elapsed_ms=round(_c_elapsed * 1000, 1),
+                c_timeout_eligible=bool(_c_eligible), c_timeout_ok=bool(_c_timeout_ok),
+                policy=_policy.get("name"),
+                echo_suspect_count=int(self._echo_suspect_count),
+                two_stage_active=bool(self._two_stage_active),
+            )
+        if self._barge_vad_ticks >= 3:
+            self._barge_vad_ticks = 0
+            first_vad_at = self._barge_first_vad_at or now
+            barge_ms = int((now - first_vad_at) * 1000)
+            self.stats["barge_ms"] = barge_ms
+            first_voiced_at = self._play_vad_first_at
+            self._barge_first_vad_at = None
+            wall_offset = time.time() - now
+            if _vad_confirm:
+                _via = ("outside_guard" if not _guard_now else
+                        ("vad_confirm_c_timeout" if _c_timeout_ok else "vad_confirm_a"))
+            else:
+                _via = ("legacy" if not _joint else
+                        ("c_timeout" if _c_timeout_ok else
+                         ("asr_A" if _guard_now and _grade == "A" else "outside_guard")))
+            server_timing = {
+                "first_vad_active_epoch_ms": round((first_voiced_at + wall_offset) * 1000, 1) if first_voiced_at is not None else None,
+                "barge_condition_met_epoch_ms": round((first_vad_at + wall_offset) * 1000, 1),
+                "cancel_emitted_epoch_ms": round(time.time() * 1000, 1),
+                "barge_ms": barge_ms,
+                "vad_ticks_required": 3,
+                "echo_guard_active_at_cancel": self._echo_guard_active(now),
+                "echo_guard_text": str(self._echo_guard.get("text", ""))[:80],
+                "recent_asr_text_at_cancel": self._recent_asr_text[:80],
+                "recent_asr_is_echo_at_cancel": bool(self._recent_asr_is_echo),
+                "echo_suspect_count": int(self._echo_suspect_count),
+                "policy": _policy.get("name"),
+                "evidence_kind_at_cancel": _grade,
+                "barge_via": _via,
+                "c_elapsed_ms_at_cancel": round(_c_elapsed * 1000, 1),
+                "vad_confirm": bool(_vad_confirm),
+                "vad_run_ticks_at_cancel": int(self._vad_run_ticks),
+                "vad_run_started_epoch_ms": round((self._vad_run_started_at + wall_offset) * 1000, 1) if self._vad_run_started_at is not None else None,
+                "two_stage_active_at_cancel": bool(self._two_stage_active),
+            }
+            self._barge_trace_add("barge_cancel", barge_ms=barge_ms,
+                                  first_vad_at=first_vad_at, server_timing=server_timing,
+                                  audio_offset_ms=self._audio_offset_ms())
+            # 进入 stopping：阻止重复取消；等待前端上报 play_cancelled/done
+            if self.play_state.get("state") == "playing":
+                self.play_state["state"] = "stopping"
+            self._two_stage_active = False
+            self._two_stage_armed_at = None
+            self._defense_event("barge_in", {"barge_ms": barge_ms})
+            await self._emit({"type": "whisper_cancel", "reason": "barge",
+                              "barge_ms": barge_ms,
+                              "server_timing": server_timing,
+                              "audio_offset_ms": self._audio_offset_ms()})
+
     async def _tick(self) -> None:
         now = self._now()
         if self.started and not self.paused and not self.finished:
             await self._finalize_if_quiet(now)
         vad_active = self._vad_active(now) if (self.started and not self.paused and not self.finished) else False
+
+        await self._barge_step(now)
+
         if self.started and not self.paused and not self.finished:
             no_prog = max(0.0, now - self.last_progress_at)
             quiet_for = now - self.last_substantive_voice_at
@@ -1435,9 +2259,34 @@ class CoachSession:
                 and self.started
                 and not self.paused
                 and not self.finished
+                and self.phase == "presentation"
                 and self.aligner.pos < self.script.total_chars
             )
-            if can_trigger and no_prog >= threshold:
+            if self._stall_evaluator is not None:
+                if can_trigger:
+                    decision = self._stall_evaluator.evaluate(self._build_stall_features(now, no_prog, vad_active))
+                    dec_dict = decision.to_dict()
+                    self._stall_last_decision = dec_dict
+                    self._stall_timeline.append({
+                        "t": round(now, 3), "no_prog": round(no_prog, 3), "action": decision.action,
+                        "should_trigger": decision.should_trigger,
+                        "effective_threshold": decision.effective_threshold,
+                        "reasons": list(decision.reasons),
+                        "visual_feedback": decision.visual_feedback,
+                    })
+                    if decision.should_trigger:
+                        self._schedule_whisper(
+                            now, no_prog, threshold_override=decision.effective_threshold,
+                            stall_decision=dec_dict,
+                        )
+                else:
+                    self._stall_last_decision = {
+                        "policy": self.stall_policy_name, "action": "idle", "should_trigger": False,
+                        "effective_threshold": float(self.config["threshold"]),
+                        "score": 0.0, "reasons": ["can_trigger_false"], "warnings": [],
+                        "visual_feedback": None, "diagnostics": {},
+                    }
+            elif can_trigger and no_prog >= threshold:
                 cue_index = self.script.cue_index_at(self.aligner.pos)
                 repeat_ok = True
                 # 同一轮停顿里，提示的可能是“下一句”（和当前所在句不同），
@@ -1468,7 +2317,7 @@ class CoachSession:
         status = self._compute_status(now, no_prog, vad_active)
         elapsed = (now - self.started_at) if (self.started and self.started_at is not None) else 0.0
         hold_seconds = (now - self.hold_started_at) if (self.holding and self.hold_started_at is not None) else 0.0
-        await self._emit({
+        tick_msg = {
             "type": "tick",
             "t": round(now, 3),
             "stall_seconds": round(no_prog, 2),
@@ -1479,7 +2328,13 @@ class CoachSession:
             "elapsed_seconds": round(elapsed, 1),
             "hold_seconds": round(hold_seconds, 1),
             "ready_for_prompt": bool(self.whispered_in_excursion),
-        })
+        }
+        if self._stall_evaluator is not None:
+            tick_msg["stall_policy"] = self.stall_policy_name
+            tick_msg["stall_decision"] = self._stall_last_decision
+            if self._stall_last_decision and self._stall_last_decision.get("visual_feedback"):
+                tick_msg["visual_feedback"] = self._stall_last_decision.get("visual_feedback")
+        await self._emit(tick_msg)
 
     # ------------------------------------------------------------------ 快照
     def _heard_text(self) -> str:
@@ -1517,6 +2372,9 @@ class CoachSession:
             "total_stalled_seconds": round(st["total_stalled_seconds"], 1),
             "last_asr_ms": st["asr_ms"][-1] if st["asr_ms"] else None,
             "avg_asr_ms": avg(st["asr_ms"]),
+            "max_asr_ms": max(st["asr_ms"]) if st["asr_ms"] else None,
+            "realtime_skipped": int(st.get("realtime_skipped", 0)),
+            "audio_inflight_max": int(getattr(self, "_audio_inflight_max", 0)),
             "hotword_fixes": int(st.get("hotword_fixes", 0)),
             "semantic_jumps": int(st.get("semantic_jumps", 0)),
             "speaker_rejected": int(st.get("speaker_rejected", 0)),
@@ -1569,6 +2427,12 @@ class CoachSession:
                 "tts": {"available": self.tts.available, "voices": self.tts.voices},
                 "llm": self.llm.status(),
             },
+            "phase": self.phase,
+            "audio_offset_ms": self._audio_offset_ms(),
+            "play_state": dict(self.play_state),
+            "defense_id": self.defense_id,
+            "echo_suspect_count": self._echo_suspect_count,
+            "stall_policy": dict(self.stall_policy_info),
             "at": int(time.time() * 1000),
         }
         await self._emit(state)
@@ -1611,6 +2475,7 @@ class CoachSession:
                 "tts": {"available": self.tts.available, "voices": self.tts.voices},
                 "llm": self.llm.status(),
             },
+            "stall_policy": dict(self.stall_policy_info),
             "at": int(time.time() * 1000),
         }
 

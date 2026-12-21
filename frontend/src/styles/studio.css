@@ -3544,3 +3544,30 @@
   .top-status { max-width: 92px; }
   .dock-tool { font-size: 10px; }
 }
+/* ===== EarWhisper 2.0 答辩会话（Round 4） ===== */
+.defense-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border: 1px solid #e6e0d2; border-radius: 12px; background: #fffdf8; }
+.defense-bar.is-active { border-color: #d9c9a8; }
+.defense-head { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #5c5648; }
+.defense-note { margin-left: auto; font-size: 11px; color: #a0998a; }
+.defense-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.defense-opt { display: flex; align-items: center; gap: 4px; font-size: 12px; color: #6b6557; }
+.defense-phase-group { display: flex; gap: 6px; }
+.defense-phase { padding: 5px 14px; border-radius: 999px; border: 1px solid #ddd6c6;
+  background: transparent; font-size: 12px; cursor: pointer; color: #6b6557; }
+.defense-phase.is-on { background: #2f2a22; color: #fff; border-color: #2f2a22; }
+.defense-live i { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: #e2603f; margin-right: 6px; animation: defense-pulse 1.2s infinite; }
+.defense-rec { font-size: 12px; color: #8a8372; }
+.defense-rec.is-on { color: #c04427; font-weight: 600; }
+@keyframes defense-pulse { 50% { opacity: 0.35; } }
+.modal-overlay { position: fixed; inset: 0; background: rgba(30, 26, 20, 0.45);
+  display: flex; align-items: center; justify-content: center; z-index: 60; }
+.defense-end-card { width: min(480px, 92vw); background: #fffdf8; border-radius: 16px; padding: 18px; }
+.defense-end-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.defense-end-head h3 { flex: 1; font-size: 16px; margin: 0; }
+.defense-end-row { display: flex; justify-content: space-between; font-size: 13px;
+  padding: 6px 0; border-bottom: 1px dashed #e8e2d5; }
+.defense-end-row span { color: #8a8372; }
+.defense-end-body .btn { margin-top: 10px; }
+.defense-end-note { font-size: 12px; color: #8a8372; margin-top: 10px; line-height: 1.6; }
