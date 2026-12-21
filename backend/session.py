@@ -50,12 +50,17 @@ RECITE_FULL_UNITS = 999    # 最后一次提醒：补齐当前句剩余全文
 
 # 语音助手：唤醒词“小爱同学”，唤醒后支持重新开始 / 从 XXX 开始 / 暂停 / 跳过等
 WAKE_WORD = "小爱同学"
-WAKE_ALIASES = ("小爱同学", "小艾同学", "小爱同雪", "小爱")
-_AI4_CHAR_CACHE: dict[str, bool] = {}
-_WAKE_PREFIX_FILLERS = set("嗯啊呃额哎唉喂你好那个这那好请")
-_WAKE_LEAD_FILLERS = (
-    "那个", "现在", "麻烦", "帮我", "给我", "请", "把", "嗯", "啊", "呃", "额", "那", "好",
+WAKE_ALIASES = (
+    "小爱同学", "小艾同学", "小爱同雪", "小艾同雪",
+    "小爱童鞋", "小艾童鞋", "小哎同学", "小哎同雪", "小爱",
 )
+_AI4_CHAR_CACHE: dict[str, bool] = {}
+_WAKE_PREFIX_FILLERS = set("嗯啊呃额哎唉欸诶喂你好那个这那好请")
+_WAKE_LEAD_FILLERS = (
+    "那个", "现在", "麻烦", "帮我", "给我", "请", "把", "嗯", "啊", "呃", "额", "诶", "欸", "那", "好",
+)
+VOICE_COMMAND_GRACE = 1.0
+_WAKE_ARMED_WINDOW = 8.0
 _ASSISTANT_EXACT_ACTIONS: list[tuple[str, tuple[str, ...]]] = [
     ("restart_all", ("重新开始", "从头开始", "从头再来", "从头来", "重头开始", "回到开头", "从开头开始", "从现在开始")),
     ("restart_cue", ("重来", "重讲", "重说", "再来一遍", "再讲一遍", "重来一遍", "重来这句", "重讲这句", "重新讲这句")),
@@ -113,12 +118,12 @@ def _is_ai4_char(ch: str) -> bool:
 
 
 def _fuzzy_wake_at(norm: str, idx: int) -> Optional[str]:
-    """匹配「小 + 任意读 (X+ai) 第四声的字 + 同学/同雪」的误识别唤醒词。"""
-    if idx < 0 or idx + 3 >= len(norm) + 0:
+    """匹配「小 + 任意读 (X+ai) 第四声的字 + 同学/同雪/童鞋」的误识别唤醒词。"""
+    if idx < 0 or idx + 4 > len(norm):
         return ""
     if norm[idx] != "小":
         return ""
-    if norm[idx + 2:idx + 4] not in ("同学", "同雪"):
+    if norm[idx + 2:idx + 4] not in ("同学", "同雪", "童鞋"):
         return ""
     if not _is_ai4_char(norm[idx + 1]):
         return ""
@@ -163,7 +168,13 @@ def _strip_wake_prefix(text: str) -> Optional[tuple[str, str]]:
 def _parse_assistant_action(rest: str) -> Optional[dict]:
     if not rest:
         return None
-    core = re.sub(r"(?:吧|呀|啊|哦|嘛|好吗|谢谢你|谢谢)$", "", rest) or rest
+    # 口语尾缀可能叠加（例如「……开始吧，谢谢」），反复剥到稳定为止
+    core = rest
+    for _ in range(2):
+        stripped = re.sub(r"(?:吧|呀|啊|哦|嘛|呢|啦|哈|好不好|行吗|可以吗|好吗|谢谢你|谢谢)$", "", core) or core
+        if stripped == core:
+            break
+        core = stripped
     for action, phrases in _ASSISTANT_EXACT_ACTIONS:
         for phrase in phrases:
             np_ = normalize_text(phrase)
@@ -171,12 +182,12 @@ def _parse_assistant_action(rest: str) -> Optional[dict]:
                 return {"action": action}
     # “从 XXX 开始 / 从 XXX 讲起 / 从 XXX 那里开始 / 跳到 XXX / 回到 XXX”
     patterns = (
-        r"^(?:从|由)(.+)(?:开始讲|开始说|开始背|开始|讲起|说起|背起)$",
+        r"^(?:从|由)(.+)(?:开始讲起|开始讲|开始说|开始背|开始背起|开始|讲起|说起|背起)$",
         r"^(?:从)(.+?)(?:那里|那儿|这里|这儿)(?:开始|讲起|说起|背起)?$",
-        r"^(?:跳转到|跳到|转到|回到|定位到|去)(.+?)(?:那里|那儿|这里|这儿)?$",
+        r"^(?:跳转到|跳到|转到|回到|定位到|翻到|去)(.+?)(?:那里|那儿|这里|这儿)?$",
     )
     for pat in patterns:
-        m = re.match(pat, rest)
+        m = re.match(pat, core)
         if not m:
             continue
         query = (m.group(1) or "").strip()
@@ -187,7 +198,27 @@ def _parse_assistant_action(rest: str) -> Optional[dict]:
     return None
 
 
-def detect_wake_command(text: str) -> Optional[dict]:
+def _parse_armed_command(text: str) -> Optional[dict]:
+    """已先喊过唤醒词后，紧跟着说出的纯指令（无需再次喊“小爱同学”）。"""
+    cur = normalize_text(text)
+    if not cur:
+        return None
+    candidates = [cur]
+    for _ in range(3):
+        filler = next((f for f in _WAKE_LEAD_FILLERS if cur.startswith(f) and len(cur) > len(f)), None)
+        if not filler:
+            break
+        cur = cur[len(filler):]
+        candidates.append(cur)
+    for cand in candidates:
+        parsed = _parse_assistant_action(cand)
+        if parsed:
+            parsed.update({"wake": "小爱同学", "wake_used": True, "armed": True, "raw": text, "norm": normalize_text(text)})
+            return parsed
+    return None
+
+
+def detect_wake_command(text: str, allow_bare: bool = False) -> Optional[dict]:
     """识别带唤醒词“小爱同学”的语音指令；没有唤醒词或没有匹配到动作时返回 None。"""
     stripped = _strip_wake_prefix(text)
     if not stripped:
@@ -195,7 +226,10 @@ def detect_wake_command(text: str) -> Optional[dict]:
     wake, rest = stripped
     rest = (rest or "").strip()
     if not rest:
-        return None
+        if not allow_bare:
+            return None
+        # 只喊唤醒词：先回应并在短时间内等待后续指令（“从第五段开始”）
+        return {"action": "wake", "wake": wake, "wake_used": True, "raw": text, "norm": normalize_text(text)}
     candidates = [rest]
     cur = rest
     for _ in range(3):
@@ -516,6 +550,10 @@ class CoachSession:
         self.last_vad_activity: float = -1e9
         self._last_asr_change_at: float = 0.0
         self.excursion_start: float = 0.0
+        # 语音指令执行后的卡顿保护期：这段时间内不计卡顿、不触发耳语
+        self.command_grace_until: float = 0.0
+        # 只喊“小爱同学”后的短暂跟随指令窗口
+        self.wake_armed_until: float = 0.0
 
         self.partial = ""
         self.align_committed = ""
@@ -615,11 +653,11 @@ class CoachSession:
         mode = str(self.config.get("scene_mode") or "speech")
         return mode if mode in SCENE_MODES else "speech"
 
-    def _detect_wake(self, text: str) -> Optional[dict]:
+    def _detect_wake(self, text: str, allow_bare: bool = False) -> Optional[dict]:
         """语音唤醒（小爱同学）仅在背诵模式生效，演讲/答辩模式不响应唤醒词。"""
         if self._scene_mode() != "recite":
             return None
-        return detect_wake_command(text)
+        return detect_wake_command(text, allow_bare=allow_bare)
 
     async def set_config(self, data: dict) -> None:
         prev_voice = self.config.get("voice")
@@ -779,6 +817,8 @@ class CoachSession:
         self.last_substantive_voice_at = now - 100.0
         self.last_vad_activity = now - 100.0
         self.excursion_start = now
+        self.command_grace_until = 0.0
+        self.wake_armed_until = 0.0
         self.partial = ""
         self.align_committed = ""
         self.heard = []
@@ -1499,11 +1539,20 @@ class CoachSession:
         final_text, _ = self._apply_hotwords(final_text, self.aligner.pos)
         self.partial = ""
         if final_text:
-            wake_cmd = self._detect_wake(final_text)
+            wake_cmd = self._detect_wake(final_text, allow_bare=True)
             if wake_cmd:
+                if str(wake_cmd.get("action") or "") == "wake":
+                    self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
                 await self._handle_voice_command(wake_cmd, final_text)
                 self._reset_utt_buffers(reset_stream=True)
                 return
+            if self._now() < self.wake_armed_until:
+                armed = _parse_armed_command(final_text)
+                if armed:
+                    self.wake_armed_until = 0.0
+                    await self._handle_voice_command(armed, final_text)
+                    self._reset_utt_buffers(reset_stream=True)
+                    return
             cmd = detect_voice_command(final_text)
             if cmd:
                 await self._handle_voice_command(cmd, final_text)
@@ -1526,10 +1575,16 @@ class CoachSession:
         raw_text = (text or "").strip()
         if self.paused and self.voice_standby:
             if raw_text:
-                wake_cmd = self._detect_wake(raw_text)
+                wake_cmd = self._detect_wake(raw_text, allow_bare=bool(endpoint))
                 if wake_cmd:
                     await self._handle_voice_command(wake_cmd, raw_text)
                     return
+                if now < self.wake_armed_until:
+                    armed = _parse_armed_command(raw_text)
+                    if armed:
+                        self.wake_armed_until = 0.0
+                        await self._handle_voice_command(armed, raw_text)
+                        return
             if endpoint:
                 self.partial = ""
                 self._reset_utt_buffers(reset_stream=True)
@@ -1542,6 +1597,12 @@ class CoachSession:
             if wake_cmd:
                 await self._handle_voice_command(wake_cmd, text)
                 return
+            if now < self.wake_armed_until:
+                armed = _parse_armed_command(text)
+                if armed:
+                    self.wake_armed_until = 0.0
+                    await self._handle_voice_command(armed, text)
+                    return
             cmd = detect_voice_command(text)
             if cmd:
                 await self._handle_voice_command(cmd, text)
@@ -1578,18 +1639,34 @@ class CoachSession:
             text = (text or "").strip()
             if not text:
                 return
-            wake_cmd = self._detect_wake(text)
+            wake_cmd = self._detect_wake(text, allow_bare=True)
             if wake_cmd:
+                if str(wake_cmd.get("action") or "") == "wake":
+                    self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
                 await self._handle_voice_command(wake_cmd, text)
+                return
+            if self._now() < self.wake_armed_until:
+                armed = _parse_armed_command(text)
+                if armed:
+                    self.wake_armed_until = 0.0
+                    await self._handle_voice_command(armed, text)
             return
         now = self._now()
         text = (text or "").strip()
         if not text:
             return
-        wake_cmd = self._detect_wake(text)
+        wake_cmd = self._detect_wake(text, allow_bare=True)
         if wake_cmd:
+            if str(wake_cmd.get("action") or "") == "wake":
+                self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
             await self._handle_voice_command(wake_cmd, text)
             return
+        if now < self.wake_armed_until:
+            armed = _parse_armed_command(text)
+            if armed:
+                self.wake_armed_until = 0.0
+                await self._handle_voice_command(armed, text)
+                return
         cmd = detect_voice_command(text)
         if cmd:
             await self._handle_voice_command(cmd, text)
@@ -1681,6 +1758,10 @@ class CoachSession:
             await self.resume()
 
         async def _emit_command(action_name: str, ev: dict, ack: Optional[str] = None, **extra) -> None:
+            now_cmd = self._now()
+            # 语音唤醒/指令执行后 1 秒保护期：期间不计算卡顿，避免指令延迟撞上耳语触发
+            if wake:
+                self.command_grace_until = max(self.command_grace_until, now_cmd + VOICE_COMMAND_GRACE)
             payload = {
                 "type": "command",
                 "command": legacy_cmd or action_name,
@@ -1697,6 +1778,12 @@ class CoachSession:
                 asyncio.create_task(self._emit_assistant_ack(action_name, ack))
             self.partial = ""
             self._reset_utt_buffers(reset_stream=True)
+
+        if action == "wake":
+            self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
+            ev = self._add_event("command", f"{prefix}已唤醒", f"识别到「{text}」，等待后续指令")
+            await _emit_command("wake", ev, "我在，请说从哪里开始")
+            return
 
         if action == "pause":
             ev = self._add_event("command", f"{prefix}暂停" if wake else "语音指令：停",
@@ -1725,6 +1812,7 @@ class CoachSession:
             return
 
         if action == "seek":
+            self.wake_armed_until = 0.0
             target = resolve_seek_target(self.script, query)
             if not target:
                 ev = self._add_event("command", f"{prefix}没找到",
@@ -1757,6 +1845,8 @@ class CoachSession:
                 await _emit_command("hint", ev, "耳语提示已关闭")
                 return
             now = self._now()
+            # 主动要求“提示一下”是显式指令，不受上一条语音指令的卡顿保护期限制
+            self.command_grace_until = 0.0
             self._cancel_pending(emit=False)
             self.holding = False
             self.hold_started_at = None
@@ -2081,7 +2171,7 @@ class CoachSession:
         threshold = float(self.config["threshold"])
         cue_index = self.script.cue_index_at(self.aligner.pos)
         anchor_pos = self.aligner.pos
-        anchor_progress_t = self.last_progress_at
+        anchor_progress_t = max(self.last_progress_at, float(getattr(self, "command_grace_until", 0.0) or 0.0))
         self.whisper_pending = True
         self.whisper_generation += 1
         gen = self.whisper_generation
@@ -2529,8 +2619,15 @@ class CoachSession:
             await self._finalize_if_quiet(now)
         vad_active = self._vad_active(now) if (self.started and not self.paused and not self.finished) else False
         if self.started and not self.paused and not self.finished:
-            no_prog = max(0.0, now - self.last_progress_at)
-            quiet_for = now - self.last_substantive_voice_at
+            grace_until = float(getattr(self, "command_grace_until", 0.0) or 0.0)
+            grace_active = now < grace_until
+            if grace_until and not grace_active and self.last_progress_at < grace_until:
+                # 保护期结束：把卡顿计时起点顺延到保护期终点，再开始累计
+                self.last_progress_at = grace_until
+                self.excursion_start = max(self.excursion_start, grace_until)
+            anchor_progress_t = max(self.last_progress_at, grace_until) if grace_until else self.last_progress_at
+            no_prog = max(0.0, now - anchor_progress_t)
+            quiet_for = now - max(self.last_substantive_voice_at, grace_until if grace_until else -1e9)
             threshold = float(self.config["threshold"])
             can_trigger = (
                 self.config["whisper_enabled"]
@@ -2539,6 +2636,7 @@ class CoachSession:
                 and self.started
                 and not self.paused
                 and not self.finished
+                and not grace_active
                 and self.aligner.pos < self.script.total_chars
             )
             if can_trigger and no_prog >= threshold:

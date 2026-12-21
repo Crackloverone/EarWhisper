@@ -370,3 +370,69 @@ def test_wake_word_only_active_in_recite_mode(harness_factory):
         assert jump is not None and jump["cue_index"] == 0
 
     run(scene())
+
+
+def test_wake_variants_trailing_particles_bare_wake_and_content_seek(harness_factory):
+    # 口语尾缀 / 误识别同音字 / 童鞋等变体都要能解析
+    for text, wake_word, query in (
+        ("小爱同学，从第五段开始吧", "小爱同学", "第五段"),
+        ("嗯，小爱同学，从第五段开始吧", "小爱同学", "第五段"),
+        ("小艾同学，从自然界与人类社会开始吧", "小艾同学", "自然界与人类社会"),
+        ("小赖同学，从第五段开始呀", "小赖同学", "第五段"),
+        ("小爱童鞋，跳到第五段", "小爱童鞋", "第五段"),
+    ):
+        parsed = detect_wake_command(text)
+        assert parsed is not None, text
+        assert parsed["action"] == "seek" and parsed["query"] == query
+        assert parsed["wake"] == wake_word
+
+    bare = detect_wake_command("小爱同学", allow_bare=True)
+    assert bare is not None and bare["action"] == "wake"
+    assert detect_wake_command("小爱同学") is None
+
+    # 单段稿本：第 N 段回退到第 N 句；内容关键词近似匹配也能命中
+    text = (
+        "实践是使物质世界分化为自然界与人类社会的历史前提。"
+        "又是使自然界与人类社会统一起来的现实基础。"
+        "自然界是人类社会形成的前提。"
+        "人在实践活动中创造了人类社会。"
+        "我们应当合理调节人与自然之间的物质变换。"
+    )
+    script = build_script(text, title="单段测试稿", scene="背诵", source="custom")
+    assert len(script.cues) == 5 and len({c.paragraph for c in script.cues}) == 1
+    assert resolve_seek_target(script, "第五段")["cue_index"] == 4
+    assert resolve_seek_target(script, "自然界与人类社会")["cue_index"] == 0
+    assert resolve_seek_target(script, "自然界和人类社会")["cue_index"] == 0
+
+    async def scene():
+        h = harness_factory(config={"scene_mode": "recite", "threshold": 1.5, "repeat_limit": 1})
+        s = h.session
+        await s.start()
+        await s.sim_text("小爱同学", final=True)
+        wake = await h.wait_type("command", timeout=1.0, where=lambda m: m.get("action") == "wake")
+        assert wake is not None and s.wake_armed_until > s._now()
+        # 先说唤醒词，再直接说指令（不用重复喊小爱同学）
+        await s.sim_text("从第五段开始吧", final=True)
+        cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "seek")
+        assert cmd is not None and cmd["query"] == "第五段"
+        assert cmd["cue_index"] == resolve_seek_target(s.script, "第五段")["cue_index"]
+
+        # 说完整唤醒指令后 1 秒内不计算卡顿、不触发耳语
+        s.command_grace_until = 0.0
+        await s.sim_text("小爱同学，重新开始吧", final=True)
+        await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "restart_all")
+        grace_until = s.command_grace_until
+        assert grace_until > s._now()
+        s.config["threshold"] = 0.35
+        s.sim_settle()
+        await asyncio.sleep(0.55)
+        assert not h.of("whisper")
+        assert s._now() < grace_until
+        ticks = h.of("tick")
+        assert ticks and ticks[-1]["stall_seconds"] == 0.0
+        # 保护期结束后恢复正常卡顿触发
+        s.command_grace_until = s._now() - 0.01
+        w = await h.wait_type("whisper", timeout=2.0)
+        assert w is not None and w["text"]
+
+    run(scene())

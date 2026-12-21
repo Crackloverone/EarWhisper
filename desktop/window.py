@@ -2060,6 +2060,11 @@ class MainWindow(QMainWindow):
             self._update_progress()
             self._update_controls()
             self._set_status_from_state()
+        elif action == "wake":
+            self.show_toast("小爱同学：我在，请说从哪里开始", "ok")
+            self._render_events()
+            self._render_metrics()
+            self._render_assistant()
         elif action == "seek_failed":
             self.show_toast("小爱同学：没有找到这一句，请换个说法", "info")
         self._render_events()

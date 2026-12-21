@@ -135,6 +135,11 @@ def test_defense_auto_flow_detects_end_phrase_and_script_finished():
     assert detect_auto_qa({"type": "asr", "final": "我的演讲到此结束", "partial": ""})["reason"] == "end_phrase"
     assert detect_auto_qa({"type": "asr", "partial": "接下来介绍"}) is None
     assert detect_auto_qa({"type": "session_state", "finished": True}) is None
+    # 实时事件也可能只有 heard / partial 字段，不能漏判
+    assert detect_auto_qa({"type": "asr", "heard": "今天汇报到这里，我的演讲到此结束", "partial": ""})["reason"] == "end_phrase"
+    assert detect_auto_qa({"type": "asr", "partial": "以上是我的汇报，请老师批评指正"})["reason"] == "end_phrase"
+    assert detect_auto_qa({"type": "heard", "text": "汇报到此结束"})["reason"] == "end_phrase"
+    assert detect_end_phrase("我的报告到此结束") == "我的报告到此结束"
 
 
 def test_defense_session_update_model_config(tmp_path):

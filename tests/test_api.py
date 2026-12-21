@@ -204,6 +204,55 @@ def test_ws_unknown_message_returns_error(client):
         assert "未知" in err["message"]
 
 
+def test_ws_defense_end_phrase_auto_enters_qa(client, tmp_path):
+    from backend.defense import DefenseSessionManager
+
+    old_mgr = getattr(app.state, "defense_mgr", None)
+    old_recorders = dict(getattr(app.state, "recorders", {}) or {})
+    old_offline = getattr(app.state, "offline", None)
+
+    class _Offline:
+        def capability(self):
+            return {"available": False}
+
+    app.state.defense_mgr = DefenseSessionManager(tmp_path / "defense")
+    app.state.offline = _Offline()
+    app.state.recorders = {}
+    try:
+        with client.websocket_connect("/ws/session?script_id=sample-defense") as ws:
+            assert ws.receive_json()["type"] == "session_state"
+            ws.send_json({
+                "type": "defense_session", "action": "start",
+                "title": "自动进入答辩测试", "recording_enabled": False, "consent_ok": True,
+            })
+            started = None
+            auto = None
+            deadline = time.time() + 4
+            while time.time() < deadline and auto is None:
+                m = ws.receive_json()
+                if m.get("type") == "defense_state" and m.get("phase") == "presentation":
+                    started = m
+                    ws.send_json({"type": "sim", "text": "各位老师，我的演讲到此结束，谢谢！", "final": True})
+                elif m.get("type") == "defense_state" and m.get("phase") == "qa":
+                    auto = m
+            assert started is not None
+            assert auto is not None and auto.get("auto") is True and auto.get("reason") == "end_phrase"
+            assert "我的演讲到此结束" in str(auto.get("message") or "")
+            ws.send_json({"type": "defense_session", "action": "end"})
+            ended = None
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                m = ws.receive_json()
+                if m.get("type") == "defense_state" and m.get("ended") is True:
+                    ended = m
+                    break
+            assert ended is not None
+    finally:
+        app.state.defense_mgr = old_mgr
+        app.state.offline = old_offline
+        app.state.recorders = old_recorders
+
+
 def test_tts_say_endpoint_for_countdown(client):
     class _TTS(DummyTTS):
         async def ensure_async(self, text, voice="xiaoyu", speed=0, timeout=8.0):

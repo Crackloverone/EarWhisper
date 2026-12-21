@@ -603,6 +603,8 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           pausedRef.current = false
           setSession((prev) => (prev.paused ? { ...prev, paused: false } : prev))
           notify('小爱同学：正在准备提示…', 'ok')
+        } else if (action === 'wake') {
+          notify('小爱同学：我在，请说从哪里开始', 'ok')
         }
         break
       }

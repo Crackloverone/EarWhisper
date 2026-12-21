@@ -301,14 +301,29 @@ def _build_qt_components():
                 existing = find_existing_backend([self.preferred_port, DEFAULT_PORT, 8010])
                 if existing is not None:
                     port, health = existing
-                    LOGGER.info("检测到已运行的 EarWhisper 服务，端口 %s，版本 %s", port, health.get("version"))
-                    self.progress.emit(
-                        "已接入运行中的耳语提词服务",
-                        f"本地端口 {port} · 版本 {health.get('version') or ''}，正在进入原生提词台",
-                        82,
-                    )
-                    self.ready.emit(port, health)
-                    return
+                    expected = ""
+                    try:
+                        from backend.config import settings as _settings
+                        expected = str(getattr(_settings, "version", "") or "")
+                    except Exception:
+                        expected = ""
+                    running = str(health.get("version") or "")
+                    if expected and running and running != expected:
+                        # 端口上是旧版本进程（例如升级前手动启动的后端）：不要接入，另起新版本服务
+                        LOGGER.warning(
+                            "忽略端口 %s 上的旧版后端（运行中 %s，当前 %s），将启动新版本服务",
+                            port, running, expected,
+                        )
+                        existing = None
+                    if existing is not None:
+                        LOGGER.info("检测到已运行的 EarWhisper 服务，端口 %s，版本 %s", port, health.get("version"))
+                        self.progress.emit(
+                            "已接入运行中的耳语提词服务",
+                            f"本地端口 {port} · 版本 {health.get('version') or ''}，正在进入原生提词台",
+                            82,
+                        )
+                        self.ready.emit(port, health)
+                        return
                 port = self.preferred_port
                 if not port_available(port):
                     port = choose_port(port)

@@ -13,18 +13,30 @@ END_PRESENTATION_PHRASES = (
     "我的汇报到此结束",
     "我的演讲到此结束",
     "我的答辩到此结束",
+    "我的报告到此结束",
+    "我的展示到此结束",
+    "我的陈述到此结束",
     "我的汇报完毕",
     "我的演讲完毕",
     "我的答辩完毕",
     "我的汇报结束了",
     "我的演讲结束了",
     "我的答辩结束了",
+    "我的汇报完成了",
+    "我的演讲完成了",
+    "我的答辩完成了",
     "汇报到此结束",
     "演讲到此结束",
     "答辩到此结束",
+    "汇报结束",
+    "演讲结束",
+    "答辩结束",
     "以上就是我的汇报",
     "以上就是我的演讲",
     "以上就是我的答辩",
+    "以上是我的汇报",
+    "以上是我的演讲",
+    "以上是我的答辩",
     "我的汇报就到这里",
     "我的演讲就到这里",
     "我的答辩就到这里",
@@ -32,8 +44,15 @@ END_PRESENTATION_PHRASES = (
     "演讲完毕",
     "答辩完毕",
     "我讲完了",
+    "我说完了",
     "我就讲到这里",
     "我的分享到此结束",
+    "我的分享完毕",
+    "讲解完毕",
+    "介绍完毕",
+    "请老师批评指正",
+    "请各位老师批评指正",
+    "请老师指正",
     "谢谢各位老师",
     "感谢各位老师",
     "谢谢各位评委",
@@ -78,9 +97,14 @@ def detect_auto_qa(payload: dict[str, Any]) -> dict[str, Any] | None:
     ptype = str(payload.get("type") or "")
     if ptype == "align" and payload.get("finished"):
         return {"reason": "script_finished", "phrase": "", "text": ""}
-    if ptype == "asr":
-        for key in ("final", "partial"):
-            text = str(payload.get(key) or "")
+    if ptype in ("asr", "heard"):
+        texts = []
+        for key in ("final", "partial", "heard", "text"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                texts.append(value)
+        # 实时事件可能把最终句放在 final，也可能只更新 heard/partial；合并检测避免漏判
+        for text in texts:
             hit = detect_end_phrase(text)
             if hit:
                 return {"reason": "end_phrase", "phrase": hit, "text": text[-160:]}
