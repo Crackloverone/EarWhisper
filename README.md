@@ -24,6 +24,7 @@
 - 安装桌面依赖：`python -m pip install -r requirements-gui.txt`（`PyQt5==5.15.11`、`sounddevice==0.5.3`、`websocket-client==1.9.0`，以及可选打包依赖 `pyinstaller`）。
 - 界面与交互：左侧舞台展示稿本与逐字高亮，右侧显示耳返提示、小爱同学、实时听到、现场动态与延迟指标；支持演讲/背诵场景切换、遮稿、演示注入、小爱同学模拟按钮、完整设置弹窗、快捷键速查、总结结算弹窗；启动画面、主题、弹窗均为原生 Qt 控件。
 - 音频链路：`desktop/audio.py` 通过 `sounddevice` 直接打开麦克风，以 40ms 块重采样为 16kHz 单声道 PCM 送入后端；耳语 WAV 在后台线程按音量与左/右/双耳声道设置播放，可随时打断重播。
+- 耳机媒体键：会话进行中（含演示背诵模式）直接按耳机上的播放/暂停键即可暂停，再按一次继续；未开始或结束后自动交还系统媒体控制，不影响日常听歌。
 - 端口与复用：默认优先复用本机已运行的 EarWhisper 服务（Web 版或另一个窗口），避免重复加载模型；端口被其它项目占用时自动顺延；只有由本客户端启动的后端会在关窗时停止。
 - 路径规则：开发模式与 Web 版共用 `models/`、`data/`；打包 exe 在仓库外独立运行时数据与日志写入 `%LOCALAPPDATA%\EarWhisper\data`，日志固定记录到 `data/logs/desktop.log`，模型按「`EAR_MODELS_DIR` → exe 同级 `models/` → 上级目录」查找。
 - 打包说明：`build_gui.ps1` 生成 `gui_dist\EarWhisper-GUI\` 并写入《使用说明.txt》。为控制体积默认排除 `torch` / `transformers`（约 500MB），此时打包版的中文语义兜底会显示未加载；其余识别、对齐、声纹、提词、小爱同学与背诵模式均可正常使用。需要完整语义能力时请用源码方式 `start-gui.bat`。
@@ -99,6 +100,11 @@
 - **彻底去除 WebView 套壳**：`desktop/` 重写为完全由 PyQt5 原生控件实现的桌面客户端（`window.py / dialogs.py / theme.py / audio.py / session_client.py`），不再内嵌任何 HTML 页面或依赖 WebView2；Web 版（`start.bat` / `start.ps1`）保持不变。
 - **原生能力**：`sounddevice` 直接采集麦克风并重采样至 16kHz PCM 发送后端；本地耳语 WAV 在后台线程按音量/声道播放；稿本编辑、设置、快捷键、结算等均为原生弹窗。
 - **入口与打包**：`start-gui.bat` / `start-gui.ps1` 改为启动原生客户端；`requirements-gui.txt` 更新为 PyQt5 + sounddevice + websocket-client；`build_gui.ps1` 打包 PyQt5 原生应用；后端与前端版本号更新为 `1.4.0`。详见 [CHANGELOG.md](CHANGELOG.md)。
+
+### v1.4.1 耳机播放 / 暂停键控制（2026-12-21）
+
+- **原生客户端**：会话进行中（演讲 / 背诵 / 演示模式均可）按耳机播放/暂停键暂停，再按一次继续；Windows 下用全局低级键盘钩子监听媒体键，不在前台也能响应，空闲与结束后自动放行给系统；快捷键速查表已补充说明。
+- **其它**：Web 版原有 Media Session 媒体键能力保持不变；后端与前端版本号更新为 `1.4.1`；详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 双语版新增本地模型
 
@@ -414,7 +420,7 @@ cd D:\Xuzj\ky\Project\ear
 C:\Users\29450\AppData\Local\Programs\Python\Python310\python.exe -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-当前结果：**110 passed**（含原生桌面端 `tests/test_desktop_native.py` 7 项与 `tests/test_desktop.py` 13 项），覆盖：
+当前结果：**113 passed**（含原生桌面端 `tests/test_desktop_native.py` 10 项与 `tests/test_desktop.py` 13 项），覆盖：
 
 - `tests/test_aligner.py`：逐句精确对齐、同音错字、改口、整段跳过、句内回退重来、噪声忽略、手动定位/跳过/重来/到稿末、全文覆盖。
 - `tests/test_session.py`：语音指令解析、配置边界、卡顿触发时机与阈值、触发后恢复讲述、未到阈值不早触发、hold 抑制与自动解除、暂停/恢复重置计时、结束会话不再提词、同一轮停顿重复提醒与指标口径、自动跳稿清空旧耳语并给出新提示、手动跳过/重来清空耳语、慢模型不拖住耳语。

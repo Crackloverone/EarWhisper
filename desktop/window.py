@@ -1,6 +1,7 @@
 """EarWhisper 原生桌面客户端主窗口（纯 PyQt5 控件，不嵌入任何 WebView）。"""
 from __future__ import annotations
 
+import ctypes
 import html
 import json
 import re
@@ -19,6 +20,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .audio import MicCapture, SoundPlayer
+from .media_keys import MediaKeyListener, action_for_appcommand, WM_APPCOMMAND
 from .dialogs import (
     HINT_MODES, SCENES, ScriptEditorDialog, SettingsDialog, ShortcutsDialog,
     SummaryDialog, _button, _hint, format_ms,
@@ -230,6 +232,8 @@ class MainWindow(QMainWindow):
         self.player = SoundPlayer(self)
         self.mic = MicCapture(self)
         self.ws = SessionClient(self.port, parent=self)
+        self.media_keys = MediaKeyListener(self)
+        self._last_media_key_at = 0.0
 
         self._build_ui()
         self._bind_audio_and_ws()
@@ -846,6 +850,8 @@ class MainWindow(QMainWindow):
         self.ws.connected.connect(self._on_ws_connected)
         self.ws.disconnected.connect(self._on_ws_disconnected)
         self.ws.message.connect(self._on_ws_message)
+        self.media_keys.triggered.connect(self._on_media_key, Qt.QueuedConnection)
+        self.media_keys.start()
 
     def _build_shortcuts(self) -> None:
         self._shortcuts: list[QShortcut] = []
@@ -1626,6 +1632,62 @@ class MainWindow(QMainWindow):
     def _space_action(self) -> None:
         self.primary_action()
 
+    def _on_media_key(self, action: str) -> None:
+        """耳机播放 / 暂停媒体键：仅会话进行中响应，会话结束后交还系统。"""
+        if self._closing or not self.connected or not self._session_active():
+            return
+        now = time.monotonic()
+        if now - self._last_media_key_at < 0.28:
+            return
+        self._last_media_key_at = now
+        paused = bool(self.session.get("paused"))
+        if action == "pause":
+            if not paused:
+                self.pause_session()
+                self.show_toast("耳机暂停键：已暂停", "info")
+        elif action == "play":
+            if paused:
+                self.resume_session()
+                self.show_toast("耳机播放键：已继续", "info")
+        elif action == "toggle":
+            if paused:
+                self.resume_session()
+                self.show_toast("耳机媒体键：已继续", "info")
+            else:
+                self.pause_session()
+                self.show_toast("耳机媒体键：已暂停", "info")
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        mapping = {
+            getattr(Qt, "Key_MediaTogglePlayPause", -1): "toggle",
+            getattr(Qt, "Key_MediaPlay", -1): "play",
+            getattr(Qt, "Key_MediaPause", -1): "pause",
+        }
+        action = mapping.get(key)
+        if action and self._session_active():
+            self._on_media_key(action)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def nativeEvent(self, eventType, message):  # noqa: N802
+        """兜底接收 Windows 通过 WM_APPCOMMAND 投递到当前窗口的媒体键。"""
+        if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == WM_APPCOMMAND:
+                    command = (int(msg.lParam) >> 16) & 0x0FFF
+                    action = action_for_appcommand(command)
+                    if action and self._session_active():
+                        self._on_media_key(action)
+                        return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
     def primary_action(self) -> None:
         s = self.session
         if not s.get("started") or s.get("finished"):
@@ -2353,6 +2415,8 @@ class MainWindow(QMainWindow):
         self.voice_resume_btn.setEnabled(bool(demo and started and not finished and paused))
         self.demo_frame.setVisible(demo)
 
+        self.media_keys.set_enabled(bool(self.connected and started and not finished))
+
         self._update_script_buttons()
         self._set_status_from_state()
 
@@ -2665,6 +2729,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
         self._save_settings()
+        try:
+            self.media_keys.stop()
+        except Exception:
+            pass
         try:
             self.mic.stop()
         except Exception:

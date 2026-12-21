@@ -298,6 +298,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\start-gui.ps1 -Port 8010 -DebugM
 ```
 
 - 客户端直接通过 `sounddevice` 采集麦克风为 16kHz 单声道 PCM，并通过后台线程播放本地耳语 WAV；界面、弹窗、启动画面全部是原生 Qt 控件。
+- 会话进行中（包括演示模式与背诵模式）按耳机上的播放/暂停键即可暂停，再按一次继续；空闲或会话结束后媒体键自动交还系统。
 - 如果 Web 版已在 8000 端口运行，客户端会自动复用该后端，不重复加载模型；关闭客户端窗口不会停止被复用的 Web 服务。
 - 桌面日志与数据位于 `data\logs\desktop.log`、`data\`；打包 exe 在仓库外独立运行时使用 `%LOCALAPPDATA%\EarWhisper\data`。
 - 可选打包独立 exe（体积不含 `models/`）：
@@ -341,7 +342,7 @@ $h.models.speaker      | Format-List available, enabled, error
 python -X utf8 -m pytest tests -q -p no:cacheprovider
 ```
 
-预期 `110 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
+预期 `113 passed`（测试使用临时目录与合成数据，不依赖真实模型文件）。
 
 ---
 
@@ -361,4 +362,4 @@ python -X utf8 -m pytest tests -q -p no:cacheprovider
 
 ---
 
-*最后更新：2026-12-21 · 对应版本：EarWhisper v1.4.0（轻量化仓库，模型仍需按本文自行下载）*
+*最后更新：2026-12-21 · 对应版本：EarWhisper v1.4.1（轻量化仓库，模型仍需按本文自行下载）*

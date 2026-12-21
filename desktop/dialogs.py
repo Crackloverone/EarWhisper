@@ -1131,6 +1131,7 @@ class ShortcutsDialog(QDialog):
         ("Ctrl + O", "打开稿本库 / 切换稿本"),
         ("Ctrl + Enter", "结束本次提词并查看小结"),
         ("Esc", "退出全屏或关闭弹窗"),
+        ("耳机暂停键", "暂停 / 继续提词（蓝牙耳机媒体键，演示背诵模式同样生效）"),
     ]
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -1143,7 +1144,7 @@ class ShortcutsDialog(QDialog):
         title = QLabel("快捷键")
         title.setStyleSheet("font-size: 21px; font-weight: 700;")
         root.addWidget(title)
-        root.addWidget(_hint("输入框聚焦或设置 / 编辑弹窗打开时，单字母快捷键不会触发，避免误操作。"))
+        root.addWidget(_hint("输入框聚焦或设置 / 编辑弹窗打开时，单字母快捷键不会触发，避免误操作。会话进行中按耳机播放/暂停键可暂停或继续，结束后自动交还系统媒体控制。"))
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)

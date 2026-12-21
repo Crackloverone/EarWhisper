@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
-from desktop import audio, session_client, theme  # noqa: E402
+from desktop import audio, media_keys, session_client, theme  # noqa: E402
 from desktop.window import MainWindow  # noqa: E402
 
 
@@ -86,7 +86,7 @@ def test_session_client_requires_script_before_send(qapp):
 def test_native_modules_have_no_webview():
     root = Path(__file__).resolve().parent.parent / "desktop"
     forbidden = ("pywebview", "QWebEngineView", "QtWebEngine", "webview.create_window")
-    for name in ("main.py", "window.py", "dialogs.py", "theme.py", "audio.py", "session_client.py"):
+    for name in ("main.py", "window.py", "dialogs.py", "theme.py", "audio.py", "session_client.py", "media_keys.py"):
         text = (root / name).read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"{name} 不应包含 {token}"
@@ -110,5 +110,53 @@ def test_main_window_constructs_native_widgets(qapp, tmp_path: Path):
         assert window.cue_items == []
         assert window.whisper_text is not None
         assert window.heard_text is not None
+    finally:
+        window.close()
+
+
+def test_media_key_mapping():
+    assert media_keys.action_for_vk(0xB3) == "toggle"
+    assert media_keys.action_for_vk(0xB2) == "pause"
+    assert media_keys.action_for_vk(0x20) is None
+    assert media_keys.action_for_appcommand(14) == "toggle"
+    assert media_keys.action_for_appcommand(11) is None
+
+
+def test_media_key_listener_start_stop(qapp):
+    listener = media_keys.MediaKeyListener()
+    started = listener.start()
+    if media_keys.IS_WINDOWS:
+        assert started is True
+        assert listener.hook_installed is True
+    listener.set_enabled(True)
+    assert listener.enabled is True
+    listener.stop()
+    assert listener.hook_installed is False
+
+
+def test_window_media_key_pauses_and_resumes(qapp, tmp_path: Path):
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    calls = []
+    window.pause_session = lambda: (calls.append("pause"), window.session.update({"paused": True}))[0]
+    window.resume_session = lambda: (calls.append("resume"), window.session.update({"paused": False}))[0]
+    try:
+        # 未开始时不响应媒体键
+        window._on_media_key("toggle")
+        assert calls == []
+        window.connected = True
+        window.session.update({"started": True, "finished": False, "paused": False})
+        window._last_media_key_at = 0.0
+        window._on_media_key("toggle")
+        assert calls == ["pause"]
+        assert window.session["paused"] is True
+        window._last_media_key_at = 0.0
+        window._on_media_key("toggle")
+        assert calls == ["pause", "resume"]
+        assert window.session["paused"] is False
+        # 会话结束后不响应
+        window.session["finished"] = True
+        window._last_media_key_at = 0.0
+        window._on_media_key("pause")
+        assert calls == ["pause", "resume"]
     finally:
         window.close()
