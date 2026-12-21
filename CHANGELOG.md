@@ -42,6 +42,16 @@
 - **快捷键帮助补全**：Web 快捷键面板补充 `B` 为演讲/答辩/背诵三模式循环、`D` 进入/退出答辩模式，并重新构建 `frontend/dist`。
 - **上手文档**：新增根目录 [使用手册.md](使用手册.md)，覆盖克隆、依赖与模型准备、Web/GUI 启动自检、三模式操作、唤醒词指令、快捷键、耳机媒体键、答辩纪要复盘与常见问题；最终版已同步到 `main` 与 `bilingual` 分支（早期 v1.3.0 仍保留在 `v1.3.0` 标签），README / README_SETUP / 使用手册的克隆说明与之一致。
 
+
+### 7. 答辩自动切换与主讲人声纹区分（演示前增量）
+
+- **收束语与稿本结束自动切阶段**：新增 `backend/defense_flow.py`，稿本对齐到达结尾（`align.finished`）或流式识别命中收束语（如“我的汇报到此结束 / 谢谢各位老师 / 答辩完毕”）时，后端自动从 `presentation` 切换到 `qa`，记录 `phase_auto` 事件并向前端广播提示；汇报阶段同时运行演示模式的 CoachSession，Web 与原生 GUI 都获得当前句 / 下一句、逐字高亮与耳语提词。
+- **主讲人声纹自动采集与锁定**：汇报阶段持续采集主讲人语音（语音门控 + 1.8s 样本），提取 512 维归一化 ERes2Net 向量并写入答辩会话 `model_config.presenter_embedding`；结束或重连后保持，供离线转写使用。
+- **离线角色标注**：`backend/offline_worker.py` 新增 `assign_presenter_roles()`，聚类后以主讲人向量为锚点按余弦相似度（阈值 0.42）识别主讲人簇与其他簇，分别写入 `role=student/主讲人`、`role=teacher/评委 A…` 与 `role_source=voiceprint`；`offline_manager.py` 落库到分段与说话人表，汇总 `speaker.presenter`。
+- **记录 / 复盘 / 纪要贯通**：`review.py` 与 `offline_review.py` 将 `voiceprint` 纳入角色确认来源，转写工作台、证据复盘与结构化纪要均沿用主讲人 / 评委区分。
+- **Web 与原生 GUI**：`DefenseMode.jsx` 新增「演讲稿 · 与演讲模式同步提词」卡片（当前句 / 下一句 / 进度 / 声纹锁定状态 / 耳语提示 / 自动进入答辩提示），Q&A 阶段显示主讲人与其他发言人声纹区分说明；`desktop/defense_dialog.py` 与 `desktop/window.py` 同步转发 `session_state/align/whisper/whisper_cancel` 并渲染提词与声纹锁定提示。
+- **验证**：全量单测 **122 passed**；新增真实链路 E2E 验证：稿本结束与收束语两种路径均可自动切到 `qa`，离线转写输出 `主讲人/student/voiceprint` 与 `评委 A/teacher/voiceprint`，复盘与纪要生成成功；原生 GUI 离屏冒烟验证提词、耳语、自动进答辩与声纹提示渲染正常。
+
 ---
 
 ---

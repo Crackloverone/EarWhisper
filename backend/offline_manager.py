@@ -228,6 +228,18 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
             job_id = "job_" + uuid.uuid4().hex[:12]
             run_id = "run_" + uuid.uuid4().hex[:12]
             cfg = dict(self.config)
+            # 汇报阶段从主讲人语音中锁定的声纹：离线阶段用于区分主讲人（学生）与其他发言者（评委）
+            try:
+                sess_cfg = json.loads(session.get("model_config") or "{}")
+            except Exception:
+                sess_cfg = {}
+            pv = sess_cfg.get("presenter_embedding") if isinstance(sess_cfg, dict) else None
+            if isinstance(pv, list) and len(pv) >= 32:
+                try:
+                    cfg["presenter_embedding"] = [float(x) for x in pv]
+                    cfg["presenter_threshold"] = float(sess_cfg.get("presenter_threshold") or 0.42)
+                except Exception:
+                    pass
             if self.fake_mode:
                 if fake_delay_s is not None:
                     cfg["fake_delay_s"] = float(fake_delay_s)
@@ -616,6 +628,8 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
                     text_raw = str(s.get("raw_text") or s.get("text") or "")
                     asr_text = str(s.get("asr_text") or s.get("text") or "")
                     time_source = str(s.get("time_source") or "vad_segment")
+                    role = str(s.get("role") or "unknown")
+                    role_source = str(s.get("role_source") or "none") if role != "unknown" else "none"
                     conn.execute(
                         "INSERT INTO offline_segments (segment_id, run_id, session_id, seg_index, source_track,"
                         " start_sample, end_sample, wav_start_sample, wav_end_sample, start_ms, end_ms,"
@@ -623,7 +637,7 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
                         " model_revision, speaker_score) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (seg_id, run_id, session_id, seg_index, "offline", tl_s, tl_e, ws, we,
                          int(round(tl_s * 1000.0 / SAMPLE_RATE)), int(round(tl_e * 1000.0 / SAMPLE_RATE)),
-                         time_source, asr_text, text_raw, cluster, "unknown", "none",
+                         time_source, asr_text, text_raw, cluster, role, role_source,
                          json.dumps(flags, ensure_ascii=False), model_rev, score))
                     inserted += 1
                     for f in flags:
@@ -633,24 +647,37 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
                 if inserted == 0:
                     raise OfflineError("empty_transcript", "离线识别未产生任何可用语音段", 422)
                 cluster_meta = []
+                cluster_role_map: dict[str, tuple[str, str, str | None, float | None]] = {}
                 for c in clusters:
                     cid = str(c.get("cluster_id") or "")
                     if not cid:
                         continue
+                    c_role = str(c.get("role") or "unknown")
+                    c_src = str(c.get("role_source") or "none") if c_role != "unknown" else "none"
+                    c_name = c.get("display_name")
+                    c_name = str(c_name) if c_name else None
+                    try:
+                        c_sim = float(c["presenter_similarity"]) if c.get("presenter_similarity") is not None else None
+                    except Exception:
+                        c_sim = None
+                    cluster_role_map[cid] = (c_role, c_src, c_name, c_sim)
                     conn.execute(
                         "INSERT OR IGNORE INTO offline_speakers (run_id, session_id, cluster_id, display_name,"
                         " role, role_source, merged_into, verified, similarity, created_at, updated_at)"
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (run_id, session_id, cid, None, "unknown", "none", None, 0, None, now, now))
+                        (run_id, session_id, cid, c_name, c_role, c_src, None, 0, c_sim, now, now))
                     cluster_meta.append({"cluster_id": cid, "members": c.get("members") or [],
                                          "centroid": c.get("centroid") or [],
-                                         "duration_ms": c.get("duration_ms") or 0})
+                                         "duration_ms": c.get("duration_ms") or 0,
+                                         "role": c_role, "role_source": c_src,
+                                         "display_name": c_name, "presenter_similarity": c_sim})
                 for cid in sorted(used_clusters):
+                    c_role, c_src, c_name, c_sim = cluster_role_map.get(cid, ("unknown", "none", None, None))
                     conn.execute(
                         "INSERT OR IGNORE INTO offline_speakers (run_id, session_id, cluster_id, display_name,"
                         " role, role_source, merged_into, verified, similarity, created_at, updated_at)"
                         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (run_id, session_id, cid, None, "unknown", "none", None, 0, None, now, now))
+                        (run_id, session_id, cid, c_name, c_role, c_src, None, 0, c_sim, now, now))
                 spk_status = str(speaker_in.get("status") or ("completed" if used_clusters else "failed"))
                 flagged = conn.execute(
                     "SELECT COUNT(*) AS c FROM offline_segments WHERE run_id=? AND quality_flags != '[]'",
@@ -681,6 +708,7 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
                         } for c in (speaker_in.get("raw_clusters") or clusters)],
                         "short_segment_merges": speaker_in.get("short_segment_merges") or [],
                         "clusters": cluster_meta, "error": speaker_in.get("error") or "",
+                        "presenter": speaker_in.get("presenter") or {"available": False, "detected": False},
                     },
                     "punctuation": result.get("punctuation") or {}, "vad": result.get("vad") or {},
                     "engine": result.get("engine") or {}, "models": result.get("models") or {},

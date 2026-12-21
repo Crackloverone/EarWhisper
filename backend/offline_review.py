@@ -183,7 +183,7 @@ class OfflineReviewMixin:
                 },
                 "role_attribution_errors": role_errs,
                 "inserted_items": inserted,
-                "disclaimer": "老师提问/老师明确要求仅来自人工确认的教师发言；AI 推导建议不是老师原话。",
+                "disclaimer": "老师提问/老师明确要求仅来自人工确认或声纹确认的教师发言；AI 推导建议不是老师原话。",
                 "llm_used": False, "algorithm": "deterministic_rules_plus_confirmed_roles_and_segment_evidence",
             }
             conn.execute(
@@ -296,7 +296,7 @@ class OfflineReviewMixin:
             "audio": audio,
             "evidence_validation": validation,
             "role_attribution_errors": role_attribution_errors(items),
-            "disclaimer": "老师提问/老师明确修改要求来自人工确认的教师发言；AI 推导建议是系统生成，不是老师原话。",
+            "disclaimer": "老师提问/老师明确修改要求来自人工确认或声纹确认的教师发言；AI 推导建议是系统生成，不是老师原话。",
             "confidence_note": "confidence_or_rank 未校准，只作排序/复核优先级，不代表统计正确概率。",
         }
 
@@ -654,7 +654,7 @@ class OfflineReviewMixin:
             "llm_used": False, "llm_available_integration": False,
             "llm_note": "本轮未接入或调用 LLM；无本地模型授权/证据收益前保持确定性复盘。",
             "review_runs": runs, "review_items": items,
-            "teacher_label_policy": "仅 role_source in (manual, verified) 且 role=teacher 才标注为老师",
+            "teacher_label_policy": "仅 role_source in (manual, verified, voiceprint) 且 role=teacher 才标注为老师",
             "ai_suggestion_policy": "AI 推导建议独立类型、is_teacher_quote=false，禁止作为老师原话引用",
             "evidence_validator": "rejects missing segment_id and out-of-bounds audio ranges",
         }

@@ -50,6 +50,11 @@ export default function DefenseMode({ script, onToast }) {
   const [workbench, setWorkbench] = useState({ open: false, sid: '' })
   const [err, setErr] = useState('')
   const [capInfo, setCapInfo] = useState(null)
+  const [cues, setCues] = useState([])
+  const [alignInfo, setAlignInfo] = useState({ cue_index: 0, overall_progress: 0, pos: 0 })
+  const [presenterInfo, setPresenterInfo] = useState(null)
+  const [lastWhisper, setLastWhisper] = useState(null)
+  const [autoNotice, setAutoNotice] = useState('')
 
   const wsRef = useRef(null)
   const capRef = useRef(null)
@@ -59,6 +64,8 @@ export default function DefenseMode({ script, onToast }) {
   const phaseRef = useRef('idle')
   const endedRef = useRef(false)
   const aliveRef = useRef(true)
+  const whisperAudioRef = useRef(null)
+  const autoNoticeTimerRef = useRef(null)
 
   useEffect(() => {
     activeSidRef.current = activeSid
@@ -81,6 +88,8 @@ export default function DefenseMode({ script, onToast }) {
     return () => {
       aliveRef.current = false
       if (timerRef.current) window.clearInterval(timerRef.current)
+      if (autoNoticeTimerRef.current) window.clearTimeout(autoNoticeTimerRef.current)
+      if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } whisperAudioRef.current = null }
       if (capRef.current) { try { capRef.current.stop() } catch (e) { /* ignore */ } }
       if (wsRef.current) { try { wsRef.current.close() } catch (e) { /* ignore */ } }
     }
@@ -107,9 +116,38 @@ export default function DefenseMode({ script, onToast }) {
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)
-        if (msg.type === 'defense_state') {
+        if (msg.type === 'session_state') {
+          if (Array.isArray(msg.cues)) setCues(msg.cues)
+          if (msg.align) setAlignInfo(msg.align)
+        } else if (msg.type === 'align') {
+          setAlignInfo({
+            pos: msg.pos, cue_index: msg.cue_index, cue_offset: msg.cue_offset,
+            cue_progress: msg.cue_progress, overall_progress: msg.overall_progress,
+            finished: msg.finished,
+          })
+        } else if (msg.type === 'whisper') {
+          const w = { id: msg.id, text: msg.text || '', audio_url: msg.audio_url || '', cue_index: msg.cue_index, is_repeat: msg.is_repeat }
+          setLastWhisper(w)
+          if (w.audio_url && aliveRef.current) {
+            try {
+              if (whisperAudioRef.current) whisperAudioRef.current.pause()
+              const audio = new Audio(w.audio_url)
+              whisperAudioRef.current = audio
+              audio.play().catch(() => {})
+            } catch (e) { /* 浏览器阻止自动播放时保留文字提示 */ }
+          }
+        } else if (msg.type === 'whisper_cancel') {
+          if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } }
+        } else if (msg.type === 'defense_state') {
           if (msg.session_id) setActiveSid(msg.session_id)
           if (msg.phase) setActivePhase(msg.phase)
+          if (msg.presenter_voiceprint && msg.presenter_voiceprint.locked) setPresenterInfo(msg.presenter_voiceprint)
+          if (msg.auto && msg.message) {
+            setAutoNotice(msg.message)
+            if (autoNoticeTimerRef.current) window.clearTimeout(autoNoticeTimerRef.current)
+            autoNoticeTimerRef.current = window.setTimeout(() => setAutoNotice(''), 6000)
+            if (onToast) onToast(msg.message)
+          }
           if (msg.ended) {
             if (endedRef.current) return
             endedRef.current = true
@@ -120,6 +158,7 @@ export default function DefenseMode({ script, onToast }) {
               recording_status: msg.recording_status || {},
             })
             setElapsedMs(msg.duration_ms || 0)
+            if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } whisperAudioRef.current = null }
             if (capRef.current) { try { capRef.current.stop() } catch (e) { /* ignore */ } capRef.current = null }
             if (timerRef.current) { window.clearInterval(timerRef.current); timerRef.current = null }
             runPipelineRef.current?.(msg.session_id)
@@ -130,7 +169,7 @@ export default function DefenseMode({ script, onToast }) {
         }
       } catch (e) { /* ignore malformed */ }
     }
-  }), [script.id])
+  }), [script.id, onToast])
 
   const runPipeline = useCallback(async (sid) => {
     if (!sid) return
@@ -179,6 +218,10 @@ export default function DefenseMode({ script, onToast }) {
       setPipeline({ stage: '', progress: 0, error: '', runId: '', sid: '' })
       setElapsedMs(0)
       setActivePhase('presentation')
+      setAlignInfo({ cue_index: 0, overall_progress: 0, pos: 0 })
+      setPresenterInfo(null)
+      setLastWhisper(null)
+      setAutoNotice('')
       const cap = new AudioCapture({
         onChunk: (buf) => {
           const sock = wsRef.current
@@ -234,6 +277,11 @@ export default function DefenseMode({ script, onToast }) {
   const running = phase === 'recording'
   const stepIndex = PIPELINE_STEPS.findIndex((s) => s.key === pipeline.stage)
   const pipelineBusy = ['transcribing', 'speaker', 'reviewing', 'minutes', 'starting', 'loading', 'vad', 'loading_models', 'asr', 'punc'].includes(pipeline.stage)
+  const cueList = cues.length ? cues : (script?.cues || [])
+  const activeCueIndex = Math.max(0, Math.min(Math.max(0, cueList.length - 1), Number(alignInfo?.cue_index) || 0))
+  const currentCue = cueList[activeCueIndex]
+  const nextCue = cueList[activeCueIndex + 1]
+  const overallPct = Math.max(0, Math.min(100, Math.round((Number(alignInfo?.overall_progress) || 0) * 100)))
 
   return (
     <div className="defense-mode">
@@ -318,6 +366,55 @@ export default function DefenseMode({ script, onToast }) {
           </ol>
         </div>
       </section>
+
+      {autoNotice ? (
+        <div className="defense-auto-notice" role="status">
+          <Sparkles size={15} /> {autoNotice}
+        </div>
+      ) : null}
+
+      {running ? (
+        <section className="defense-script-card">
+          <div className="defense-script-head">
+            <h4><FileAudio size={15} /> 演讲稿 · 与演讲模式同步提词</h4>
+            <div className="defense-script-meta">
+              {presenterInfo && presenterInfo.locked ? (
+                <span className="defense-vp-chip is-locked"><ShieldCheck size={13} /> 主讲人声纹已锁定</span>
+              ) : (
+                <span className="defense-vp-chip"><Loader2 size={13} className="spin" /> 正在采集主讲人声纹…</span>
+              )}
+              <span className="tw-muted">进度 {overallPct}%</span>
+            </div>
+          </div>
+          <div className="tw-progress"><i style={{ width: `${overallPct}%` }} /></div>
+          {activePhase === 'presentation' ? (
+            <div className="defense-script-body">
+              <div className="defense-cue-now">
+                <span className="defense-cue-tag">当前句 · 第 {activeCueIndex + 1}/{Math.max(1, cueList.length)} 句</span>
+                <p>{currentCue?.text || '等待开始汇报…'}</p>
+              </div>
+              {nextCue ? (
+                <div className="defense-cue-next">
+                  <span>下一句</span>
+                  <p>{nextCue.text}</p>
+                </div>
+              ) : null}
+              {lastWhisper?.text ? (
+                <div className="defense-whisper-live">
+                  <span><Sparkles size={13} /> 耳返提词{lastWhisper.is_repeat ? '（再次提醒）' : ''}</span>
+                  <p>{lastWhisper.text}</p>
+                </div>
+              ) : (
+                <p className="tw-muted defense-script-tip">停顿或忘词时会像演讲模式一样自动给出耳语提示；讲到稿末或说出「我的汇报到此结束」将自动进入答辩提问环节。</p>
+              )}
+            </div>
+          ) : (
+            <p className="defense-qa-banner">
+              <Users size={15} /> 已进入答辩提问/点评环节：系统正根据汇报阶段锁定的主讲人声纹，区分<b>主讲人</b>与<b>其他发言人（评委）</b>，并在纪要与转写记录中分别标注。
+            </p>
+          )}
+        </section>
+      ) : null}
 
       {phase === 'ended' && endedInfo ? (
         <section className="defense-result-card">

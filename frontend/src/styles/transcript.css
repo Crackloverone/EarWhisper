@@ -380,3 +380,23 @@
   .console-main.defense-main { padding: 14px 12px 48px; }
   .top-mode-tab .icon-kbd { display: none; }
 }
+/* 答辩汇报提词与声纹角色提示 */
+.defense-auto-notice { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 12px; background: #fff3e6; border: 1px solid rgba(207, 65, 27, 0.35); color: var(--orange-deep); font-size: 13px; font-weight: 700; }
+.defense-script-card { background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--radius-xl); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow-card); }
+.defense-script-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.defense-script-head h4 { margin: 0; display: flex; align-items: center; gap: 6px; font-size: 14px; }
+.defense-script-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.defense-vp-chip { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 9px; font-size: 11.5px; font-weight: 700; background: var(--paper-deep); color: var(--muted); }
+.defense-vp-chip.is-locked { background: var(--green-soft); color: #285c3c; }
+.defense-script-body { display: flex; flex-direction: column; gap: 10px; }
+.defense-cue-now { border: 1px solid rgba(207, 65, 27, 0.28); background: #fffaf3; border-radius: 12px; padding: 12px 14px; }
+.defense-cue-tag { font-size: 11.5px; font-weight: 700; color: var(--orange-deep); }
+.defense-cue-now p { margin: 6px 0 0; font-family: var(--font-serif); font-size: 20px; line-height: 1.7; color: var(--ink); }
+.defense-cue-next { border-left: 3px solid var(--line-strong); padding-left: 12px; }
+.defense-cue-next span { font-size: 11.5px; color: var(--muted); }
+.defense-cue-next p { margin: 3px 0 0; font-size: 14px; line-height: 1.65; color: var(--muted); }
+.defense-whisper-live { border-radius: 12px; background: #1f1c18; color: #fff3e0; padding: 10px 13px; display: flex; flex-direction: column; gap: 5px; }
+.defense-whisper-live span { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 700; color: #ffb27d; }
+.defense-whisper-live p { margin: 0; font-size: 15px; line-height: 1.65; }
+.defense-script-tip { margin: 0; font-size: 12px; line-height: 1.6; }
+.defense-qa-banner { margin: 0; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 11px 13px; border-radius: 12px; background: var(--green-soft); color: #275a3a; font-size: 13px; line-height: 1.55; }

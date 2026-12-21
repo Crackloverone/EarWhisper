@@ -304,6 +304,67 @@ def cluster_embeddings(embs: list, threshold: float, max_speakers: int) -> tuple
     return labels, infos
 
 
+def assign_presenter_roles(infos: list, segments: list, emb_seg_positions: list,
+                           emb_list: list, presenter_vec, threshold: float) -> dict:
+    """依据汇报阶段主讲人声纹，把声纹簇/分段标为主讲人（student）或其他发言人（teacher）。
+
+    返回 presenter_info；不修改 infos / segments 中的文本与时间。余弦相似度低于阈值时不强行判定。
+    """
+    import numpy as np
+    presenter_info: dict = {"available": False, "detected": False, "threshold": float(threshold)}
+    if presenter_vec is None:
+        return presenter_info
+    pv = np.asarray(presenter_vec, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(pv))
+    if norm <= 1e-8 or pv.size == 0:
+        return presenter_info
+    pv = pv / norm
+    presenter_info["available"] = True
+    seg_sim: dict[int, float] = {}
+    for m, seg_pos in enumerate(emb_seg_positions):
+        try:
+            sim = float(np.dot(emb_list[m], pv))
+        except Exception:
+            sim = 0.0
+        seg_sim[seg_pos] = sim
+        segments[seg_pos]["presenter_similarity"] = round(sim, 4)
+    best_cid, best_score = None, -2.0
+    for info in infos:
+        vals = [seg_sim.get(emb_seg_positions[m], 0.0) for m in info.get("members") or []]
+        mean_sim = float(np.mean(vals)) if vals else -2.0
+        info["presenter_similarity"] = round(mean_sim, 4)
+        if mean_sim > best_score:
+            best_cid, best_score = info.get("cluster_id"), mean_sim
+    if best_cid is None or best_score < float(threshold):
+        return presenter_info
+    presenter_info["detected"] = True
+    presenter_info["cluster_id"] = best_cid
+    presenter_info["similarity"] = round(best_score, 4)
+    presenter_info["label"] = "主讲人"
+    # 同一主讲人可能因环境变化被拆成多个簇：簇均值达到阈值的都归为主讲人
+    presenter_cids = {
+        info["cluster_id"] for info in infos
+        if float(info.get("presenter_similarity") or -2.0) >= float(threshold)
+    }
+    presenter_cids.add(best_cid)
+    presenter_info["cluster_ids"] = sorted(presenter_cids)
+    other_idx = 0
+    for info in infos:
+        is_presenter = info["cluster_id"] in presenter_cids
+        info["role"] = "student" if is_presenter else "teacher"
+        info["role_source"] = "voiceprint"
+        if is_presenter:
+            info["display_name"] = "主讲人"
+        else:
+            info["display_name"] = f"评委 {chr(65 + (other_idx % 26))}" + ("" if other_idx < 26 else str(other_idx // 26))
+            other_idx += 1
+        for m in info.get("members") or []:
+            pos = emb_seg_positions[m]
+            segments[pos]["role"] = info["role"]
+            segments[pos]["role_source"] = "voiceprint"
+    return presenter_info
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", required=True)
@@ -485,6 +546,12 @@ def main() -> int:
                 speaker_info["short_segment_merges"] = []
                 speaker_info["cluster_count_raw"] = len(speaker_info["clusters"])
                 speaker_info["cluster_count_final"] = len(speaker_info["clusters"])
+                # 主讲人声纹角色：汇报阶段锁定主讲人声纹，答辩阶段逐簇/逐段比对区分主讲人与其他人
+                pv_raw = cfg.get("presenter_embedding")
+                pv = pv_raw if (isinstance(pv_raw, list) and len(pv_raw) >= 32) else None
+                speaker_info["presenter"] = assign_presenter_roles(
+                    speaker_info["clusters"], segments, emb_seg_positions, emb_list,
+                    pv, float(cfg.get("presenter_threshold", 0.42)))
             else:
                 speaker_info["status"] = "failed"
                 speaker_info["error"] = speaker_info["error"] or "没有可用的语音嵌入"

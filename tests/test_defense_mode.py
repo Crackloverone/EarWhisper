@@ -119,3 +119,67 @@ def test_minutes_fallback_and_llm_paths(tmp_path, monkeypatch):
     assert "为什么选择这个题目" in llm.prompts[0][1]
     saved = defense_minutes.load_minutes("run_test")
     assert saved and saved["llm_used"] is True
+
+def test_defense_auto_flow_detects_end_phrase_and_script_finished():
+    from backend.defense_flow import detect_auto_qa, detect_end_phrase
+
+    assert detect_end_phrase("各位老师，我的汇报到此结束，谢谢！") == "我的汇报到此结束"
+    assert detect_end_phrase("以上就是我的答辩，感谢各位老师") == "感谢各位老师"
+    assert detect_end_phrase("今天主要讲系统整体架构") == ""
+    assert detect_auto_qa({"type": "align", "finished": True})["reason"] == "script_finished"
+    hit = detect_auto_qa({"type": "asr", "final": "我的汇报到此结束", "partial": ""})
+    assert hit and hit["reason"] == "end_phrase" and "我的汇报到此结束" in hit["phrase"]
+    assert detect_auto_qa({"type": "asr", "partial": "接下来介绍"}) is None
+    assert detect_auto_qa({"type": "session_state", "finished": True}) is None
+
+
+def test_defense_session_update_model_config(tmp_path):
+    mgr = DefenseSessionManager(tmp_path)
+    sid = "ds_cfg_test"
+    mgr.create_session(sid, title="声纹配置", model_config={"scene_mode": "defense"})
+    mgr.update_model_config(sid, {"presenter_embedding": [0.1, 0.2], "presenter_threshold": 0.42})
+    cfg = json.loads(mgr.get_session(sid)["model_config"])
+    assert cfg["scene_mode"] == "defense"
+    assert cfg["presenter_embedding"] == [0.1, 0.2] and cfg["presenter_threshold"] == 0.42
+
+
+def test_assign_presenter_roles_voiceprint():
+    from backend.offline_worker import assign_presenter_roles
+
+    # 三个说话人簇：0=主讲人（与主讲人声纹高度相似），1/2=评委（相似度低）
+    presenter = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    embs = [
+        np.array([0.98, 0.2, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.9, 0.35, 0.1, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+    ]
+    embs = [e / np.linalg.norm(e) for e in embs]
+    infos = [
+        {"cluster_id": "spk_0", "members": [0, 2]},
+        {"cluster_id": "spk_1", "members": [1]},
+        {"cluster_id": "spk_2", "members": [3]},
+    ]
+    segments = [{"index": i} for i in range(4)]
+    positions = [0, 1, 2, 3]
+    info = assign_presenter_roles(infos, segments, positions, embs, presenter.tolist(), 0.42)
+    assert info["detected"] is True and info["cluster_id"] == "spk_0"
+    by_cid = {x["cluster_id"]: x for x in infos}
+    assert by_cid["spk_0"]["role"] == "student" and by_cid["spk_0"]["display_name"] == "主讲人"
+    assert by_cid["spk_1"]["role"] == "teacher" and by_cid["spk_1"]["role_source"] == "voiceprint"
+    assert by_cid["spk_2"]["role"] == "teacher" and by_cid["spk_2"]["display_name"].startswith("评委")
+    assert segments[0]["role"] == "student" and segments[2]["role"] == "student"
+    assert segments[1]["role"] == "teacher" and segments[3]["role"] == "teacher"
+
+
+def test_assign_presenter_roles_requires_confident_match():
+    from backend.offline_worker import assign_presenter_roles
+
+    presenter = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    embs = [np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)]
+    infos = [{"cluster_id": "spk_0", "members": [0]}]
+    segments = [{"index": 0}]
+    info = assign_presenter_roles(infos, segments, [0], embs, presenter.tolist(), 0.42)
+    assert info["available"] is True and info["detected"] is False
+    assert "role" not in segments[0]
+    assert "role" not in infos[0]

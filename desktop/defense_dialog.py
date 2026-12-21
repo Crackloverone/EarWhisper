@@ -117,6 +117,10 @@ class DefenseDialog(QDialog):
         self._ending = False
         self._started_at = 0.0
         self._closing = False
+        self._cues: list[dict[str, Any]] = []
+        self._align: dict[str, Any] = {}
+        self._whisper_text = ""
+        self._presenter_locked = False
         self.setWindowTitle("答辩模式 · EarWhisper")
         self.resize(780, 680)
         self.setMinimumSize(680, 560)
@@ -163,6 +167,21 @@ class DefenseDialog(QDialog):
         cv.addLayout(row)
         self.status_label = _hint("准备就绪：点击「开始答辩录音」")
         cv.addWidget(self.status_label)
+        self.voiceprint_label = _hint("主讲人声纹：汇报开始后自动采集")
+        cv.addWidget(self.voiceprint_label)
+        self.prompt_label = QLabel("演讲稿提词：开始汇报后与演讲模式同步对齐，停顿自动耳语提示")
+        self.prompt_label.setWordWrap(True)
+        self.prompt_label.setStyleSheet(
+            "background: #fffaf3; border: 1px solid #e8d9c4; border-radius: 10px; padding: 10px 12px;"
+            " font-size: 14px; line-height: 1.6; color: #2a241c;")
+        self.prompt_label.setMinimumHeight(58)
+        cv.addWidget(self.prompt_label)
+        self.whisper_label = QLabel("")
+        self.whisper_label.setWordWrap(True)
+        self.whisper_label.setStyleSheet(
+            "background: #1f1c18; color: #fff3e0; border-radius: 10px; padding: 9px 12px; font-size: 13px;")
+        self.whisper_label.setVisible(False)
+        cv.addWidget(self.whisper_label)
         btns = QHBoxLayout()
         btns.setSpacing(10)
         self.start_btn = _button("开始答辩录音", "primary")
@@ -231,8 +250,17 @@ class DefenseDialog(QDialog):
         self._starting = True
         self._ending = False
         self._sid = ""
+        self._cues = []
+        self._align = {}
+        self._whisper_text = ""
+        self._presenter_locked = False
         self.minutes_view.clear()
         self.timer_label.setText("00:00")
+        self.voiceprint_label.setText("主讲人声纹：汇报开始后自动采集")
+        self.voiceprint_label.setStyleSheet("")
+        self.whisper_label.setVisible(False)
+        self.whisper_label.setText("")
+        self.prompt_label.setText("演讲稿提词：开始汇报后与演讲模式同步对齐，停顿自动耳语提示")
         payload = {
             "type": "defense_session",
             "action": "start",
@@ -251,6 +279,13 @@ class DefenseDialog(QDialog):
         self._update_buttons()
 
     def handle_state(self, msg: dict[str, Any]) -> None:
+        if msg.get("presenter_voiceprint") and (msg.get("presenter_voiceprint") or {}).get("locked"):
+            self._presenter_locked = True
+            self.voiceprint_label.setText("主讲人声纹：已锁定（答辩环节自动区分主讲人与其他人）")
+            self.voiceprint_label.setStyleSheet("color: #2f6b3f;")
+        if msg.get("auto") and msg.get("message") and self._recording:
+            self._set_status(str(msg.get("message")), "ok")
+            self._update_prompt()
         if msg.get("ended"):
             self._ending = False
             self._recording = False
@@ -289,6 +324,7 @@ class DefenseDialog(QDialog):
             self.phase_combo.blockSignals(True)
             self.phase_combo.setCurrentIndex(idx)
             self.phase_combo.blockSignals(False)
+            self._update_prompt()
             self._set_status("正在录音 · 可随时切换阶段，结束后自动生成纪要", "ok")
             self._update_buttons()
         elif sid and self._recording:
@@ -298,6 +334,57 @@ class DefenseDialog(QDialog):
                 self.phase_combo.blockSignals(True)
                 self.phase_combo.setCurrentIndex(idx)
                 self.phase_combo.blockSignals(False)
+                self._update_prompt()
+
+    def handle_session_message(self, msg: dict[str, Any]) -> None:
+        """接收汇报阶段与演讲模式一致的提词器实时消息（session_state/align/whisper）。"""
+        if not self._recording:
+            return
+        mtype = str(msg.get("type") or "")
+        if mtype == "session_state":
+            if isinstance(msg.get("cues"), list) and msg.get("cues"):
+                self._cues = list(msg.get("cues") or [])
+            if isinstance(msg.get("align"), dict):
+                self._align = dict(msg.get("align") or {})
+            self._update_prompt()
+        elif mtype == "align":
+            self._align = {k: msg.get(k) for k in (
+                "pos", "cue_index", "cue_offset", "cue_progress", "overall_progress", "finished")}
+            if not self._whisper_text:
+                self._update_prompt()
+        elif mtype == "whisper":
+            self._whisper_text = str(msg.get("text") or "")
+            if self._whisper_text:
+                self.whisper_label.setText(f"耳返提词（{'再次提醒' if msg.get('is_repeat') else '轻声提示'}）：{self._whisper_text}")
+                self.whisper_label.setVisible(True)
+        elif mtype in ("whisper_cancel", "resume", "jump"):
+            self._whisper_text = ""
+            self.whisper_label.setVisible(False)
+            self._update_prompt()
+
+    def _update_prompt(self) -> None:
+        if not self._cues:
+            return
+        try:
+            idx = int(self._align.get("cue_index") or 0)
+        except Exception:
+            idx = 0
+        idx = max(0, min(len(self._cues) - 1, idx))
+        cur = str((self._cues[idx] or {}).get("text") or "")
+        nxt = str((self._cues[idx + 1] or {}).get("text") or "") if idx + 1 < len(self._cues) else ""
+        prog = int(round(max(0.0, min(1.0, float(self._align.get("overall_progress") or 0.0))) * 100))
+        phase = str(self._phase_id() or "presentation")
+        if phase != "presentation":
+            self.prompt_label.setText("已进入答辩提问/点评环节：按汇报阶段锁定的主讲人声纹，区分主讲人与其他发言人，记录与纪要分别标注。")
+            return
+        text = f"【当前句 {idx + 1}/{len(self._cues)} · 进度 {prog}%】{cur}"
+        if nxt:
+            text += f"\n【下一句】{nxt}"
+        self.prompt_label.setText(text)
+
+    def _phase_id(self) -> str:
+        pid, _label = PHASE_LABELS[self.phase_combo.currentIndex()] if self.phase_combo.currentIndex() >= 0 else ("presentation", "")
+        return pid
 
     def _on_phase_changed(self, index: int) -> None:
         if not self._recording or self._ending or index < 0:

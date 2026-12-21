@@ -371,6 +371,28 @@ class DefenseSessionManager:
             self._conn.commit()
         return self.get_session(session_id)
 
+    def update_model_config(self, session_id: str, patch: dict) -> dict | None:
+        """合并会话 model_config（如汇报阶段锁定的主讲人声纹向量）。"""
+        if not patch:
+            return self.get_session(session_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT model_config FROM defense_sessions WHERE session_id=?", (session_id,)).fetchone()
+            if row is None:
+                return None
+            try:
+                cfg = json.loads(row["model_config"] or "{}")
+            except Exception:
+                cfg = {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+            cfg.update(patch)
+            self._conn.execute(
+                "UPDATE defense_sessions SET model_config=? WHERE session_id=?",
+                (json.dumps(cfg, ensure_ascii=False), session_id))
+            self._conn.commit()
+        return self.get_session(session_id)
+
     def get_session(self, session_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(

@@ -1634,6 +1634,11 @@ class MainWindow(QMainWindow):
             if self._defense_dialog is not None:
                 self._defense_dialog.handle_state(msg)
             return
+        if self._defense_dialog is not None and mtype in ("session_state", "align", "whisper", "whisper_cancel", "resume", "jump"):
+            try:
+                self._defense_dialog.handle_session_message(msg)
+            except Exception:
+                pass
         if mtype == "session_state":
             if msg.get("script_id") and self.script and str(msg.get("script_id")) != str(self.script.get("id")):
                 return
@@ -2742,6 +2747,9 @@ class MainWindow(QMainWindow):
 
     def _maybe_show_summary(self, force: bool = False) -> None:
         if self._summarizing or self._closing:
+            return
+        # 答辩录音进行中：汇报稿末自动进入答辩环节，不弹出演讲总结框打断
+        if self._defense_dialog is not None and self._defense_dialog.is_recording:
             return
         if not force and self._auto_summary_shown:
             return
