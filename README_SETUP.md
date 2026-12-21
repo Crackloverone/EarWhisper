@@ -362,4 +362,4 @@ python -X utf8 -m pytest tests -q -p no:cacheprovider
 
 ---
 
-*最后更新：2026-12-21 · 对应版本：EarWhisper v1.4.1（轻量化仓库，模型仍需按本文自行下载）*
+*最后更新：2026-12-21 · 对应版本：EarWhisper v1.4.2（轻量化仓库，模型仍需按本文自行下载）*

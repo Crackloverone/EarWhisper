@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PyQt5.QtCore import QEvent, QPoint, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QIcon, QKeySequence, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QShortcut, QSizePolicy, QSplitter, QStackedWidget, QTextEdit,
+    QScrollArea, QShortcut, QSizePolicy, QSlider, QSplitter, QStackedWidget, QTextEdit,
     QVBoxLayout, QWidget,
 )
 
@@ -104,6 +104,18 @@ def _fmt_ms(value: Any) -> str:
     return f"{int(round(num))} ms"
 
 
+def _fmt_estimate(seconds: Any) -> str:
+    try:
+        total = max(0, int(round(float(seconds or 0))))
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        return "约 1 分钟"
+    if total < 60:
+        return f"约 {total} 秒"
+    return f"约 {int(round(total / 60.0))} 分钟"
+
+
 def _spoken_raw_prefix_len(text: str, consumed: int) -> int:
     """按规范化字符数粗略估算原文已讲到第几个字符。"""
     text = text or ""
@@ -121,8 +133,71 @@ def _spoken_raw_prefix_len(text: str, consumed: int) -> int:
     return len(text) if count <= consumed else 0
 
 
+class MicMeter(QWidget):
+    """右栏「实时听到」标题旁的 8 格麦克风电平条。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._level = 0.0
+        self.setFixedSize(76, 16)
+        self.setToolTip("麦克风输入电平")
+
+    def set_level(self, level: float) -> None:
+        try:
+            value = max(0.0, min(1.0, float(level)))
+        except (TypeError, ValueError):
+            value = 0.0
+        if abs(value - self._level) < 0.01:
+            return
+        self._level = value
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        heights = [4, 5, 6, 8, 9, 11, 12, 14]
+        for i, h in enumerate(heights):
+            on = self._level > (i + 0.5) / 8.0
+            if on:
+                color = QColor("#d76038") if i >= 6 else QColor("#4d7b68")
+            else:
+                color = QColor(23, 22, 18, 30)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(color)
+            x = i * 9
+            painter.drawRoundedRect(x, 16 - h, 4, h, 2, 2)
+        painter.end()
+
+
+class WaveBars(QWidget):
+    """耳返卡底部装饰波形。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedHeight(20)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        n = 34
+        width = max(1, self.width())
+        slot = width / float(n)
+        bar_w = max(2.0, slot - 3.0)
+        for i in range(n):
+            h = int(5 + ((i * 37) % 17))
+            alpha = 82 if i % 5 == 0 else 56
+            painter.setBrush(QColor(242, 195, 107, alpha))
+            x = int(i * slot)
+            painter.drawRoundedRect(x, 20 - h, max(2, int(bar_w)), h, 2, 2)
+        painter.end()
+
+
 class CueItem(QFrame):
     """左侧提词台里的单个提示句。"""
+
+    clicked = pyqtSignal(int)
 
     def __init__(self, cue: dict[str, Any], language: str = "zh", parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -133,10 +208,11 @@ class CueItem(QFrame):
         self._sig: tuple[Any, ...] = ()
         self.setObjectName("CueItem")
         self.setProperty("state", "todo")
+        self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(9, 8, 9, 9)
+        layout.setSpacing(7)
         self.index_label = QLabel(f"{self.index + 1:02d}")
         self.index_label.setObjectName("CueIndex")
         self.index_label.setFixedWidth(24)
@@ -166,12 +242,17 @@ class CueItem(QFrame):
             rest = html.escape(text[cut:])
             self.text_label.setTextFormat(Qt.RichText)
             self.text_label.setText(
-                f'<span style="color:#a79a89;font-weight:400;">{prefix}</span>'
-                f'<span style="color:#1f1b16;font-weight:600;">{rest}</span>'
+                f'<span style="color:#9a9384;font-weight:400;">{prefix}</span>'
+                f'<span style="color:#fff8ee;font-weight:600;">{rest}</span>'
             )
         else:
             self.text_label.setTextFormat(Qt.PlainText)
             self.text_label.setText(text)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.index)
+        super().mouseReleaseEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -226,7 +307,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("耳语提词 · 原生桌面版")
         self._set_window_icon()
-        self.setMinimumSize(1180, 720)
+        self.setMinimumSize(1240, 720)
         self._size_and_center()
 
         self.player = SoundPlayer(self)
@@ -344,11 +425,11 @@ class MainWindow(QMainWindow):
     def _size_and_center(self) -> None:
         screen = QApplication.primaryScreen()
         if screen is None:
-            self.resize(1360, 860)
+            self.resize(1480, 900)
             return
         avail = screen.availableGeometry()
-        width = min(1480, max(1180, avail.width() - 100))
-        height = min(920, max(720, avail.height() - 90))
+        width = min(1560, max(1260, avail.width() - 80))
+        height = min(940, max(740, avail.height() - 80))
         self.resize(min(width, avail.width()), min(height, avail.height()))
         frame = self.frameGeometry()
         frame.moveCenter(avail.center())
@@ -366,20 +447,23 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_header())
 
         body = QWidget()
+        body.setObjectName("BodyArea")
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(18, 14, 18, 12)
+        body_layout.setContentsMargins(18, 14, 18, 16)
         body_layout.setSpacing(0)
         root.addWidget(body, 1)
 
         self.splitter = QSplitter(Qt.Horizontal)
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(10)
+        self.splitter.setHandleWidth(7)
         body_layout.addWidget(self.splitter)
-        self.splitter.addWidget(self._build_left_column())
+        self.splitter.addWidget(self._build_cue_panel())
+        self.splitter.addWidget(self._build_center_column())
         self.splitter.addWidget(self._build_right_column())
-        self.splitter.setStretchFactor(0, 3)
-        self.splitter.setStretchFactor(1, 2)
-        self.splitter.setSizes([800, 430])
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setSizes([252, 800, 342])
 
         self.toast_label = QLabel(central)
         self.toast_label.setObjectName("ToastLabel")
@@ -393,16 +477,9 @@ class MainWindow(QMainWindow):
         self._sync_header_scripts()
         self._refresh_health_derived()
 
-    def _build_header(self) -> QWidget:
-        header = QFrame()
-        header.setObjectName("HeaderBar")
-        header.setFixedHeight(64)
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(20, 8, 18, 8)
-        layout.setSpacing(10)
-
+    def _brand_icon(self) -> QWidget:
         icon_label = QLabel()
-        icon_label.setFixedSize(38, 38)
+        icon_label.setFixedSize(34, 34)
         icon_paths = [
             Path(__file__).resolve().parent / "icon.png",
             Path(self.layout.get("app_dir") or ".") / "desktop" / "icon.png",
@@ -413,140 +490,142 @@ class MainWindow(QMainWindow):
         pix = QPixmap()
         for path in icon_paths:
             if path.is_file() and pix.load(str(path)):
-                icon_label.setPixmap(pix.scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                icon_label.setPixmap(pix.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation))
                 break
         if pix.isNull():
             icon_label.setText("EW")
             icon_label.setAlignment(Qt.AlignCenter)
             icon_label.setStyleSheet(
-                f"background:{ACCENT}; color:#fff8ef; border-radius:10px; font-weight:800; font-size:13px;"
+                f"background:{ACCENT}; color:#fff8ef; border-radius:10px; font-weight:800; font-size:12px;"
             )
-        layout.addWidget(icon_label)
+        return icon_label
+
+    def _build_header(self) -> QWidget:
+        """顶栏：品牌 + 稿本标题/场景 + 状态与工具（对齐 Web 的 console-top）。"""
+        header = QFrame()
+        header.setObjectName("HeaderBar")
+        header.setFixedHeight(64)
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(18, 7, 18, 7)
+        layout.setSpacing(9)
+
+        layout.addWidget(self._brand_icon())
 
         brand = QVBoxLayout()
         brand.setSpacing(0)
         brand_title = QLabel("EarWhisper")
         brand_title.setObjectName("BrandTitle")
-        brand_sub = QLabel("原生桌面端 · 只听耳朵的提词助手")
+        brand_sub = QLabel("原生桌面端")
         brand_sub.setObjectName("BrandSub")
         brand.addWidget(brand_title)
         brand.addWidget(brand_sub)
         layout.addLayout(brand)
-        layout.addSpacing(6)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.VLine)
-        sep.setStyleSheet("color: #e6dccd;")
-        sep.setFixedHeight(28)
+        sep.setObjectName("TopDivider")
+        sep.setFixedHeight(26)
         layout.addWidget(sep)
 
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        self.top_script_title = QLabel("正在加载稿本…")
+        self.top_script_title.setObjectName("TopTitle")
+        self.top_script_title.setMinimumWidth(120)
+        title_col.addWidget(self.top_script_title)
+        sub_row = QHBoxLayout()
+        sub_row.setSpacing(6)
+        self.scene_chip = _button("演讲提词", "chip")
+        self.scene_chip.setToolTip("切换使用场景（B）")
+        self.scene_chip.clicked.connect(self.switch_scene)
+        sub_row.addWidget(self.scene_chip)
+        self.top_meta_label = QLabel("0 句")
+        self.top_meta_label.setObjectName("SmallMuted")
+        sub_row.addWidget(self.top_meta_label)
+        self.speaker_chip = QLabel("声纹待锁定")
+        self.speaker_chip.setObjectName("TopSub")
+        sub_row.addWidget(self.speaker_chip)
+        sub_row.addStretch(1)
+        title_col.addLayout(sub_row)
+        layout.addLayout(title_col, 1)
+
+        self.edit_btn = _button("编辑", "ghost", "sm")
+        self.edit_btn.setToolTip("编辑当前稿本")
+        self.edit_btn.clicked.connect(self.open_edit_script)
+        layout.addWidget(self.edit_btn)
+
         self.script_combo = QComboBox()
-        self.script_combo.setMinimumWidth(220)
-        self.script_combo.setMaximumWidth(330)
+        self.script_combo.setMinimumWidth(128)
+        self.script_combo.setMaximumWidth(178)
         self.script_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.script_combo.setToolTip("切换稿本（Ctrl+O）")
         self.script_combo.currentIndexChanged.connect(self._on_script_combo_changed)
         layout.addWidget(self.script_combo)
 
-        self.new_btn = _button("新建", "ghost", "sm")
+        self.new_btn = _button("＋ 新建", "ghost", "sm")
         self.new_btn.setToolTip("新建稿本（Ctrl+N）")
         self.new_btn.clicked.connect(self.open_new_script)
         layout.addWidget(self.new_btn)
-        self.edit_btn = _button("编辑", "ghost", "sm")
-        self.edit_btn.setToolTip("编辑当前稿本")
-        self.edit_btn.clicked.connect(self.open_edit_script)
-        layout.addWidget(self.edit_btn)
         self.delete_btn = _button("删除", "ghost", "sm")
         self.delete_btn.setToolTip("删除当前自定义稿本")
         self.delete_btn.clicked.connect(self.delete_current_script)
         layout.addWidget(self.delete_btn)
-
-        layout.addStretch(1)
 
         self.conn_label = QLabel("连接中…")
         self.conn_label.setObjectName("StatusPill")
         self.conn_label.setProperty("tone", "warn")
         layout.addWidget(self.conn_label)
 
+        self.model_chip = QLabel("原句直提")
+        self.model_chip.setObjectName("TopModel")
+        layout.addWidget(self.model_chip)
+
+        offline = QLabel("本地离线")
+        offline.setObjectName("TopOffline")
+        layout.addWidget(offline)
+
+        self.shortcuts_btn = _button("快捷键 ?", "ghost", "sm")
+        self.shortcuts_btn.setToolTip("查看快捷键（? / F1）")
+        self.shortcuts_btn.clicked.connect(self.open_shortcuts)
+        layout.addWidget(self.shortcuts_btn)
         self.settings_btn = _button("设置", "ghost", "sm")
         self.settings_btn.setToolTip("打开设置（Ctrl+,）")
         self.settings_btn.clicked.connect(self.open_settings)
         layout.addWidget(self.settings_btn)
-        self.shortcuts_btn = _button("快捷键 ?", "ghost", "sm")
-        self.shortcuts_btn.clicked.connect(self.open_shortcuts)
-        layout.addWidget(self.shortcuts_btn)
-        self.fullscreen_btn = _button("全屏（F）", "ghost", "sm")
+        self.fullscreen_btn = _button("全屏 F", "ghost", "sm")
+        self.fullscreen_btn.setToolTip("切换全屏（F）")
         self.fullscreen_btn.clicked.connect(self.toggle_fullscreen)
         layout.addWidget(self.fullscreen_btn)
         return header
 
-    def _build_left_column(self) -> QWidget:
-        left = QWidget()
-        layout = QVBoxLayout(left)
+    def _build_cue_panel(self) -> QWidget:
+        """左栏：独立提词稿列表（对齐 Web 的 cue-panel）。"""
+        panel = QFrame()
+        panel.setObjectName("CuePanel")
+        panel.setMinimumWidth(220)
+        panel.setMaximumWidth(318)
+        layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(0)
 
-        stage = QFrame()
-        stage.setObjectName("StageCard")
-        self.stage_card = stage
-        sl = QVBoxLayout(stage)
-        sl.setContentsMargins(18, 14, 18, 14)
-        sl.setSpacing(10)
-        layout.addWidget(stage, 1)
-
-        # 顶部状态行
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self.status_pill = QLabel("准备就绪")
-        self.status_pill.setObjectName("StatusPill")
-        self.status_pill.setProperty("tone", "idle")
-        top.addWidget(self.status_pill)
-        self.progress_label = QLabel("第 1 / 1 句 · 0%")
-        self.progress_label.setObjectName("ProgressLabel")
-        top.addWidget(self.progress_label)
-        self.elapsed_label = QLabel("00:00")
-        self.elapsed_label.setObjectName("Mono")
-        top.addWidget(self.elapsed_label)
-        top.addStretch(1)
-        self.threshold_label = QLabel("阈值 2.0s")
-        self.threshold_label.setObjectName("SmallMuted")
-        top.addWidget(self.threshold_label)
-        self.scene_chip = _button("演讲提词", "chip")
-        self.scene_chip.setToolTip("切换使用场景（B）")
-        self.scene_chip.clicked.connect(self.switch_scene)
-        top.addWidget(self.scene_chip)
-        self.veil_toggle_btn = _button("显示稿件", "chip")
-        self.veil_toggle_btn.setToolTip("背诵模式可随时查看或重新遮住稿件")
-        self.veil_toggle_btn.clicked.connect(self.toggle_veil)
-        self.veil_toggle_btn.setVisible(False)
-        top.addWidget(self.veil_toggle_btn)
-        sl.addLayout(top)
-
-        # 稿本标题行
-        title_row = QHBoxLayout()
-        title_row.setSpacing(8)
-        self.script_title_label = QLabel("正在加载稿本…")
-        self.script_title_label.setStyleSheet("font-size: 19px; font-weight: 700; color: #1f1b16;")
-        title_row.addWidget(self.script_title_label, 1)
-        self.speaker_chip = QLabel("声纹待锁定")
-        self.speaker_chip.setObjectName("SmallMuted")
-        title_row.addWidget(self.speaker_chip)
-        self.model_chip = QLabel("原句直提")
-        self.model_chip.setObjectName("SmallMuted")
-        title_row.addWidget(self.model_chip)
-        sl.addLayout(title_row)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 1000)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(5)
-        sl.addWidget(self.progress_bar)
-
-        # 提词台主体：稿件列表 / 背诵遮罩
-        self.stage_stack = QStackedWidget()
-        self.stage_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        sl.addWidget(self.stage_stack, 1)
+        head = QFrame()
+        head.setObjectName("CueHead")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(15, 13, 15, 11)
+        hl.setSpacing(8)
+        left_col = QVBoxLayout()
+        left_col.setSpacing(3)
+        self.cue_kicker = QLabel("提词稿")
+        self.cue_kicker.setObjectName("PanelKicker")
+        self.cue_summary = QLabel("0 句 · 按段落")
+        self.cue_summary.setObjectName("CueSummary")
+        left_col.addWidget(self.cue_kicker)
+        left_col.addWidget(self.cue_summary)
+        hl.addLayout(left_col, 1)
+        self.cue_badge = QLabel("0%")
+        self.cue_badge.setObjectName("CueBadge")
+        hl.addWidget(self.cue_badge, 0, Qt.AlignTop)
+        layout.addWidget(head)
 
         self.cue_scroll = QScrollArea()
         self.cue_scroll.setWidgetResizable(True)
@@ -554,30 +633,160 @@ class MainWindow(QMainWindow):
         self.cue_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.cue_host = QWidget()
         self.cue_layout = QVBoxLayout(self.cue_host)
-        self.cue_layout.setContentsMargins(2, 4, 8, 16)
-        self.cue_layout.setSpacing(4)
+        self.cue_layout.setContentsMargins(8, 6, 8, 12)
+        self.cue_layout.setSpacing(2)
         self.cue_empty_label = _hint("选择稿本后，这里会显示逐句提词稿。", "Muted")
         self.cue_empty_label.setAlignment(Qt.AlignCenter)
         self.cue_layout.addWidget(self.cue_empty_label)
         self.cue_layout.addStretch(1)
         self.cue_scroll.setWidget(self.cue_host)
-        self.stage_stack.addWidget(self.cue_scroll)
+        layout.addWidget(self.cue_scroll, 1)
+
+        self.cue_foot = QLabel("开始提词后，可以点句子手动定位")
+        self.cue_foot.setObjectName("CueFoot")
+        self.cue_foot.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.cue_foot)
+        return panel
+
+    def _build_center_column(self) -> QWidget:
+        """中栏：舞台 + 演示注入条 + 控制坞（对齐 Web 的 col-center）。"""
+        center = QWidget()
+        col = QVBoxLayout(center)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(11)
+
+        stage = QFrame()
+        stage.setObjectName("StageCard")
+        self.stage_card = stage
+        sl = QVBoxLayout(stage)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(0)
+        col.addWidget(stage, 1)
+
+        # 舞台头部
+        head = QFrame()
+        head.setObjectName("StageHead")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(22, 14, 22, 11)
+        hl.setSpacing(14)
+        left_col = QVBoxLayout()
+        left_col.setSpacing(3)
+        self.stage_kicker = QLabel("提词台")
+        self.stage_kicker.setObjectName("StageKicker")
+        self.script_title_label = QLabel("正在加载稿本…")
+        self.script_title_label.setObjectName("StageTitle")
+        left_col.addWidget(self.stage_kicker)
+        left_col.addWidget(self.script_title_label)
+        hl.addLayout(left_col, 1)
+
+        right_row = QHBoxLayout()
+        right_row.setSpacing(10)
+        self.status_pill = QLabel("准备就绪")
+        self.status_pill.setObjectName("StatusPill")
+        self.status_pill.setProperty("tone", "idle")
+        right_row.addWidget(self.status_pill, 0, Qt.AlignVCenter)
+        self.veil_toggle_btn = _button("遮住稿件", "chip")
+        self.veil_toggle_btn.setToolTip("背诵模式可随时查看或重新遮住稿件")
+        self.veil_toggle_btn.clicked.connect(self.toggle_veil)
+        self.veil_toggle_btn.setVisible(False)
+        right_row.addWidget(self.veil_toggle_btn, 0, Qt.AlignVCenter)
+
+        self.progress_label = QLabel("第 1 / 1 句 · 0%")
+        self.progress_label.setObjectName("StageCount")
+        self.progress_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        right_row.addWidget(self.progress_label, 0, Qt.AlignVCenter)
+
+        overall_col = QVBoxLayout()
+        overall_col.setSpacing(4)
+        self.overall_label = QLabel("整体进度 0%")
+        self.overall_label.setObjectName("SmallMuted")
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setFixedWidth(116)
+        overall_col.addWidget(self.overall_label)
+        overall_col.addWidget(self.progress_bar)
+        right_row.addLayout(overall_col)
+        hl.addLayout(right_row)
+        sl.addWidget(head)
+
+        # 舞台主体 / 遮稿页
+        self.stage_stack = QStackedWidget()
+        self.stage_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        sl.addWidget(self.stage_stack, 1)
+
+        body_page = QWidget()
+        bl = QVBoxLayout(body_page)
+        bl.setContentsMargins(24, 14, 24, 10)
+        bl.setSpacing(10)
+
+        prev_box = QVBoxLayout()
+        prev_box.setSpacing(4)
+        prev_label = QLabel("上一句")
+        prev_label.setObjectName("StageLabel")
+        self.stage_prev_text = QLabel("这是开场第一句，从你开口的那刻开始跟读。")
+        self.stage_prev_text.setObjectName("StagePrevText")
+        self.stage_prev_text.setWordWrap(True)
+        self.stage_prev_text.setMaximumHeight(54)
+        prev_box.addWidget(prev_label)
+        prev_box.addWidget(self.stage_prev_text)
+        bl.addLayout(prev_box)
+
+        cur = QFrame()
+        cur.setObjectName("StageCur")
+        cl = QVBoxLayout(cur)
+        cl.setContentsMargins(18, 8, 4, 8)
+        cl.setSpacing(6)
+        cur_head = QHBoxLayout()
+        cur_head.setSpacing(8)
+        self.stage_cur_label = QLabel("● 正在跟读")
+        self.stage_cur_label.setObjectName("StageCurLabel")
+        cur_head.addWidget(self.stage_cur_label)
+        cur_head.addStretch(1)
+        self.stage_cur_count = QLabel("已讲 0 / 0 字")
+        self.stage_cur_count.setObjectName("StageLabelCount")
+        cur_head.addWidget(self.stage_cur_count)
+        cl.addLayout(cur_head)
+        self.stage_cur_text = QLabel("选择稿本后，这里会显示当前要讲的句子。")
+        self.stage_cur_text.setObjectName("StageCurText")
+        self.stage_cur_text.setWordWrap(True)
+        self.stage_cur_text.setTextFormat(Qt.RichText)
+        self.stage_cur_text.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.stage_cur_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.stage_cur_text.setMinimumHeight(120)
+        cl.addWidget(self.stage_cur_text, 1)
+        bl.addWidget(cur, 1)
+
+        next_box = QVBoxLayout()
+        next_box.setSpacing(4)
+        next_label = QLabel("下一句 · 只有卡壳时才会从耳机里提醒")
+        next_label.setObjectName("StageLabel")
+        self.stage_next_text = QLabel("")
+        self.stage_next_text.setObjectName("StageNextText")
+        self.stage_next_text.setWordWrap(True)
+        self.stage_next_text.setMaximumHeight(72)
+        next_box.addWidget(next_label)
+        next_box.addWidget(self.stage_next_text)
+        bl.addLayout(next_box)
+        self.stage_stack.addWidget(body_page)
 
         veil_page = QWidget()
         veil_layout = QVBoxLayout(veil_page)
-        veil_layout.setContentsMargins(30, 20, 30, 20)
+        veil_layout.setContentsMargins(30, 20, 30, 24)
         veil_layout.addStretch(1)
         veil_card = QFrame()
-        veil_card.setObjectName("SoftCard")
+        veil_card.setObjectName("VeilCard")
         vc = QVBoxLayout(veil_card)
         vc.setContentsMargins(28, 26, 28, 26)
         vc.setSpacing(10)
-        veil_title = QLabel("背诵模式 · 稿件已遮住")
+        veil_title = QLabel("稿件已遮住")
         veil_title.setAlignment(Qt.AlignCenter)
-        veil_title.setStyleSheet("font-size: 21px; font-weight: 700; color: #1f1b16;")
+        veil_title.setStyleSheet("font-size: 21px; font-weight: 700; color: #1f1b16; background: transparent;")
         vc.addWidget(veil_title)
         veil_desc = _hint(
-            "凭记忆往下背，卡顿时耳机里会递进提示：\n先给开头 3 个字，再补到 8 个字，最后一次补齐当前整句。\n需要看稿时点下方按钮或顶部「显示稿件」。",
+            "按记忆往下背，卡顿时耳朵里会先给一点引子。\n需要看稿时点上方「显示稿件」。",
             "Muted",
         )
         veil_desc.setAlignment(Qt.AlignCenter)
@@ -590,46 +799,37 @@ class MainWindow(QMainWindow):
         self.stage_stack.addWidget(veil_page)
         self.veil_page = veil_page
 
-        # 控制按钮第一行
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
-        self.primary_btn = _button("开始提词（空格）", "primary", "lg")
-        self.primary_btn.setMinimumWidth(166)
-        self.primary_btn.clicked.connect(self.primary_action)
-        ctrl.addWidget(self.primary_btn)
-        self.prev_btn = _button("上一句（←）")
-        self.prev_btn.clicked.connect(lambda: self._send_control("prev"))
-        ctrl.addWidget(self.prev_btn)
-        self.skip_btn = _button("跳过（S）")
-        self.skip_btn.clicked.connect(lambda: self._send_control("skip"))
-        ctrl.addWidget(self.skip_btn)
-        self.restart_btn = _button("重来（R）")
-        self.restart_btn.clicked.connect(lambda: self._send_control("restart"))
-        ctrl.addWidget(self.restart_btn)
-        self.hold_btn = _button("停一下（H）")
-        self.hold_btn.clicked.connect(self.toggle_hold)
-        ctrl.addWidget(self.hold_btn)
-        self.finish_btn = _button("结束（Ctrl+Enter）", "danger")
-        self.finish_btn.clicked.connect(self.finish_session)
-        ctrl.addWidget(self.finish_btn)
-        ctrl.addStretch(1)
-        self.mute_btn = _button("静音（M）", "ghost")
-        self.mute_btn.clicked.connect(self.toggle_mute)
-        ctrl.addWidget(self.mute_btn)
-        self.replay_btn = _button("重播（P）", "ghost")
-        self.replay_btn.clicked.connect(self.replay_whisper)
-        ctrl.addWidget(self.replay_btn)
-        sl.addLayout(ctrl)
+        # 舞台底部提示条
+        foot = QFrame()
+        foot.setObjectName("StageFoot")
+        fl = QHBoxLayout(foot)
+        fl.setContentsMargins(22, 8, 22, 8)
+        fl.setSpacing(12)
+        self.stage_live_hint = QLabel("● 准备就绪")
+        self.stage_live_hint.setObjectName("StageLiveHint")
+        self.stage_live_hint.setProperty("live", "false")
+        fl.addWidget(self.stage_live_hint)
+        fl.addStretch(1)
+        self.stage_foot_tip = QLabel("戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。")
+        self.stage_foot_tip.setObjectName("StageFootTip")
+        fl.addWidget(self.stage_foot_tip, 1)
+        sl.addWidget(foot)
 
         # 演示注入条
         self.demo_frame = QFrame()
-        self.demo_frame.setObjectName("SoftCard")
+        self.demo_frame.setObjectName("DemoStrip")
         demo_layout = QVBoxLayout(self.demo_frame)
-        demo_layout.setContentsMargins(12, 9, 12, 9)
-        demo_layout.setSpacing(7)
+        demo_layout.setContentsMargins(13, 10, 13, 10)
+        demo_layout.setSpacing(8)
+
         row1 = QHBoxLayout()
         row1.setSpacing(7)
-        row1.addWidget(_hint("演示注入", "CardTitle", wrap=False))
+        demo_badge = QLabel("演示注入")
+        demo_badge.setObjectName("DemoBadge")
+        row1.addWidget(demo_badge)
+        self.demo_hint = _hint("无需真实麦克风，点一下模拟你说出的内容", "SmallMuted", wrap=False)
+        row1.addWidget(self.demo_hint)
+        row1.addStretch(1)
         self.demo_speak_btn = _button("讲一句", "soft", "sm")
         self.demo_speak_btn.setToolTip("把当前句的一小段模拟成你刚说出的话")
         self.demo_speak_btn.clicked.connect(self.sim_speak)
@@ -639,13 +839,12 @@ class MainWindow(QMainWindow):
         self.demo_para_btn.clicked.connect(self.sim_paraphrase)
         for btn in (self.demo_speak_btn, self.demo_jump_btn, self.demo_para_btn):
             row1.addWidget(btn)
-        row1.addStretch(1)
-        row1.addWidget(_hint("无需真实麦克风，直接验证对齐与耳语链路", "SmallMuted", wrap=False))
         demo_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        row2.setSpacing(7)
-        wake_label = _hint("小爱同学", "CardTitle", wrap=False)
+        row2.setSpacing(5)
+        wake_label = QLabel("小爱同学")
+        wake_label.setObjectName("DemoVoiceLabel")
         row2.addWidget(wake_label)
         self.voice_hint_btn = _button("「提示一下」", "chip")
         self.voice_hint_btn.clicked.connect(lambda: self.sim_voice("小爱同学，提示一下"))
@@ -662,29 +861,133 @@ class MainWindow(QMainWindow):
             row2.addWidget(btn)
         row2.addStretch(1)
         demo_layout.addLayout(row2)
-        sl.addWidget(self.demo_frame)
+        col.addWidget(self.demo_frame)
 
-        return left
+        # 控制坞
+        dock = QFrame()
+        dock.setObjectName("ControlDock")
+        dl = QHBoxLayout(dock)
+        dl.setContentsMargins(13, 11, 13, 11)
+        dl.setSpacing(12)
+
+        primary_col = QVBoxLayout()
+        primary_col.setSpacing(4)
+        self.primary_btn = _button("开始提词（空格）", "primary", "lg")
+        self.primary_btn.setMinimumWidth(138)
+        self.primary_btn.clicked.connect(self.primary_action)
+        primary_col.addWidget(self.primary_btn)
+        self.finish_btn = _button("结束（Ctrl+Enter）", "ghost", "sm")
+        self.finish_btn.setObjectName("DockEnd")
+        self.finish_btn.clicked.connect(self.finish_session)
+        primary_col.addWidget(self.finish_btn, 0, Qt.AlignHCenter)
+        dl.addLayout(primary_col)
+
+        gauge = QFrame()
+        gauge.setObjectName("DockGauge")
+        gauge.setProperty("state", "idle")
+        self.dock_gauge = gauge
+        gl = QVBoxLayout(gauge)
+        gl.setContentsMargins(14, 7, 14, 7)
+        gl.setSpacing(5)
+        gt = QHBoxLayout()
+        gt.setSpacing(6)
+        g_label = QLabel("卡顿时长")
+        g_label.setObjectName("DockGaugeLabel")
+        gt.addWidget(g_label)
+        self.stall_label = QLabel("0.0")
+        self.stall_label.setObjectName("DockStall")
+        gt.addWidget(self.stall_label)
+        self.threshold_label = QLabel("阈值 2.0s")
+        self.threshold_label.setObjectName("DockStallTotal")
+        gt.addWidget(self.threshold_label)
+        gt.addStretch(1)
+        self.gauge_state_label = QLabel("待机")
+        self.gauge_state_label.setObjectName("DockGaugeState")
+        self.gauge_state_label.setProperty("state", "idle")
+        gt.addWidget(self.gauge_state_label)
+        gl.addLayout(gt)
+
+        self.stall_bar = QProgressBar()
+        self.stall_bar.setRange(0, 1000)
+        self.stall_bar.setValue(0)
+        self.stall_bar.setTextVisible(False)
+        self.stall_bar.setFixedHeight(5)
+        self.stall_bar.setProperty("level", "idle")
+        gl.addWidget(self.stall_bar)
+
+        slider_row = QHBoxLayout()
+        slider_row.setSpacing(8)
+        s_label = QLabel("修正阈值")
+        s_label.setObjectName("SmallMuted")
+        slider_row.addWidget(s_label)
+        self.threshold_slider = QSlider(Qt.Horizontal)
+        self.threshold_slider.setRange(10, 40)
+        self.threshold_slider.setSingleStep(1)
+        self.threshold_slider.setPageStep(1)
+        self.threshold_slider.setValue(int(round(float(self.config.get("threshold") or 2.0) * 10)))
+        self.threshold_slider.setFixedHeight(18)
+        self.threshold_slider.setToolTip("拖动调整卡顿触发阈值（也可按 [ / ]）")
+        self.threshold_slider.valueChanged.connect(self._on_threshold_slider)
+        slider_row.addWidget(self.threshold_slider, 1)
+        gl.addLayout(slider_row)
+        dl.addWidget(gauge, 1)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(5)
+        self.prev_btn = _button("上一句\n←", "tool")
+        self.prev_btn.setToolTip("回到上一句（←）")
+        self.prev_btn.clicked.connect(lambda: self._send_control("prev"))
+        tools.addWidget(self.prev_btn)
+        self.hold_btn = _button("停一下\nH", "tool")
+        self.hold_btn.setToolTip("我自己停一下：手动停顿期间不会触发耳语，再次开口自动恢复（H）")
+        self.hold_btn.clicked.connect(self.toggle_hold)
+        tools.addWidget(self.hold_btn)
+        self.skip_btn = _button("跳过\nS", "tool")
+        self.skip_btn.setToolTip("跳到下一句（也可以说「跳过」，快捷键 S）")
+        self.skip_btn.clicked.connect(lambda: self._send_control("skip"))
+        tools.addWidget(self.skip_btn)
+        self.restart_btn = _button("重来\nR", "tool")
+        self.restart_btn.setToolTip("回到当前句开头重讲（也可以说「重来」，快捷键 R）")
+        self.restart_btn.clicked.connect(lambda: self._send_control("restart"))
+        tools.addWidget(self.restart_btn)
+        self.mute_btn = _button("静音\nM", "tool")
+        self.mute_btn.setToolTip("静音耳机耳语（M）")
+        self.mute_btn.clicked.connect(self.toggle_mute)
+        tools.addWidget(self.mute_btn)
+        self.replay_btn = _button("重播\nP", "tool")
+        self.replay_btn.setToolTip("重播上一句耳语（P）")
+        self.replay_btn.clicked.connect(self.replay_whisper)
+        tools.addWidget(self.replay_btn)
+        dl.addLayout(tools)
+
+        col.addWidget(dock)
+        return center
 
     def _build_right_column(self) -> QWidget:
+        """右栏：耳返提示 + 迷你统计 + 延迟看板 + 实时听到 + 现场动态 + 语音助手。"""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(360)
+        scroll.setMinimumWidth(318)
+        scroll.setMaximumWidth(392)
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 8, 12)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 0, 6, 10)
+        layout.setSpacing(10)
 
-        # 耳返提示卡
+        # 耳返提示卡（深色）
         whisper_card = QFrame()
-        whisper_card.setObjectName("Card")
+        whisper_card.setObjectName("WhisperCard")
+        whisper_card.setMinimumHeight(224)
         wl = QVBoxLayout(whisper_card)
-        wl.setContentsMargins(16, 14, 16, 14)
-        wl.setSpacing(8)
+        wl.setContentsMargins(16, 13, 16, 10)
+        wl.setSpacing(7)
         head = QHBoxLayout()
-        head.addWidget(_hint("耳返提示", "Kicker", wrap=False))
+        head.setSpacing(8)
+        brand = QLabel("耳返 · 耳边提示")
+        brand.setObjectName("WhisperBrand")
+        head.addWidget(brand)
         head.addStretch(1)
         self.whisper_badge = QLabel("待机")
         self.whisper_badge.setObjectName("StatusPill")
@@ -698,31 +1001,188 @@ class MainWindow(QMainWindow):
         self.whisper_text = QLabel("")
         self.whisper_text.setObjectName("WhisperText")
         self.whisper_text.setWordWrap(True)
-        self.whisper_text.setMinimumHeight(72)
-        self.whisper_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        wl.addWidget(self.whisper_text)
+        self.whisper_text.setMinimumHeight(84)
+        self.whisper_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        wl.addWidget(self.whisper_text, 1)
         self.whisper_sub = _hint("", "SmallMuted")
+        self.whisper_sub.setWordWrap(True)
         wl.addWidget(self.whisper_sub)
         wbtns = QHBoxLayout()
-        wbtns.setSpacing(8)
-        self.whisper_play_btn = _button("重播（P）", "soft", "sm")
+        wbtns.setSpacing(7)
+        self.whisper_play_btn = _button("重播（P）", "whisper", "sm")
         self.whisper_play_btn.clicked.connect(self.replay_whisper)
         wbtns.addWidget(self.whisper_play_btn)
-        self.stop_audio_btn = _button("停止播放", "ghost", "sm")
+        self.stop_audio_btn = _button("停止播放", "whisperGhost", "sm")
         self.stop_audio_btn.clicked.connect(self.stop_audio)
         wbtns.addWidget(self.stop_audio_btn)
         wbtns.addStretch(1)
         wl.addLayout(wbtns)
+        wl.addWidget(WaveBars())
         layout.addWidget(whisper_card)
 
-        # 小爱同学卡
+        # 迷你统计
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(8)
+        stat_defs = [
+            ("讲述时长", "elapsed_label", "00:00"),
+            ("识别字数", "mini_chars", "0 字"),
+            ("耳语次数", "mini_whispers", "0 次"),
+        ]
+        for caption, attr, default in stat_defs:
+            box = QFrame()
+            box.setObjectName("MiniStat")
+            bv = QVBoxLayout(box)
+            bv.setContentsMargins(11, 8, 11, 9)
+            bv.setSpacing(1)
+            cap = QLabel(caption)
+            cap.setObjectName("MiniStatLabel")
+            val = QLabel(default)
+            val.setObjectName("MiniStatValue")
+            bv.addWidget(cap)
+            bv.addWidget(val)
+            setattr(self, attr, val)
+            stats_row.addWidget(box, 1)
+        layout.addLayout(stats_row)
+
+        # 延迟看板
+        perf_card = QFrame()
+        perf_card.setObjectName("SideCard")
+        pl = QVBoxLayout(perf_card)
+        pl.setContentsMargins(14, 11, 14, 10)
+        pl.setSpacing(5)
+        phead = QHBoxLayout()
+        phead.setSpacing(6)
+        p_title = QLabel("延迟看板")
+        p_title.setObjectName("SideTitle")
+        phead.addWidget(p_title)
+        phead.addStretch(1)
+        cpu_cap = QLabel("进程 CPU")
+        cpu_cap.setObjectName("PerfLabel")
+        phead.addWidget(cpu_cap)
+        self.metric_labels: dict[str, QLabel] = {}
+        self.metric_avg_labels: dict[str, QLabel] = {}
+        self.metric_labels["cpu"] = QLabel("—")
+        self.metric_labels["cpu"].setObjectName("PerfCpu")
+        phead.addWidget(self.metric_labels["cpu"])
+        pl.addLayout(phead)
+
+        perf_rows = [
+            ("asr", "音频采集 → ASR", "last_asr_ms", "avg_asr_ms"),
+            ("align", "识别 → 对齐/光标", "last_align_ms", "avg_align_ms"),
+            ("e2e", "收音 → 对齐（端到端）", "last_e2e_ms", "avg_e2e_ms"),
+            ("play", "触发提示 → 开始播放", "last_play_ms", "avg_play_ms"),
+        ]
+        self._perf_keys = perf_rows
+        for key, caption, _last_key, _avg_key in perf_rows:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            lab = QLabel(caption)
+            lab.setObjectName("PerfLabel")
+            row.addWidget(lab)
+            row.addStretch(1)
+            val = QLabel("—")
+            val.setObjectName("PerfValue")
+            val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row.addWidget(val)
+            avg = QLabel("")
+            avg.setObjectName("PerfAvg")
+            avg.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            avg.setFixedWidth(58)
+            row.addWidget(avg)
+            self.metric_labels[key] = val
+            self.metric_avg_labels[key] = avg
+            pl.addLayout(row)
+
+        self.metric_labels["alt"] = _hint("双引擎备路解码 0 次 · 音素推进 0 次", "SmallMuted")
+        self.metric_labels["alt"].setWordWrap(True)
+        pl.addWidget(self.metric_labels["alt"])
+        foot2 = QHBoxLayout()
+        foot2.setSpacing(6)
+        self.perf_meta = _hint("实时刷新", "SmallMuted", wrap=False)
+        foot2.addWidget(self.perf_meta)
+        foot2.addStretch(1)
+        self.metric_labels["response"] = _hint("响应均 —", "SmallMuted", wrap=False)
+        foot2.addWidget(self.metric_labels["response"])
+        self.metric_labels["resume"] = _hint("恢复均 —", "SmallMuted", wrap=False)
+        foot2.addWidget(self.metric_labels["resume"])
+        pl.addLayout(foot2)
+        layout.addWidget(perf_card)
+
+        # 实时听到
+        heard_card = QFrame()
+        heard_card.setObjectName("SideCard")
+        hl = QVBoxLayout(heard_card)
+        hl.setContentsMargins(14, 11, 14, 9)
+        hl.setSpacing(6)
+        hhead = QHBoxLayout()
+        hhead.setSpacing(8)
+        h_title = QLabel("实时听到")
+        h_title.setObjectName("SideTitle")
+        hhead.addWidget(h_title)
+        hhead.addStretch(1)
+        self.mic_meter = MicMeter()
+        hhead.addWidget(self.mic_meter)
+        hl.addLayout(hhead)
+        heard_body = QFrame()
+        heard_body.setObjectName("HeardBody")
+        hb = QVBoxLayout(heard_body)
+        hb.setContentsMargins(10, 8, 10, 8)
+        hb.setSpacing(2)
+        self.heard_text = QLabel("还没有听到你说话。")
+        self.heard_text.setObjectName("HeardText")
+        self.heard_text.setWordWrap(True)
+        self.heard_text.setMinimumHeight(30)
+        self.heard_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        hb.addWidget(self.heard_text)
+        self.partial_text = QLabel("")
+        self.partial_text.setObjectName("PartialText")
+        self.partial_text.setWordWrap(True)
+        hb.addWidget(self.partial_text)
+        hl.addWidget(heard_body)
+        self.mic_hint = _hint("麦克风待命", "SmallMuted")
+        self.mic_hint.setWordWrap(True)
+        hl.addWidget(self.mic_hint)
+        layout.addWidget(heard_card)
+
+        # 现场动态
+        events_card = QFrame()
+        events_card.setObjectName("SideCard")
+        el = QVBoxLayout(events_card)
+        el.setContentsMargins(14, 11, 14, 10)
+        el.setSpacing(6)
+        ehead = QHBoxLayout()
+        ehead.setSpacing(6)
+        e_title = QLabel("现场动态")
+        e_title.setObjectName("SideTitle")
+        ehead.addWidget(e_title)
+        ehead.addStretch(1)
+        self.events_count = _hint("", "SmallMuted", wrap=False)
+        ehead.addWidget(self.events_count)
+        el.addLayout(ehead)
+        self.events_scroll = QScrollArea()
+        self.events_scroll.setWidgetResizable(True)
+        self.events_scroll.setFrameShape(QFrame.NoFrame)
+        self.events_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.events_scroll.setMinimumHeight(130)
+        self.events_scroll.setMaximumHeight(210)
+        self.events_host = QWidget()
+        self.events_layout = QVBoxLayout(self.events_host)
+        self.events_layout.setContentsMargins(0, 2, 4, 0)
+        self.events_layout.setSpacing(4)
+        self.events_scroll.setWidget(self.events_host)
+        el.addWidget(self.events_scroll)
+        layout.addWidget(events_card)
+
+        # 小爱同学（原生版保留的语音助手说明，收纳在右栏底部）
         assistant_card = QFrame()
-        assistant_card.setObjectName("Card")
+        assistant_card.setObjectName("SideCard")
         al = QVBoxLayout(assistant_card)
-        al.setContentsMargins(16, 13, 16, 13)
-        al.setSpacing(7)
+        al.setContentsMargins(14, 10, 14, 10)
+        al.setSpacing(5)
         ahead = QHBoxLayout()
-        ahead.addWidget(_hint("小爱同学 · 语音助手", "Kicker", wrap=False))
+        a_title = QLabel("小爱同学 · 语音助手")
+        a_title.setObjectName("SideTitle")
+        ahead.addWidget(a_title)
         ahead.addStretch(1)
         self.assistant_badge = QLabel("待命")
         self.assistant_badge.setObjectName("StatusPill")
@@ -733,107 +1193,12 @@ class MainWindow(QMainWindow):
             "唤醒词「小爱同学」。可说：重新开始、从第三段开始、从「研究背景」开始、提示一下、下一句、上一句、重来这句、暂停、继续。",
             "Muted",
         )
+        self.assistant_text.setWordWrap(True)
         al.addWidget(self.assistant_text)
         self.assistant_last = _hint("最近指令：—", "SmallMuted")
+        self.assistant_last.setWordWrap(True)
         al.addWidget(self.assistant_last)
         layout.addWidget(assistant_card)
-
-        # 实时听到卡
-        heard_card = QFrame()
-        heard_card.setObjectName("Card")
-        hl = QVBoxLayout(heard_card)
-        hl.setContentsMargins(16, 13, 16, 13)
-        hl.setSpacing(7)
-        hhead = QHBoxLayout()
-        hhead.addWidget(_hint("实时听到", "Kicker", wrap=False))
-        hhead.addStretch(1)
-        self.level_bar = QProgressBar()
-        self.level_bar.setRange(0, 100)
-        self.level_bar.setValue(0)
-        self.level_bar.setTextVisible(False)
-        self.level_bar.setFixedSize(84, 6)
-        hhead.addWidget(self.level_bar)
-        hl.addLayout(hhead)
-        self.heard_text = QLabel("还没有听到你说话。")
-        self.heard_text.setObjectName("HeardText")
-        self.heard_text.setWordWrap(True)
-        self.heard_text.setMinimumHeight(42)
-        self.heard_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        hl.addWidget(self.heard_text)
-        self.partial_text = QLabel("")
-        self.partial_text.setObjectName("PartialText")
-        self.partial_text.setWordWrap(True)
-        hl.addWidget(self.partial_text)
-        self.mic_hint = _hint("麦克风待命", "SmallMuted")
-        hl.addWidget(self.mic_hint)
-        layout.addWidget(heard_card)
-
-        # 现场动态卡
-        events_card = QFrame()
-        events_card.setObjectName("Card")
-        el = QVBoxLayout(events_card)
-        el.setContentsMargins(16, 13, 16, 13)
-        el.setSpacing(7)
-        ehead = QHBoxLayout()
-        ehead.addWidget(_hint("现场动态", "Kicker", wrap=False))
-        ehead.addStretch(1)
-        self.events_count = _hint("", "SmallMuted", wrap=False)
-        ehead.addWidget(self.events_count)
-        el.addLayout(ehead)
-        self.events_scroll = QScrollArea()
-        self.events_scroll.setWidgetResizable(True)
-        self.events_scroll.setFrameShape(QFrame.NoFrame)
-        self.events_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.events_scroll.setMinimumHeight(150)
-        self.events_scroll.setMaximumHeight(190)
-        self.events_host = QWidget()
-        self.events_layout = QVBoxLayout(self.events_host)
-        self.events_layout.setContentsMargins(0, 0, 6, 0)
-        self.events_layout.setSpacing(7)
-        self.events_scroll.setWidget(self.events_host)
-        el.addWidget(self.events_scroll)
-        layout.addWidget(events_card)
-
-        # 性能卡
-        perf_card = QFrame()
-        perf_card.setObjectName("Card")
-        pl = QVBoxLayout(perf_card)
-        pl.setContentsMargins(16, 13, 16, 13)
-        pl.setSpacing(8)
-        phead = QHBoxLayout()
-        phead.addWidget(_hint("延迟与性能", "Kicker", wrap=False))
-        phead.addStretch(1)
-        self.perf_meta = _hint("实时刷新", "SmallMuted", wrap=False)
-        phead.addWidget(self.perf_meta)
-        pl.addLayout(phead)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(8)
-        self.metric_labels: dict[str, QLabel] = {}
-        metrics = [
-            ("asr", "音频→ASR"),
-            ("align", "识别→对齐"),
-            ("e2e", "收音→对齐"),
-            ("play", "提示→播放"),
-            ("cpu", "进程 CPU"),
-            ("alt", "备路 / 音素"),
-            ("response", "响应（均）"),
-            ("resume", "恢复（均）"),
-        ]
-        for idx, (key, caption) in enumerate(metrics):
-            box = QFrame()
-            box.setObjectName("SoftCard")
-            bv = QVBoxLayout(box)
-            bv.setContentsMargins(10, 7, 10, 7)
-            bv.setSpacing(2)
-            val = QLabel("—")
-            val.setStyleSheet("font-size: 14px; font-weight: 700; color: #1f1b16;")
-            bv.addWidget(val)
-            bv.addWidget(_hint(caption, "SmallMuted", wrap=False))
-            self.metric_labels[key] = val
-            grid.addWidget(box, idx // 2, idx % 2)
-        pl.addLayout(grid)
-        layout.addWidget(perf_card)
         layout.addStretch(1)
 
         scroll.setWidget(content)
@@ -1060,6 +1425,9 @@ class MainWindow(QMainWindow):
             self._abort_current_session()
         self.primary_btn.setEnabled(False)
         self.script_title_label.setText("正在加载稿本…")
+        self.top_script_title.setText("正在加载稿本…")
+        self.top_meta_label.setText("加载中…")
+        self.cue_summary.setText("加载中…")
         self._set_pill(self.status_pill, "正在加载稿本…", "warm")
         self._set_conn_state("connecting", "连接中…")
 
@@ -1097,10 +1465,17 @@ class MainWindow(QMainWindow):
         self._assistant_generation += 1
         self.player.stop()
 
-        self.script_title_label.setText(str(self.script.get("title") or "未命名稿件"))
+        title = str(self.script.get("title") or "未命名稿件")
+        self.script_title_label.setText(title)
+        self.top_script_title.setText(title)
+        self.top_script_title.setToolTip(title)
+        meta = f"{len(self.cues)} 句 · {_fmt_estimate(self.script.get('estimated_seconds'))}"
+        self.top_meta_label.setText(meta)
+        self.cue_summary.setText(f"{len(self.cues)} 句 · 按段落")
         self._build_cue_items()
         self._sync_header_scripts()
         self._apply_scene_visuals()
+        self._render_stage()
         self._render_whisper()
         self._render_events()
         self._render_assistant()
@@ -1125,10 +1500,22 @@ class MainWindow(QMainWindow):
         if not self.cues:
             self.cue_empty_label = _hint("这份稿本没有识别到可朗读的正文，请编辑稿本检查内容。", "Muted")
             self.cue_empty_label.setAlignment(Qt.AlignCenter)
+            self.cue_empty_label.setWordWrap(True)
             self.cue_layout.addWidget(self.cue_empty_label)
         else:
+            last_para = -1
             for cue in self.cues:
+                try:
+                    para = int(cue.get("paragraph") or 0)
+                except (TypeError, ValueError):
+                    para = 0
+                if para != last_para:
+                    last_para = para
+                    para_label = QLabel(f"第 {para + 1} 段")
+                    para_label.setObjectName("CuePara")
+                    self.cue_layout.addWidget(para_label)
                 item = CueItem(cue, language)
+                item.clicked.connect(self._seek_cue)
                 self.cue_items.append(item)
                 self.cue_layout.addWidget(item)
         self.cue_layout.addStretch(1)
@@ -1986,7 +2373,7 @@ class MainWindow(QMainWindow):
 
     def _set_mic_level(self, level: float) -> None:
         self._mic_level = max(0.0, min(1.0, float(level or 0.0)))
-        self.level_bar.setValue(int(round(self._mic_level * 100)))
+        self.mic_meter.set_level(self._mic_level)
 
     def _on_mic_error(self, message: str) -> None:
         self._requesting_mic = False
@@ -2097,6 +2484,7 @@ class MainWindow(QMainWindow):
             self._render_whisper()
         self._refresh_health_derived()
         self._update_controls()
+        self._update_dock_gauge()
         self._render_whisper()
         self._render_metrics()
         self._set_status_from_state()
@@ -2150,6 +2538,8 @@ class MainWindow(QMainWindow):
         self._render_heard()
         self._apply_scene_visuals()
         self._render_stage()
+        self._render_whisper()
+        self._render_metrics()
         self._update_controls()
         self._set_status_from_state()
 
@@ -2175,7 +2565,20 @@ class MainWindow(QMainWindow):
 
     def _apply_scene_visuals(self) -> None:
         recite = self.config.get("scene_mode") == "recite"
-        self.scene_chip.setText("背诵助记" if recite else "演讲提词")
+        demo = bool(self.ui_prefs.get("demo_mode"))
+        self.scene_chip.setText("背诵模式 · B" if recite else "演讲模式 · B")
+        if hasattr(self, "cue_kicker"):
+            self.cue_kicker.setText("背诵稿" if recite else "提词稿")
+        if hasattr(self, "stage_kicker"):
+            base = "背诵助记" if recite else "演讲提词"
+            self.stage_kicker.setText(f"{base} · 提词台" + (" · 演示模式" if demo else ""))
+        if hasattr(self, "stage_cur_label"):
+            self.stage_cur_label.setText("● 正在背诵" if recite else "● 正在跟读")
+        if hasattr(self, "cue_foot"):
+            self.cue_foot.setText(
+                "遮住稿件时按记忆背诵；需要看稿可点上方「显示稿件」"
+                if recite else "开始提词后，点任意一句，可直接从那里接着提"
+            )
         self.veil_toggle_btn.setVisible(recite)
         if not recite:
             self._veil_visible = False
@@ -2186,8 +2589,12 @@ class MainWindow(QMainWindow):
                 self._veil_visible = bool(self.ui_prefs.get("recite_veil", True))
             self.stage_stack.setCurrentIndex(1 if self._veil_visible else 0)
             self.veil_toggle_btn.setText("显示稿件" if self._veil_visible else "遮住稿件")
-        self.demo_frame.setVisible(bool(self.ui_prefs.get("demo_mode")))
+        self.demo_frame.setVisible(demo)
         self.threshold_label.setText(f"阈值 {float(self.config.get('threshold') or 2.0):.1f}s")
+        self.overall_label.setText(
+            f"{'背诵' if recite else '整体'}进度 {int(round(float((self.session.get('align') or {}).get('overall_progress') or 0.0) * 100))}%"
+        )
+        self._update_dock_gauge()
 
     def toggle_veil(self) -> None:
         self._veil_visible = not self._veil_visible
@@ -2334,9 +2741,114 @@ class MainWindow(QMainWindow):
             else:
                 item.set_cue_state("todo", 0)
         self._last_cue_index = cue_index
+        self._render_stage_center(cue_index, pos)
+        self._render_stage_hint()
         if current_item is not None and (scroll or self._current_cue_scrolled != cue_index):
             self._current_cue_scrolled = cue_index
             QTimer.singleShot(0, lambda item=current_item: self._scroll_to_cue(item))
+
+    def _render_stage_center(self, cue_index: int, pos: int) -> None:
+        recite = self.config.get("scene_mode") == "recite"
+        if not self.cues:
+            self.stage_prev_text.setText("这是开场第一句，从你开口的那刻开始跟读。")
+            self.stage_cur_text.setText("选择稿本后，这里会显示当前要讲的句子。")
+            self.stage_next_text.setText("")
+            self.stage_cur_count.setText(f"已{'背' if recite else '讲'} 0 / 0 字")
+            return
+        cues = self.cues
+        ci = max(0, min(len(cues) - 1, int(cue_index or 0)))
+        cur = cues[ci]
+        prev_c = cues[ci - 1] if ci > 0 else None
+        next_c = cues[ci + 1] if ci + 1 < len(cues) else None
+        self.stage_prev_text.setText(str(prev_c.get("text") or "") if prev_c else "这是开场第一句，从你开口的那刻开始跟读。")
+        text = str(cur.get("text") or "")
+        norm = str(cur.get("norm") or "")
+        norm_len = len(norm) if norm else len(re.sub(r"\s+", "", text))
+        align = self.session.get("align") or {}
+        try:
+            consumed = int(align.get("cue_offset") or 0)
+        except (TypeError, ValueError):
+            consumed = 0
+        if consumed <= 0 and ci == int(align.get("cue_index") or 0):
+            try:
+                consumed = max(0, int(pos) - int(cur.get("char_start") or 0))
+            except (TypeError, ValueError):
+                consumed = 0
+        consumed = max(0, min(norm_len, consumed))
+        self.stage_cur_count.setText(f"已{'背' if recite else '讲'} {consumed} / {norm_len} 字")
+        cut = _spoken_raw_prefix_len(text, consumed) if consumed > 0 else 0
+        cut = max(0, min(len(text), cut))
+        active_idx = cut
+        while active_idx < len(text) and text[active_idx].isspace():
+            active_idx += 1
+        prefix = html.escape(text[:cut])
+        active = html.escape(text[active_idx:active_idx + 1]) if active_idx < len(text) else ""
+        rest = html.escape(text[active_idx + 1:]) if active_idx < len(text) else ""
+        parts: list[str] = []
+        if prefix:
+            parts.append(f'<span style="color:#b3ac9c; font-weight:400;">{prefix}</span>')
+        if active:
+            parts.append(
+                f'<span style="color:#b64923; font-weight:700; background-color:#fbe7db;">{active}</span>'
+            )
+        if rest:
+            parts.append(f'<span style="color:#1f1b16; font-weight:700;">{rest}</span>')
+        parts.append('<span style="color:#d76038; font-weight:700;">▍</span>')
+        self.stage_cur_text.setText("".join(parts))
+        if next_c is not None:
+            self.stage_next_text.setText(str(next_c.get("text") or ""))
+        else:
+            self.stage_next_text.setText(
+                "背完当前这句，本次背诵就完成了。" if recite else "讲完当前这句，本次提词就完成了。"
+            )
+
+    def _render_stage_hint(self) -> None:
+        s = self.session
+        recite = self.config.get("scene_mode") == "recite"
+        started = bool(s.get("started"))
+        finished = bool(s.get("finished"))
+        paused = bool(s.get("paused"))
+        holding = bool(s.get("holding"))
+        status = str(self.tick.get("status") or "tracking")
+        live = False
+        if not self.connected:
+            hint = "正在连接本地服务…"
+        elif not started:
+            hint = "准备就绪"
+        elif finished:
+            hint = "本场已结束"
+        elif paused:
+            hint = "已暂停背诵，可以放心休息" if recite else "已暂停：评委提问时可以放心聊"
+        elif holding:
+            hint = "你自己按了停一下，不会被提示"
+        elif s.get("whisper_pending") or status == "thinking":
+            hint = "正在准备背诵提示…" if recite else "正在组织下一句"
+            live = True
+        elif status == "stalling":
+            hint = "卡住了？正在数停顿，马上给你一点提示…" if recite else "没听到新词，正在数卡顿时长…"
+            live = True
+        elif status == "adjusting":
+            hint = "识别到你在换说法，先不打扰"
+            live = True
+        elif status == "whispering" or s.get("last_whisper"):
+            hint = "耳语已送达，顺着引子往下接" if recite else "耳语已送达，等你接上"
+            live = True
+        else:
+            hint = "正在听你背 · 记住的部分自动跟上" if recite else "正在聆听 · 没有卡顿，耳语不出声"
+            live = True
+        self.stage_live_hint.setText("● " + hint)
+        set_style_property(self.stage_live_hint, "live", "true" if live else "false")
+        if not started:
+            tip = (
+                "遮好稿件，点「开始背诵」；忘记时不用翻书，停住就会轻声提醒。"
+                if recite else "戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。"
+            )
+        else:
+            tip = (
+                "按记忆往下背；停住超过阈值，耳朵里会按「首字引子 → 完整句」提醒"
+                if recite else "听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句"
+            )
+        self.stage_foot_tip.setText(tip)
 
     def _scroll_to_cue(self, item: CueItem) -> None:
         try:
@@ -2353,12 +2865,87 @@ class MainWindow(QMainWindow):
         total = len(self.cues)
         ci = max(0, min(max(0, total - 1), int(align.get("cue_index") or 0))) if total else 0
         pct = float(align.get("overall_progress") or 0.0) * 100.0
-        self.progress_label.setText(f"第 {ci + 1} / {max(1, total)} 句 · {pct:.0f}%")
+        pct_i = max(0, min(100, int(round(pct))))
+        recite = self.config.get("scene_mode") == "recite"
+        self.progress_label.setText(
+            f'<span style="font-size:23px; font-weight:800; color:#1f1b16;">{ci + 1:02d}</span>'
+            f'<span style="font-size:11px; color:#7b7164;"> / {max(1, total)} 句 · {pct_i}%</span>'
+        )
         self.progress_bar.setValue(int(round(max(0.0, min(1.0, pct / 100.0)) * 1000)))
+        self.overall_label.setText(f"{'背诵' if recite else '整体'}进度 {pct_i}%")
+        if hasattr(self, "cue_badge"):
+            self.cue_badge.setText(f"{pct_i}%")
         elapsed = float(self.tick.get("elapsed_seconds") or 0.0)
         if self.session.get("finished"):
             elapsed = float((self.session.get("stats") or {}).get("duration_seconds") or elapsed)
         self.elapsed_label.setText(_fmt_clock(elapsed))
+        self._update_dock_gauge()
+        self._render_stage_hint()
+
+    def _update_dock_gauge(self) -> None:
+        if not hasattr(self, "stall_label"):
+            return
+        s = self.session
+        threshold = max(0.5, float(self.config.get("threshold") or 2.0))
+        started = bool(s.get("started"))
+        finished = bool(s.get("finished"))
+        paused = bool(s.get("paused"))
+        active = started and not paused and not finished
+        try:
+            raw = float(self.tick.get("stall_seconds") or 0.0)
+        except (TypeError, ValueError):
+            raw = 0.0
+        stall = raw if (active and not s.get("holding")) else 0.0
+        ratio = max(0.0, min(1.0, stall / threshold))
+        hot = ratio >= 0.98
+        warm = ratio >= 0.55 and not hot
+        level = "hot" if hot else ("warm" if warm else "idle")
+        self.stall_label.setText(f"{stall:.1f}")
+        self.stall_bar.setValue(int(round(ratio * 1000)))
+        if not active:
+            state = "本场已结束" if (started and finished) else "待机"
+        elif s.get("holding"):
+            state = "手动停一下"
+        elif hot:
+            state = "正在准备提醒" if self.config.get("scene_mode") == "recite" else "已触发耳语"
+        elif warm:
+            state = "快到了"
+        else:
+            state = "闭麦监听"
+        self.gauge_state_label.setText(state)
+        for widget, prop, val in (
+            (getattr(self, "dock_gauge", None), "state", level),
+            (self.gauge_state_label, "state", level),
+            (self.stall_bar, "level", level),
+        ):
+            if widget is not None and widget.property(prop) != val:
+                set_style_property(widget, prop, val)
+        self.threshold_label.setText(f"阈值 {threshold:.1f}s")
+        slider = getattr(self, "threshold_slider", None)
+        if slider is not None and not slider.isSliderDown():
+            slider.blockSignals(True)
+            slider.setValue(int(round(threshold * 10)))
+            slider.blockSignals(False)
+
+    def _on_threshold_slider(self, value: int) -> None:
+        new = round(max(1.0, min(4.0, float(value) / 10.0)), 1)
+        current = float(self.config.get("threshold") or 2.0)
+        if abs(new - current) < 1e-6:
+            return
+        self._apply_config_patch({"threshold": new})
+
+    def _seek_cue(self, cue_index: int) -> None:
+        if not self.cues or not self.connected:
+            return
+        if not self.session.get("started") or self.session.get("finished"):
+            return
+        idx = max(0, min(len(self.cues) - 1, int(cue_index)))
+        self.player.stop()
+        self._whisper_generation += 1
+        self.resume_info = None
+        self.session["last_whisper"] = None
+        if self.ws.send_json({"type": "seek", "cue": idx}):
+            self.show_toast(f"已定位到第 {idx + 1} 句", "info")
 
     def _update_controls(self) -> None:
         s = self.session
@@ -2371,39 +2958,41 @@ class MainWindow(QMainWindow):
         demo = bool(self.ui_prefs.get("demo_mode"))
 
         # 主按钮
+        recite = self.config.get("scene_mode") == "recite"
         if not loaded:
-            primary_text = "开始提词（空格）"
+            primary_text = "开始背诵（空格）" if recite else "开始提词（空格）"
             primary_enabled = False
         elif not started or finished:
-            primary_text = "再讲一遍（空格）" if finished else "开始提词（空格）"
+            if finished:
+                primary_text = "再背一次（空格）" if recite else "再讲一遍（空格）"
+            else:
+                primary_text = "开始背诵（空格）" if recite else "开始提词（空格）"
             primary_enabled = True
         elif paused:
-            primary_text = "继续（空格）"
+            primary_text = "继续背诵（空格）" if recite else "继续提词（空格）"
             primary_enabled = True
         else:
             primary_text = "暂停（空格）"
             primary_enabled = True
         self.primary_btn.setText(primary_text)
         self.primary_btn.setEnabled(primary_enabled and not self._requesting_mic)
+        self.primary_btn.setProperty("variant", "dark" if (started and not paused and not finished) else "primary")
+        style = self.primary_btn.style()
+        if style is not None:
+            style.unpolish(self.primary_btn)
+            style.polish(self.primary_btn)
 
         can_control = bool(started and not finished and self._session_active())
         for btn in (self.prev_btn, self.skip_btn, self.restart_btn, self.finish_btn):
             btn.setEnabled(can_control)
         self.hold_btn.setEnabled(can_control and not paused)
-        self.hold_btn.setText("恢复跟随（H）" if holding else "停一下（H）")
-        if holding:
-            self.hold_btn.setProperty("variant", "soft")
-        else:
-            self.hold_btn.setProperty("variant", "")
-        style = self.hold_btn.style()
-        if style is not None:
-            style.unpolish(self.hold_btn)
-            style.polish(self.hold_btn)
+        self.hold_btn.setText("恢复跟随\nH" if holding else "停一下\nH")
+        set_style_property(self.hold_btn, "active", "true" if holding else "false")
         self.replay_btn.setEnabled(bool(s.get("last_whisper")))
         if self.player.playing:
             self.replay_btn.setEnabled(True)
         self.mute_btn.setEnabled(True)
-        self.mute_btn.setText("取消静音（M）" if self._muted else "静音（M）")
+        self.mute_btn.setText("取消静音\nM" if self._muted else "静音\nM")
         self.whisper_play_btn.setEnabled(bool(s.get("last_whisper")))
         self.stop_audio_btn.setEnabled(self.player.playing)
 
@@ -2419,6 +3008,7 @@ class MainWindow(QMainWindow):
 
         self._update_script_buttons()
         self._set_status_from_state()
+        self._render_stage_hint()
 
     def _set_status_from_state(self) -> None:
         s = self.session
@@ -2528,7 +3118,7 @@ class MainWindow(QMainWindow):
             if w.get("is_repeat"):
                 provider = "再提醒 · " + provider
             self.whisper_meta.setText(f"第 {ci + 1} 句 · {provider}")
-            self.whisper_text.setStyleSheet("font-size: 20px; font-weight: 600; color: #1f1b16;")
+            self.whisper_text.setStyleSheet("font-size: 19px; font-weight: 700; color: #fff8ee; background: transparent;")
             self.whisper_text.setText(str(w.get("text") or ""))
             sub_parts = []
             if w.get("stall_seconds") is not None:
@@ -2548,23 +3138,23 @@ class MainWindow(QMainWindow):
             self.whisper_meta.setText("")
             if pending:
                 text = "正在组织下一句提示…"
-                style = "font-size: 16px; font-weight: 500; color: #b64923;"
+                style = "font-size: 16px; font-weight: 600; color: #f2c36b; background: transparent;"
                 sub = "正在从原稿或本地模型生成简短提示，请稍候。"
             elif not started:
                 text = "准备好后点击「开始提词」。\n平时保持安静，只有卡顿才在耳机里轻声提醒下一句。"
-                style = "font-size: 15px; font-weight: 500; color: #7b7164;"
+                style = "font-size: 16px; font-weight: 600; color: #e7dfd0; background: transparent;"
                 sub = "耳语只占据你的耳朵，不打断眼神和现场交流。"
             elif finished:
                 text = "本次提词已结束。"
-                style = "font-size: 16px; font-weight: 500; color: #7b7164;"
+                style = "font-size: 17px; font-weight: 600; color: #e7dfd0; background: transparent;"
                 sub = "最后一句已经背完，耳语自动收起。" if self.config.get("scene_mode") == "recite" else "稿子的最后一句已经讲完，耳语自动收起。"
             elif paused:
                 text = "已暂停监听。"
-                style = "font-size: 16px; font-weight: 500; color: #7b7164;"
+                style = "font-size: 17px; font-weight: 600; color: #e7dfd0; background: transparent;"
                 sub = "小爱待机中，说「小爱同学，继续」即可恢复。" if s.get("voice_standby") else "按空格或点「继续」恢复监听。"
             elif self.resume_info:
                 text = "耳语已收起。"
-                style = "font-size: 16px; font-weight: 500; color: #7b7164;"
+                style = "font-size: 17px; font-weight: 600; color: #e7dfd0; background: transparent;"
                 resumed = self.resume_info.get("resumed_after_ms")
                 total_stall = self.resume_info.get("total_stall_ms")
                 sub = "你重新开口的那一刻，耳语自动收起，不抢话。"
@@ -2572,7 +3162,7 @@ class MainWindow(QMainWindow):
                     sub = f"上次停顿 {float(total_stall) / 1000.0:.1f} 秒，重新开口后 {float(resumed or 0) / 1000.0:.1f} 秒收起。"
             else:
                 text = "安静监听中。"
-                style = "font-size: 16px; font-weight: 500; color: #4d7b68;"
+                style = "font-size: 17px; font-weight: 600; color: #a8d3b8; background: transparent;"
                 if self.config.get("scene_mode") == "recite":
                     sub = "卡顿时会按「3 字 → 8 字 → 完整句子」递进提示，最多 3 次。"
                 else:
@@ -2585,6 +3175,17 @@ class MainWindow(QMainWindow):
         has_w = bool(w)
         self.whisper_play_btn.setEnabled(has_w)
         self.stop_audio_btn.setEnabled(self.player.playing)
+
+    @staticmethod
+    def _event_tone(kind: Any) -> str:
+        k = str(kind or "")
+        if k == "whisper":
+            return "fire"
+        if k in ("resume", "finish", "unhold"):
+            return "ok"
+        if k in ("skip", "restart", "seek", "command", "hold"):
+            return "warm"
+        return "gray"
 
     def _render_events(self) -> None:
         events = [e for e in (self.session.get("events") or []) if isinstance(e, dict)]
@@ -2601,6 +3202,7 @@ class MainWindow(QMainWindow):
                 w.deleteLater()
         if not events:
             empty = _hint("开始后，耳语、恢复、跳稿和语音指令都会按时间记录在这里。", "SmallMuted")
+            empty.setWordWrap(True)
             self.events_layout.addWidget(empty)
             self.events_layout.addStretch(1)
             return
@@ -2610,26 +3212,33 @@ class MainWindow(QMainWindow):
             except Exception:
                 t = "--:--:--"
             box = QFrame()
-            box.setObjectName("SoftCard")
-            bl = QVBoxLayout(box)
-            bl.setContentsMargins(10, 7, 10, 7)
-            bl.setSpacing(2)
-            top = QHBoxLayout()
-            top.setSpacing(6)
+            box.setObjectName("EventRow")
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(2, 4, 2, 4)
+            bl.setSpacing(7)
+            dot = QLabel("●")
+            dot.setObjectName("EventDot")
+            dot.setProperty("tone", self._event_tone(ev.get("kind")))
+            dot.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+            dot.setFixedWidth(10)
+            bl.addWidget(dot)
+            copy = QVBoxLayout()
+            copy.setSpacing(1)
             title = QLabel(str(ev.get("title") or "动态"))
             title.setObjectName("EventTitle")
             title.setWordWrap(True)
-            top.addWidget(title, 1)
-            tlabel = QLabel(t)
-            tlabel.setObjectName("EventTime")
-            top.addWidget(tlabel)
-            bl.addLayout(top)
+            copy.addWidget(title)
             detail = str(ev.get("detail") or "").strip()
             if detail:
                 dlabel = QLabel(detail)
                 dlabel.setObjectName("EventDetail")
                 dlabel.setWordWrap(True)
-                bl.addWidget(dlabel)
+                copy.addWidget(dlabel)
+            bl.addLayout(copy, 1)
+            tlabel = QLabel(t)
+            tlabel.setObjectName("EventTime")
+            tlabel.setAlignment(Qt.AlignTop | Qt.AlignRight)
+            bl.addWidget(tlabel)
             self.events_layout.addWidget(box)
         self.events_layout.addStretch(1)
         self.events_scroll.verticalScrollBar().setValue(0)
@@ -2643,10 +3252,15 @@ class MainWindow(QMainWindow):
                 return perf.get(key)
             return stats.get(key)
 
-        self.metric_labels["asr"].setText(_fmt_ms(pick("last_asr_ms")))
-        self.metric_labels["align"].setText(_fmt_ms(pick("last_align_ms")))
-        self.metric_labels["e2e"].setText(_fmt_ms(pick("last_e2e_ms")))
-        self.metric_labels["play"].setText(_fmt_ms(pick("last_play_ms")))
+        for key, _caption, last_key, avg_key in getattr(self, "_perf_keys", []):
+            self.metric_labels[key].setText(_fmt_ms(pick(last_key)))
+            avg_val = stats.get(avg_key)
+            if avg_val is None:
+                avg_val = perf.get(avg_key)
+            try:
+                self.metric_avg_labels[key].setText(f"均 {int(round(float(avg_val)))}" if avg_val is not None else "")
+            except (TypeError, ValueError):
+                self.metric_avg_labels[key].setText("")
         cpu = pick("cpu_percent")
         try:
             cpu_text = f"{float(cpu):.0f}%" if cpu is not None else "—"
@@ -2655,12 +3269,24 @@ class MainWindow(QMainWindow):
         self.metric_labels["cpu"].setText(cpu_text)
         alt = int(pick("alt_decodes") or 0)
         phon = int(pick("phonetic_matches") or 0)
-        self.metric_labels["alt"].setText(f"{alt} / {phon}")
-        self.metric_labels["response"].setText(_fmt_ms(stats.get("avg_response_ms")))
-        self.metric_labels["resume"].setText(_fmt_ms(stats.get("avg_resume_ms")))
+        borderline = int(pick("speaker_borderline") or 0)
+        alt_text = f"双引擎备路解码 {alt} 次 · 音素推进 {phon} 次"
+        if borderline:
+            alt_text += f" · 声纹擦边放行 {borderline} 次"
+        self.metric_labels["alt"].setText(alt_text)
+        self.metric_labels["response"].setText(f"响应均 {_fmt_ms(stats.get('avg_response_ms'))}")
+        self.metric_labels["resume"].setText(f"恢复均 {_fmt_ms(stats.get('avg_resume_ms'))}")
+        whispers = int(stats.get("whisper_count") or 0)
         self.perf_meta.setText(
-            f"耳语 {int(stats.get('whisper_count') or 0)} 次 · 接话 {int(stats.get('resume_count') or 0)} 次"
+            f"耳语 {whispers} 次 · 接话 {int(stats.get('resume_count') or 0)} 次"
         )
+        self.mini_chars.setText(f"{int(stats.get('asr_chars') or 0)} 字")
+        self.mini_whispers.setText(f"{whispers} 次")
+        self.mini_whispers.setProperty("fire", "true" if whispers > 0 else "false")
+        style = self.mini_whispers.style()
+        if style is not None:
+            style.unpolish(self.mini_whispers)
+            style.polish(self.mini_whispers)
 
     def _render_assistant(self) -> None:
         if self._last_assistant and self._last_assistant.get("text"):
