@@ -886,7 +886,8 @@ class QAAssistant:
         voice = self._voice_for(spoken)
         try:
             try:
-                path = await fn(spoken, voice, self.speed, timeout=3.0, priority=0, lane="main")
+                # 首次合成含模型预热，3s 在部分机器上会误超时导致首张卡缺耳返音频
+                path = await fn(spoken, voice, self.speed, timeout=6.0, priority=0, lane="main")
             except TypeError:
                 path = await fn(spoken, voice, self.speed)
             if not path:
