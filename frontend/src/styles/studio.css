@@ -2190,6 +2190,13 @@
   color: var(--muted);
 }
 
+.dock-stall.is-static > span {
+  margin-left: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
 .dock-gauge-state {
   margin-left: auto;
   padding: 3px 8px;

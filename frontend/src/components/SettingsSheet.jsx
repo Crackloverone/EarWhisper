@@ -215,6 +215,8 @@ export default function SettingsSheet({
 
   const threshold = Number(config.threshold) || 2
   const sceneMode = ['speech', 'defense', 'recite'].includes(config.scene_mode) ? config.scene_mode : 'speech'
+  const reciteReminderMode = config.recite_reminder_mode === 'active' ? 'active' : 'passive'
+  const reciteActiveReminder = sceneMode === 'recite' && reciteReminderMode === 'active'
   const changeSceneMode = (mode) => {
     if (onSwitchScene) {
       onSwitchScene(mode)
@@ -279,7 +281,7 @@ export default function SettingsSheet({
               <span>使用场景</span>
               <b>{sceneMode === 'defense' ? '答辩模式' : sceneMode === 'recite' ? '背诵助记' : '演讲提词'}</b>
             </div>
-            <p className="sheet-hint">演讲提词适合看稿讲、卡顿补下一句；背诵助记会收起稿件，卡顿递进提醒；答辩模式一键全程录音，结束后自动离线转写、声纹区分学生与评委，并结合答辩稿生成纠错后的结构化答辩纪要。</p>
+            <p className="sheet-hint">演讲提词适合看稿讲、卡顿补下一句；背诵助记会收起稿件，可按被动卡顿或主动语音方式递进提醒；答辩模式一键全程录音，结束后自动离线转写、声纹区分学生与评委，并结合答辩稿生成纠错后的结构化答辩纪要。</p>
             <div className="scene-mode-grid">
               <button
                 type="button"
@@ -303,11 +305,37 @@ export default function SettingsSheet({
                 onClick={() => changeSceneMode('recite')}
               >
                 <b>背诵助记</b>
-                <span>遮稿背诵，卡顿递进提示</span>
+                <span>遮稿背诵，被动卡顿 / 主动语音提醒</span>
               </button>
             </div>
             {sceneMode === 'recite' ? (
               <>
+                <div className="sheet-row">
+                  <div>
+                    <b>背诵提醒方式</b>
+                    <span>
+                      {reciteActiveReminder
+                        ? '主动提醒：停顿时不自动出声，只有说「小爱同学，提醒」才提示接下来未背诵的部分'
+                        : '被动提醒：停顿超过阈值自动递进提示，也可说「小爱同学，提醒」'}
+                    </span>
+                  </div>
+                  <div className="seg-control">
+                    <button
+                      type="button"
+                      className={cx(reciteReminderMode === 'passive' && 'is-on')}
+                      onClick={() => updateConfig({ recite_reminder_mode: 'passive' })}
+                    >
+                      被动提醒
+                    </button>
+                    <button
+                      type="button"
+                      className={cx(reciteReminderMode === 'active' && 'is-on')}
+                      onClick={() => updateConfig({ recite_reminder_mode: 'active' })}
+                    >
+                      主动提醒
+                    </button>
+                  </div>
+                </div>
                 <div className="sheet-row">
                   <div>
                     <b>背诵时遮住稿件</b>
@@ -345,10 +373,14 @@ export default function SettingsSheet({
           <section className="sheet-section">
             <div className="sheet-section-title">
               <Gauge size={15} />
-              <span>{sceneMode === 'recite' ? '卡顿触发' : '耳语触发'}</span>
-              <b>{threshold.toFixed(1)} 秒</b>
+              <span>{sceneMode === 'recite' ? (reciteActiveReminder ? '主动提醒' : '卡顿触发') : '耳语触发'}</span>
+              <b>{reciteActiveReminder ? '仅语音触发' : `${threshold.toFixed(1)} 秒`}</b>
             </div>
-            <p className="sheet-hint">连续这么久没有匹配到新词，才判定为卡壳。讲者故意停顿可以点头停一下，不会被打扰。</p>
+            <p className="sheet-hint">
+              {reciteActiveReminder
+                ? '主动提醒已开启：停顿时不会自动出声；只有说「小爱同学，提醒」才会提示接下来未背诵的部分。阈值在切回被动提醒后生效。'
+                : '连续这么久没有匹配到新词，才判定为卡壳。讲者故意停顿可以点头停一下，不会被打扰。'}
+            </p>
             <input
               type="range"
               className="range range-orange"
@@ -356,10 +388,11 @@ export default function SettingsSheet({
               max="2.5"
               step="0.1"
               value={threshold}
+              disabled={reciteActiveReminder}
               onChange={(e) => updateConfig({ threshold: Number(e.target.value) })}
               aria-label="卡顿阈值"
             />
-            <div className="range-ticks">
+            <div className="range-ticks" style={reciteActiveReminder ? { opacity: 0.45 } : undefined}>
               <span>1.0s 更敏感</span>
               <span>2.0s 推荐</span>
               <span>2.5s 更克制</span>
@@ -806,7 +839,7 @@ export default function SettingsSheet({
               <span><b>重新开始</b>从第一句重新讲 / 背</span>
               <span><b>从第二段开始</b>按段落序号定位</span>
               <span><b>从「研究背景」开始</b>按内容关键词定位</span>
-              <span><b>提示一下</b>立刻给一次耳语提示</span>
+              <span><b>提示一下 / 提醒</b>立刻提示接下来未背诵的部分；背诵主动模式下唯一语音触发方式</span>
               <span><b>下一句 / 上一句</b>手动跳过或回退</span>
               <span><b>重来这句</b>回到当前句开头</span>
               <span><b>暂停</b>暂停监听并收起耳语</span>

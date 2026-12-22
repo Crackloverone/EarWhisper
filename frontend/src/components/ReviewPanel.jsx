@@ -12,7 +12,6 @@ const STATUS_LABELS = {
 const SUBTYPE_LABELS = {
   unconfirmed_role: '说话人角色未匹配到主讲人声纹（保持匿名，不判定为老师）',
   unanswered_question: '老师问题未找到学生回答',
-  no_explicit_teacher_opinion: '未识别到明确老师修改意见（不编造）',
 }
 
 function downloadBlob(blob, name) {
@@ -91,7 +90,12 @@ export default function ReviewPanel({ runId, sessionId }) {
     try {
       const r = await api.offlineGenerateReview(runId, force)
       setReview(r)
-      setNotice(r.reused ? '相同输入指纹已存在复盘版本，直接复用（未覆盖人工确认）' : `已生成复盘版本 v${r.review_run?.version_no}（证据约束本地规则；智能纪要可另由大模型生成）`)
+      const gen = r.review_run?.summary?.ai_suggestion_generation || {}
+      const aiLabel = gen.llm_used
+        ? `本地 Qwen 证据约束生成（${gen.model || gen.provider || 'ollama'}）`
+        : (gen.fallback_used ? 'Qwen 不可用，AI 建议已回退确定性规则' : '确定性规则复盘')
+      setNotice(r.reused ? '相同输入指纹已存在复盘版本，直接复用（未覆盖人工确认）'
+        : `已生成复盘版本 v${r.review_run?.version_no}（${aiLabel}；老师原话与 AI 推导建议严格隔离）`)
     } catch (e) { setError(e.message || '生成答辩复盘失败') } finally { setBusy(false) }
   }
 
@@ -234,11 +238,12 @@ export default function ReviewPanel({ runId, sessionId }) {
       ) : null}
       {item.ai_generated ? (
         <div className="rv-meta" data-testid="rv-ai-source">
-          {item.source_rejected ? '来源老师意见已被拒绝，AI 建议自动失效：' : '关联来源老师意见：'}
+          {item.source_rejected ? '关联证据来源已被拒绝，AI 建议自动失效：' : '关联证据锚点：'}
           {(item.metadata?.derived_from_item_local_ids || []).map((lid, li) => {
             const statuses = Object.values(item.source_opinion_statuses || {})
             return <span key={lid}>{li ? '；' : ''}{lid}（{statuses[li] || '待确认'}）</span>
           })}
+          {item.metadata?.llm_model ? ` · 生成模型 ${item.metadata.llm_model}` : ''}
         </div>
       ) : null}
       {item.confirmed_text && item.confirmed_text !== item.quote_text ? (
@@ -255,13 +260,22 @@ export default function ReviewPanel({ runId, sessionId }) {
   )
 
   if (!runId) return null
+  const aiGen = review?.review_run?.summary?.ai_suggestion_generation || {}
+  const hasOpinions = (review?.teacher_opinions?.length || 0) > 0
+  const hasPending = (review?.pending_items?.length || 0) > 0
+  const CN_NUM = ['零', '一', '二', '三', '四', '五', '六']
+  let sectionCursor = 1
+  const opinionsNo = hasOpinions ? ++sectionCursor : null
+  const aiNo = ++sectionCursor
+  const pendingNo = hasPending ? ++sectionCursor : null
+  const evidenceNo = ++sectionCursor
 
   return (
     <section className="tw-panel rv-panel" aria-label="答辩复盘">
       <div className="rv-head">
         <div>
           <h3><ShieldAlert size={17} /> 答辩复盘</h3>
-          <p className="tw-muted">本地确定性规则 + 声纹自动确认角色 + 证据分段；未调用 LLM。老师原话与 AI 推导建议严格区分。</p>
+          <p className="tw-muted">规则负责老师角色、结构化问题/要求与证据校验；AI 推导建议由本地 Qwen 基于证据锚点生成，模型不可用时回退确定性规则。老师原话与 AI 推导建议严格区分。</p>
         </div>
         <div className="rv-head-actions">
           <button type="button" className="btn btn-sm btn-primary" data-testid="rv-generate" disabled={busy || loading}
@@ -380,9 +394,9 @@ export default function ReviewPanel({ runId, sessionId }) {
           <div className="rv-summary">
             <div><span>复盘版本</span><b>v{review.review_run.version_no}</b></div>
             <div><span>老师问题</span><b>{review.questions.length}</b></div>
-            <div><span>老师明确要求</span><b>{review.teacher_opinions.length}</b></div>
+            {hasOpinions ? <div><span>老师明确要求</span><b>{review.teacher_opinions.length}</b></div> : null}
             <div><span>AI 推导建议（非原话）</span><b>{review.ai_suggestions.length}</b></div>
-            <div><span>待人工确认</span><b>{review.pending_items.length}</b></div>
+            {hasPending ? <div><span>待人工确认</span><b>{review.pending_items.length}</b></div> : null}
             <div><span>证据引用校验</span><b>{review.evidence_validation?.valid ? '通过' : '异常'}</b></div>
           </div>
 
@@ -423,39 +437,51 @@ export default function ReviewPanel({ runId, sessionId }) {
                 </div>
               </div>
             ))}
-            {(review.answers || []).filter((a) => a.item_type === 'student_response' || a.item_type === 'student_statement').length ? (
+            {(review.answers || []).filter((a) => a.item_type === 'student_response').length ? (
               <div className="rv-extra-answers">
-                <h5>其他学生回应 / 陈述</h5>
-                {(review.answers || []).filter((a) => a.item_type === 'student_response' || a.item_type === 'student_statement').map((a) => renderItem(a))}
+                <h5>其他学生回应</h5>
+                {(review.answers || []).filter((a) => a.item_type === 'student_response').map((a) => renderItem(a))}
               </div>
             ) : null}
           </section>
 
-          <section className="rv-section" data-testid="rv-opinions-section">
-            <h4>二、老师明确修改要求 <span className="tw-muted">（老师原话证据，角色由声纹自动确认）</span></h4>
-            {!review.teacher_opinions.length ? <p className="tw-muted" data-testid="rv-no-opinion">未识别到明确老师修改意见（待人工确认；系统不编造意见）。</p> : null}
-            {review.teacher_opinions.map((op) => renderItem(op))}
-          </section>
+          {hasOpinions ? (
+            <section className="rv-section" data-testid="rv-opinions-section">
+              <h4>{CN_NUM[opinionsNo]}、老师明确修改要求 <span className="tw-muted">（老师原话证据，角色由声纹自动确认）</span></h4>
+              {review.teacher_opinions.map((op) => renderItem(op))}
+            </section>
+          ) : null}
 
           <section className="rv-section rv-ai-section" data-testid="rv-ai-section">
-            <h4>三、AI 推导建议 <span className="rv-ai-warning">（AI 生成，不是老师原话，不得作为老师引用）</span></h4>
+            <h4>{CN_NUM[aiNo]}、AI 推导建议 <span className="rv-ai-warning">（AI 生成，不是老师原话，不得作为老师引用）</span></h4>
+            <div className="rv-minutes-meta" data-testid="rv-ai-generation-meta">
+              <span className={`rv-llm-badge ${aiGen.llm_used ? 'is-llm' : ''}`}>
+                {aiGen.llm_used
+                  ? `本地 Qwen 证据约束生成 · ${aiGen.model || aiGen.provider || 'ollama'}`
+                  : (aiGen.fallback_used
+                    ? `确定性规则兜底${aiGen.fallback_reason ? ` · ${aiGen.fallback_reason}` : ''}`
+                    : (aiGen.engine === 'no_teacher_evidence_anchor' ? '无可约束老师证据锚点' : '确定性规则'))}
+              </span>
+              {aiGen.error ? <span className="rv-minutes-error">{aiGen.error}</span> : null}
+            </div>
             {!review.ai_suggestions.length ? <p className="tw-muted">无可用 AI 推导建议（未编造）。</p> : null}
             {review.ai_suggestions.map((ai) => renderItem(ai))}
           </section>
 
-          <section className="rv-section" data-testid="rv-pending-section">
-            <h4>四、待人工确认事项 <span className="tw-muted">（未匹配到主讲人声纹的角色保持匿名）</span></h4>
-            {!review.pending_items.length ? <p className="tw-muted">无待确认事项。</p> : null}
-            {review.pending_items.map((p) => (
-              <div key={p.item_id} className="rv-pending-wrap" data-testid="rv-pending-card" data-subtype={p.metadata?.subtype || ''}>
-                <div className="rv-pending-subtype">{SUBTYPE_LABELS[p.metadata?.subtype] || p.metadata?.subtype || '待确认'}</div>
-                {renderItem(p)}
-              </div>
-            ))}
-          </section>
+          {hasPending ? (
+            <section className="rv-section" data-testid="rv-pending-section">
+              <h4>{CN_NUM[pendingNo]}、待人工确认事项 <span className="tw-muted">（未匹配到主讲人声纹的角色保持匿名）</span></h4>
+              {review.pending_items.map((p) => (
+                <div key={p.item_id} className="rv-pending-wrap" data-testid="rv-pending-card" data-subtype={p.metadata?.subtype || ''}>
+                  <div className="rv-pending-subtype">{SUBTYPE_LABELS[p.metadata?.subtype] || p.metadata?.subtype || '待确认'}</div>
+                  {renderItem(p)}
+                </div>
+              ))}
+            </section>
+          ) : null}
 
           <details className="rv-evidence-index">
-            <summary>五、证据分段索引（{review.evidence_segments.length} 段 · 可回听原声）</summary>
+            <summary>{CN_NUM[evidenceNo]}、证据分段索引（{review.evidence_segments.length} 段 · 可回听原声）</summary>
             <table>
               <thead><tr><th>分段</th><th>时间轴</th><th>WAV</th><th>说话人 / 角色</th><th>文本（人工确认优先）</th><th>回听</th></tr></thead>
               <tbody>

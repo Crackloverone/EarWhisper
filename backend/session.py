@@ -58,7 +58,7 @@ WAKE_ALIASES = (
 )
 # 背诵模式解码期热词：让流式模型优先正确识别唤醒词和常用指令，减少“小爱同学曾/提示意”这类截断误识
 WAKE_DECODER_TERMS = (
-    "小爱同学", "爱同学", "小艾同学", "开始背诵", "背诵开始", "背诵暂停", "暂停背诵", "继续", "暂停", "提示一下", "重新开始", "下一句", "上一句",
+    "小爱同学", "爱同学", "小艾同学", "开始背诵", "背诵开始", "背诵暂停", "暂停背诵", "继续", "暂停", "提示一下", "提醒一下", "提醒", "重新开始", "下一句", "上一句",
 )
 _TONGXUE_CACHE: dict[str, bool] = {}
 _AI4_CHAR_CACHE: dict[str, bool] = {}
@@ -80,7 +80,7 @@ _ASSISTANT_EXACT_ACTIONS: list[tuple[str, tuple[str, ...]]] = [
     ("resume", ("开始背诵", "背诵开始", "开始背", "开始讲", "开始演讲", "开始提词", "开始", "开讲", "继续", "继续背诵", "继续背", "恢复背诵", "恢复演讲", "恢复提词", "接着讲", "继续讲", "继续提词", "接着来")),
     ("prev", ("上一句", "上一段", "前一句", "回到上一句")),
     ("skip", ("跳过", "下一句", "下一段", "下一部分", "下一个", "跳到下一段", "往后跳", "跳过这句", "跳过这段")),
-    ("hint", ("提示一下", "提示", "提醒我一下", "提醒我", "再提示一遍", "再提示一下", "给点提示", "给我点提示", "帮我提示", "该说什么", "接下来是什么")),
+    ("hint", ("提示一下", "提示", "提醒一下", "提醒", "提醒我一下", "提醒我", "再提示一遍", "再提示一下", "给点提示", "给我点提示", "帮我提示", "该说什么", "接下来是什么")),
 ]
 
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -598,6 +598,7 @@ class CoachSession:
             "hint_mode": settings.default_hint_mode if settings.default_hint_mode in HINT_MODES else "resume_stop",
             "hint_chars": max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, int(settings.default_hint_chars))),
             "scene_mode": settings.default_scene_mode if settings.default_scene_mode in SCENE_MODES else "speech",
+            "recite_reminder_mode": "passive",
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
         }
@@ -768,10 +769,17 @@ class CoachSession:
             if self.speaker_gate is not None:
                 # 所有场景（含背诵）统一要求稿件对齐后再自动锁定声纹（已预录声纹档案不受影响），避免倒计时/杂音污染声纹
                 self.speaker_gate.set_require_script_match(bool(settings.speaker_require_script_match))
+        if "recite_reminder_mode" in data and data["recite_reminder_mode"] in ("passive", "active"):
+            cfg["recite_reminder_mode"] = data["recite_reminder_mode"]
 
     def _scene_mode(self) -> str:
         mode = str(self.config.get("scene_mode") or "speech")
         return mode if mode in SCENE_MODES else "speech"
+
+    def _recite_reminder_mode(self) -> str:
+        """背诵提醒方式：passive=卡顿超阈值自动提醒（默认）；active=仅「小爱同学，提醒」触发。"""
+        mode = str(self.config.get("recite_reminder_mode") or "passive").strip().lower()
+        return "active" if mode == "active" else "passive"
 
     def _detect_wake(self, text: str, allow_bare: bool = False, anywhere: bool = False) -> Optional[dict]:
         """语音唤醒（小爱同学）仅在背诵模式生效，演讲/答辩模式不响应唤醒词。
@@ -784,8 +792,10 @@ class CoachSession:
         prev_voice = self.config.get("voice")
         prev_speed = self.config.get("speed")
         prev_scene = self._scene_mode()
+        prev_reminder = self._recite_reminder_mode()
         self._merge_config(data or {})
         mode_changed = self._scene_mode() != prev_scene
+        reminder_changed = self._recite_reminder_mode() != prev_reminder
         if self._scene_mode() != "recite" and self.voice_standby:
             self.voice_standby = False
         if mode_changed:
@@ -804,6 +814,19 @@ class CoachSession:
                 self._reset_audio_pipeline(keep_pos=True)
             elif hasattr(self, "_reset_utt_buffers"):
                 self._reset_utt_buffers(reset_stream=True)
+        elif reminder_changed:
+            # 主动/被动提醒切换：作废已排队的旧模式耳语，并从当前时刻重新计时，
+            # 避免刚切回被动就被旧的卡顿时长立刻触发。
+            self._cancel_pending(emit=True)
+            self.last_whisper = None
+            self.last_whisper_time = None
+            self.last_whisper_cue = None
+            self.cue_whisper_count = 0
+            self.whispered_in_excursion = False
+            if self._scene_mode() == "recite":
+                now = self._now()
+                self.last_progress_at = now
+                self.excursion_start = now
         if (self.config.get("voice") != prev_voice or self.config.get("speed") != prev_speed):
             self._last_lookahead_key = None
             if self.started and not self.finished:
@@ -1452,6 +1475,21 @@ class CoachSession:
     def _vad_active(self, now: float) -> bool:
         return (now - self.last_vad_activity) < ACTIVE_VAD_HOLD
 
+    def _whisper_echo_window(self, now: float) -> bool:
+        """提词播报窗口内（含起播延迟与尾音）为答辩汇报阶段放宽声纹门控。
+
+        本地回声抑制仍有残余时，播报声与讲者结束语混在同一个 0.7s 声纹探针窗口里，
+        容易把本人误判成“其他人”并丢弃整段音频，导致播报期间说结束语无法触发。
+        """
+        if self._scene_mode() != "defense" or not self.whispered_in_excursion:
+            return False
+        if self.last_whisper_time is None:
+            return False
+        text = str((self.last_whisper or {}).get("text") or "")
+        # 粗略按语速估计播报时长，给 TTS 起播排队和扬声器尾音留足余量
+        span = max(4.0, min(14.0, len(text) * 0.35 + 3.0))
+        return 0.0 <= (now - self.last_whisper_time) <= span
+
     def _process_audio_sync(self, samples: np.ndarray, now: float) -> dict:
         """在工作线程里跑 VAD + 声纹门控 + 流式 ASR，避免 ONNX 推理阻塞事件循环。"""
         # 1) VAD：按 512 样本分帧
@@ -1483,7 +1521,8 @@ class CoachSession:
         similarity = None
         chunks: list[np.ndarray] = []
         standby_listening = self._is_standby_listening()
-        if self.speaker_gate is not None and not standby_listening:
+        whisper_echo = self._whisper_echo_window(now)
+        if self.speaker_gate is not None and not standby_listening and not whisper_echo:
             g = self.speaker_gate.feed(samples, voiced)
             action = g.get("action")
             gate_event = g.get("event")
@@ -1917,6 +1956,9 @@ class CoachSession:
                     self._pending_partial_count = 0
                     if is_substantive(text):
                         self.last_substantive_voice_at = now
+                    # 实时 partial 必须同步给上层：答辩模式据此在提词播报/长句未端点时
+                    # 也能第一时间识别结束语并切入提问，而不必等整句静音收句。
+                    await self._emit({"type": "asr", "heard": self._heard_text(), "partial": self.partial})
                     await self._apply_alignment(self.align_committed + self.partial, "asr")
             else:
                 self.partial = ""
@@ -2177,7 +2219,12 @@ class CoachSession:
             self.holding = False
             self.hold_started_at = None
             self._schedule_whisper(now, max(0.0, now - self.last_progress_at))
-            ev = self._add_event("command", f"{prefix}提示一下", f"识别到「{text}」，已按你的要求立即提示")
+            active_mode = self._scene_mode() == "recite" and self._recite_reminder_mode() == "active"
+            detail = (
+                f"主动提醒模式：识别到「{text}」，提示接下来未背诵部分"
+                if active_mode else f"识别到「{text}」，已按你的要求立即提示"
+            )
+            ev = self._add_event("command", f"{prefix}提示一下", detail)
             await _emit_command("hint", ev, None)
             return
 
@@ -2501,6 +2548,9 @@ class CoachSession:
         threshold = float(self.config["threshold"])
         if self.whispered_in_excursion and self.last_whisper_time and (now - self.last_whisper_time) < 6.0:
             return "whispering"
+        if self._scene_mode() == "recite" and self._recite_reminder_mode() == "active":
+            # 主动提醒不自动倒计时催提示，界面保持“聆听中”，只有唤醒指令才触发耳语。
+            return "speaking" if vad_active else "tracking"
         if no_prog >= threshold * 0.55:
             if vad_active:
                 return "adjusting"
@@ -3003,8 +3053,12 @@ class CoachSession:
             no_prog = 0.0 if grace_active else max(0.0, now - anchor_progress_t)
             quiet_for = now - max(self.last_substantive_voice_at, grace_until if grace_until else -1e9)
             threshold = float(self.config["threshold"])
+            auto_reminder = not (
+                self._scene_mode() == "recite" and self._recite_reminder_mode() == "active"
+            )
             can_trigger = (
-                self.config["whisper_enabled"]
+                auto_reminder
+                and self.config["whisper_enabled"]
                 and not self.holding
                 and not self.whisper_pending
                 and self.started

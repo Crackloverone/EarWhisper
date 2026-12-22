@@ -1,6 +1,8 @@
 """EarWhisper 原生桌面端视觉主题（暖纸色 + 橙调耳语气质，对齐 Web 提词台）。"""
 from __future__ import annotations
 
+import re
+
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import QApplication, QWidget
 
@@ -27,7 +29,7 @@ FONT_FAMILY = '"Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif'
 MONO_FAMILY = '"Cascadia Mono", Consolas, "Courier New", monospace'
 SERIF_FAMILY = '"Noto Serif SC", "Songti SC", "SimSun", Georgia, serif'
 
-QSS = f"""
+_QSS_TEMPLATE = f"""
 * {{
     font-family: {FONT_FAMILY};
     color: {INK};
@@ -962,13 +964,77 @@ QListWidget::item:selected {{
 }}
 """
 
+QSS = _QSS_TEMPLATE
 
-def apply_theme(app: QApplication) -> None:
+# 缩放聚焦“阅读内容”字号（大字提词/耳返/稿件列表/实时听到等），顶栏、控制坞、侧栏看板保持固定尺寸，
+# 这样在小屏（1280×800 等）上放大字号也不会造成按钮截断或三栏溢出；
+# 注意 Qt QSS 的 px 必须是整数，_scale_px_value 会四舍五入
+_SCALABLE_SELECTOR_RE = re.compile(
+    r"#(?P<name>StageCurText|StagePrevText|StageNextText|StageCurLabel|StageLabel|StageLabelCount|"
+    r"CueText|CueIndex|CueSummary|CuePara|CueBadge|CueFoot|"
+    r"WhisperText|WhisperMeta|WhisperBrand|HeardText|PartialText|"
+    r"EventTitle|EventDetail|EventTime|PanelKicker|SideTitle)\b"
+)
+_SCALABLE_QSS_PROPS = {"font-size", "letter-spacing"}
+_BLOCK_RE = re.compile(r"(?P<selector>[^{}]+)\{(?P<body>[^{}]*)\}")
+_DECL_RE = re.compile(r"(?P<prop>[a-zA-Z-]+)\s*:\s*(?P<val>[^;{}]+);")
+_PX_RE = re.compile(r"(?<![\w.-])(-?\d+(?:\.\d+)?)px")
+
+
+def _scale_px_value(value: str, scale: float) -> str:
+    def repl(match: re.Match) -> str:
+        num = float(match.group(1))
+        if abs(num) < 1e-9:
+            return "0px"
+        scaled = num * scale
+        # Qt QSS 的 px 只接受整数；四舍五入且至少 1px，避免出现非法 QSS 被 Qt 整体忽略
+        px = max(1, int(round(scaled)))
+        return f"{px}px"
+    return _PX_RE.sub(repl, value)
+
+
+def build_qss(scale: float = 1.0) -> str:
+    """按界面缩放比例生成 QSS（1.0 时返回原始模板，仅阅读内容字号随缩放变化）。"""
+    try:
+        factor = float(scale)
+    except (TypeError, ValueError):
+        factor = 1.0
+    if abs(factor - 1.0) < 1e-4:
+        return _QSS_TEMPLATE
+    factor = max(0.7, min(2.0, factor))
+
+    def scale_decl(match: re.Match) -> str:
+        prop = match.group("prop").strip()
+        if prop not in _SCALABLE_QSS_PROPS:
+            return match.group(0)
+        val = _scale_px_value(match.group("val"), factor)
+        return f"{prop}: {val};"
+
+    def scale_block(match: re.Match) -> str:
+        selector = match.group("selector")
+        if not _SCALABLE_SELECTOR_RE.search(selector):
+            return match.group(0)
+        body = _DECL_RE.sub(scale_decl, match.group("body"))
+        return f"{selector}{{{body}}}"
+
+    return _BLOCK_RE.sub(scale_block, _QSS_TEMPLATE)
+
+
+def apply_theme(app: QApplication, scale: float = 1.0) -> None:
     app.setStyle("Fusion")
     font = QFont("Microsoft YaHei UI")
-    font.setPointSize(10)
+    try:
+        factor = max(0.7, min(2.0, float(scale)))
+    except (TypeError, ValueError):
+        factor = 1.0
+    font.setPointSizeF(10.0 * factor)
     app.setFont(font)
-    app.setStyleSheet(QSS)
+    app.setStyleSheet(build_qss(factor))
+
+
+def apply_ui_scale(app: QApplication, scale: float) -> None:
+    """运行时切换界面缩放：只更新全局字体与 QSS，不重建窗口。"""
+    apply_theme(app, scale)
 
 
 def set_style_property(widget: QWidget, name: str, value: str) -> None:

@@ -25,6 +25,8 @@ def test_wake_word_detection_and_command_parsing():
     assert detect_wake_command("小爱同学，从头开始")["action"] == "restart_all"
     assert detect_wake_command("嗯，小爱同学，提示一下")["action"] == "hint"
     assert detect_wake_command("小爱同学，提示一下")["wake"] == "小爱同学"
+    assert detect_wake_command("小爱同学，提醒")["action"] == "hint"
+    assert detect_wake_command("小爱同学，提醒一下")["action"] == "hint"
     assert detect_wake_command("小爱，下一句")["action"] == "skip"
     assert detect_wake_command("小爱同学，暂停")["action"] == "pause"
     assert detect_wake_command("小爱同学，继续")["action"] == "resume"
@@ -141,6 +143,48 @@ def test_recite_mode_whisper_event_and_fixed_ignored(harness_factory):
         w2 = h.of("whisper")[before:][-1]
         assert w2["hint_mode"] == "fixed" and w2["hint_units"] == 6
         assert w2.get("recite_stage") is None
+
+    run(scene())
+
+
+def test_recite_active_reminder_only_triggers_on_wake_remind(harness_factory):
+    """主动提醒：停顿时不自动催提示，只有「小爱同学，提醒」才提示接下来未背部分。"""
+    async def scene():
+        script = sample_recitation()
+        h = harness_factory(
+            config={
+                "scene_mode": "recite",
+                "recite_reminder_mode": "active",
+                "threshold": 1.0,
+                "repeat_limit": 3,
+            },
+            script=script,
+        )
+        s = h.session
+        assert s.config["recite_reminder_mode"] == "active"
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+
+        # 停顿超过阈值 + 静音宽限，主动模式下仍不自动触发耳语，状态不进入 stalling
+        await asyncio.sleep(1.7)
+        assert not h.of("whisper")
+        ticks = h.of("tick")[-3:]
+        assert ticks and all(t.get("status") != "stalling" for t in ticks)
+
+        # 说「小爱同学，提醒」：立即提示接下来未背诵的下一句
+        await s.sim_text("小爱同学，提醒")
+        w = await h.wait_type("whisper", timeout=2.0, where=lambda m: m.get("scene_mode") == "recite")
+        assert w is not None and w["text"]
+        assert w["cue_index"] >= 1
+        cmd = await h.wait_type("command", timeout=1.0, where=lambda m: m.get("action") == "hint")
+        assert cmd is not None and "主动提醒模式" in cmd["event"]["detail"]
+
+        # 切回被动提醒：恢复超过阈值自动提醒
+        await s.set_config({"recite_reminder_mode": "passive"})
+        assert s.config["recite_reminder_mode"] == "passive"
+        before = len(h.of("whisper"))
+        w2 = await h.wait_type("whisper", timeout=4.0, where=lambda m: len(h.of("whisper")) > before)
+        assert w2 is not None
 
     run(scene())
 

@@ -264,6 +264,57 @@ def test_ws_defense_end_phrase_auto_enters_qa(client, tmp_path):
         app.state.recorders = old_recorders
 
 
+def test_ws_defense_end_phrase_detected_from_asr_partial_during_whisper(client, tmp_path):
+    """提词播报期间只收到流式 partial（未静音收句）也应触发结束语并进入答辩问答。"""
+    from backend.defense import DefenseSessionManager
+
+    old_mgr = getattr(app.state, "defense_mgr", None)
+    old_recorders = dict(getattr(app.state, "recorders", {}) or {})
+    old_offline = getattr(app.state, "offline", None)
+
+    class _Offline:
+        def capability(self):
+            return {"available": False}
+
+    app.state.defense_mgr = DefenseSessionManager(tmp_path / "defense_partial")
+    app.state.offline = _Offline()
+    app.state.recorders = {}
+    try:
+        with client.websocket_connect("/ws/session?script_id=sample-defense") as ws:
+            assert ws.receive_json()["type"] == "session_state"
+            ws.send_json({
+                "type": "defense_session", "action": "start",
+                "title": "播报中结束语测试", "recording_enabled": False, "consent_ok": True,
+            })
+            started = False
+            whisper_seen = False
+            auto = None
+            deadline = time.time() + 6
+            while time.time() < deadline and auto is None:
+                m = ws.receive_json()
+                if m.get("type") == "defense_state" and m.get("phase") == "presentation":
+                    started = True
+                elif m.get("type") == "whisper":
+                    whisper_seen = True
+                    # 模拟提词播报尚在进行时，用户说出结束语且 ASR 只产出 partial
+                    ws.send_json({"type": "sim", "text": "我的演讲到此结束", "final": False})
+                elif m.get("type") == "defense_state" and m.get("phase") == "qa":
+                    auto = m
+            assert started is True
+            assert whisper_seen is True, "应已进入提词播报状态"
+            assert auto is not None and auto.get("auto") is True and auto.get("reason") == "end_phrase"
+            assert "我的演讲到此结束" in str(auto.get("message") or "")
+            ws.send_json({"type": "defense_session", "action": "end"})
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                if ws.receive_json().get("ended") is True:
+                    break
+    finally:
+        app.state.defense_mgr = old_mgr
+        app.state.offline = old_offline
+        app.state.recorders = old_recorders
+
+
 def test_tts_say_endpoint_for_countdown(client):
     seen_priorities = []
 

@@ -192,7 +192,7 @@ class ApiClient:
 
     def offline_generate_review(self, run_id: str, force_rerun: bool = False) -> dict[str, Any]:
         return self._request("POST", f"/api/offline/runs/{quote(str(run_id), safe='')}/review",
-                             json={"force_rerun": bool(force_rerun)}, timeout=60.0)
+                             json={"force_rerun": bool(force_rerun)}, timeout=120.0)
 
     def offline_generate_minutes(self, run_id: str, force: bool = False) -> dict[str, Any]:
         return self._request("POST", f"/api/offline/runs/{quote(str(run_id), safe='')}/minutes",

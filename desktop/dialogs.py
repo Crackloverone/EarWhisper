@@ -318,6 +318,18 @@ class SettingsDialog(QDialog):
         self.recite_veil_cb = QCheckBox("背诵时遮住稿件（按记忆背诵，可随时点「显示稿件」查看）")
         self.recite_veil_cb.toggled.connect(lambda v: self._emit_ui({"recite_veil": bool(v)}))
         g.addWidget(self.recite_veil_cb)
+        reminder_row = QHBoxLayout()
+        reminder_row.addWidget(_hint("背诵提醒方式", "CardTitle", wrap=False))
+        reminder_row.addStretch(1)
+        self.recite_reminder_combo = QComboBox()
+        self.recite_reminder_combo.addItem("被动提醒 · 超过阈值自动提示", "passive")
+        self.recite_reminder_combo.addItem("主动提醒 · 说「小爱同学，提醒」才提示", "active")
+        self.recite_reminder_combo.currentIndexChanged.connect(self._on_recite_reminder_changed)
+        self.recite_reminder_combo.setMinimumWidth(280)
+        reminder_row.addWidget(self.recite_reminder_combo)
+        g.addLayout(reminder_row)
+        self.recite_reminder_desc = _hint("")
+        g.addWidget(self.recite_reminder_desc)
         self.scene_speech.toggled.connect(self._on_scene_toggled)
         self.scene_recite.toggled.connect(self._on_scene_toggled)
         self.scene_defense.toggled.connect(self._on_scene_toggled)
@@ -611,7 +623,8 @@ class SettingsDialog(QDialog):
         refresh_btn.clicked.connect(self._load_devices)
         refresh_row.addWidget(refresh_btn)
         g.addLayout(refresh_row)
-        self.echo_guard_cb = QCheckBox("耳返播报期间防回声自触发（推荐开启：避免耳返刚播两字被麦克风拾入打断）")
+        self.echo_guard_cb = QCheckBox("耳返播报期间智能防回声（推荐开启：继续采集随讲语音，同时抑制播放回声自触发）")
+        self.echo_guard_cb.setToolTip("播报时不再把麦克风整段静音，而是用本地参考回声抑制抵消耳返漏音，讲者开口即可被打断和识别")
         self.echo_guard_cb.toggled.connect(lambda v: self._emit_ui({"echo_guard": bool(v)}))
         g.addWidget(self.echo_guard_cb)
         layout.addWidget(group)
@@ -683,6 +696,11 @@ class SettingsDialog(QDialog):
         self.scene_defense.setChecked(scene == "defense")
         self.recite_veil_cb.setChecked(bool(u.get("recite_veil", True)))
         self.recite_veil_cb.setEnabled(scene == "recite")
+        reminder = str(c.get("recite_reminder_mode") or "passive")
+        ridx = self.recite_reminder_combo.findData(reminder)
+        self.recite_reminder_combo.setCurrentIndex(ridx if ridx >= 0 else 0)
+        self.recite_reminder_combo.setEnabled(scene == "recite")
+        self._update_recite_reminder_desc()
         self.threshold_slider.setValue(int(round(float(c.get("threshold") or 2.0) * 10)))
         self.threshold_value.setText(f"{float(c.get('threshold') or 2.0):.1f} s")
         cd = max(0, min(10, int(round(float(u.get("start_countdown", 3) or 0)))))
@@ -722,6 +740,7 @@ class SettingsDialog(QDialog):
         self._load_devices()
         self._sync_controls()
         self._update_scene_desc()
+        self._update_recite_reminder_desc()
         self._update_hint_controls()
         self._update_voice_desc()
         self._update_speaker_ui()
@@ -757,17 +776,37 @@ class SettingsDialog(QDialog):
         self.config.update(patch)
         self.configChanged.emit(dict(patch))
         self.recite_veil_cb.setEnabled(mode == "recite")
+        self.recite_reminder_combo.setEnabled(mode == "recite")
         self._sync_controls()
         self._update_scene_desc()
+        self._update_recite_reminder_desc()
         self._update_hint_controls()
 
     def _update_scene_desc(self) -> None:
         if self.scene_defense.isChecked():
             self.scene_desc.setText("答辩模式：一键开始全程录音，结束时自动离线转写、声纹区分学生与评委，并结合答辩稿生成结构化答辩纪要。")
         elif self.scene_recite.isChecked():
-            self.scene_desc.setText("遮稿背诵：卡顿时按「3 字 → 8 字 → 完整句子」递进提示，第三次提醒补齐当前句；沿用当前卡顿触发阈值。")
+            self.scene_desc.setText("遮稿背诵：按「3 字 → 8 字 → 完整句子」递进提示，第三次提醒补齐当前句。")
         else:
             self.scene_desc.setText("看稿跟读：实时对齐稿件，停顿超过阈值时轻声提示下一句，重新开口后自动收起耳语。")
+
+    def _update_recite_reminder_desc(self) -> None:
+        mode = str(self.recite_reminder_combo.currentData() or "passive")
+        if mode == "active":
+            self.recite_reminder_desc.setText(
+                "主动提醒：关闭自动卡顿提示，不会在停顿时主动出声；只有说「小爱同学，提醒」（或先喊「小爱同学」再说「提醒」）才提示接下来未背诵部分。"
+            )
+        else:
+            self.recite_reminder_desc.setText(
+                "被动提醒：停顿超过阈值自动轻声提醒；也可以随时说「小爱同学，提醒」手动获取提示。"
+            )
+
+    def _on_recite_reminder_changed(self, index: int) -> None:
+        if self._updating or index < 0:
+            return
+        mode = str(self.recite_reminder_combo.itemData(index) or "passive")
+        self._emit_config({"recite_reminder_mode": mode})
+        self._update_recite_reminder_desc()
 
     def _on_threshold_changed(self, value: int) -> None:
         seconds = round(value / 10.0, 1)
@@ -1205,6 +1244,7 @@ class ShortcutsDialog(QDialog):
         ("Ctrl + N", "新建稿本"),
         ("Ctrl + O", "打开稿本库 / 切换稿本"),
         ("Ctrl + Enter", "结束本次提词并查看小结；答辩汇报阶段进入答辩环节"),
+        ("Ctrl + = / - / 0", "放大 / 缩小 / 重置界面缩放（也可按住 Ctrl 滚动鼠标滚轮）"),
         ("Esc", "退出全屏或关闭弹窗"),
         ("耳机暂停键", "暂停 / 继续提词与背诵（蓝牙耳机媒体键；答辩录音中不会中断录音）"),
     ]

@@ -5,7 +5,8 @@
 - 只有“人工确认或声纹确认角色”的教师发言才能进入正式老师问题/老师意见；未确认角色保持匿名并进入待确认清单；
 - 不能因为出现问号就认定是老师提问；老师意见区分明确要求与原话证据；AI 推导建议永不作为老师原话；
 - 每条事实性复盘项必须绑定真实 segment_id 与音频范围；引用验证器拒绝不存在的分段与越界时间；
-- 默认确定性规则 + 本地术语/文本证据；不调用 LLM、不联网、不生成原始录音之外的事实。
+- 角色/问答/意见抽取保持确定性规则；AI 推导建议可由本地 Qwen 在证据约束下生成（见 review_ai / offline_review），
+  不可用或校验失败时回退确定性模板，AI 建议永不冒充老师原话。
 """
 from __future__ import annotations
 
@@ -58,8 +59,8 @@ SENTENCE_RE = re.compile(r"[^。！？!?；;]+[。！？!?；;]?")
 PROTECTED_WORDS = ("没有", "不", "未", "无", "不能", "不要", "不得", "只", "仅", "至少", "至多",
                    "明显", "必要", "更大", "更高", "具体", "全部", "所有")
 AI_DISCLAIMER = "AI 推导建议（非老师原话）"
-REVIEW_ENGINE_VERSION = "r7.1_deterministic_v2"
-REVIEW_ALGORITHM = "deterministic_rules_v2_r7_1"
+REVIEW_ENGINE_VERSION = "r7.4_qwen_evidence_constrained_v3"
+REVIEW_ALGORITHM = "deterministic_review_r7_4_plus_qwen_evidence_constrained_ai_suggestions"
 
 
 def _split_sentences(text: str) -> list[tuple[int, int, str]]:
@@ -546,15 +547,8 @@ def make_review_items(segments: list[dict]) -> dict:
             last_processed_role = "student"
             continue
 
-        a_seq += 1
-        ans = base_item(
-            seg, role_info, "student_statement", local_id=f"a{a_seq}",
-            quote_text=text, extraction_method="deterministic_rule_confirmed_role",
-            extraction_basis="confirmed_student_role_without_pending_question",
-            confidence_or_rank=0.5, risk_flags=list(flags),
-        )
-        items.append(ans)
-        answer_items.append(ans)
+        # 答辩环节前的汇报/演讲陈述、结束语等不进入答辩复盘：
+        # 它们既不是老师提问/要求，也不是对老师问题的回答，保留在转写与证据分段中即可。
         last_processed_role = "student"
 
     # 未回答问题与待确认事项
@@ -704,28 +698,8 @@ def make_review_items(segments: list[dict]) -> dict:
             "order_index": len(items),
         })
 
-    if not opinion_items and segs:
-        p_seq += 1
-        ev_ids = [s.get("segment_id") for s in segs if s.get("segment_id")][:8]
-        ranges = [_range_of(s) for s in segs if s.get("segment_id")][:8]
-        items.append({
-            "local_id": f"p{p_seq}", "local_question_id": None, "parent_item_local_id": None,
-            "item_type": "pending_confirmation",
-            "original_text": "", "confirmed_text": "未识别到明确教师修改意见，需人工确认；系统不编造意见。",
-            "quote_text": "未识别到明确教师修改意见，需人工确认；系统不编造意见。",
-            "char_start": 0, "char_end": 0, "speaker_cluster": None,
-            "speaker_label": "系统提示", "role": "system", "role_source": "system_rule",
-            "role_verification_status": "not_applicable", "evidence_segment_ids": ev_ids,
-            "answer_segment_ids": [], "source_audio_ranges": ranges,
-            "extraction_method": "deterministic_opinion_absence_check",
-            "extraction_basis": "no_confirmed_teacher_directive_matched_rule",
-            "confidence_or_rank": 0.0, "confidence_calibration_status": "uncalibrated_rank_only",
-            "review_status": "pending_confirmation", "is_teacher_quote": False, "ai_generated": False,
-            "risk_flags": ["no_explicit_opinion_found_requires_human_review"],
-            "metadata": {"subtype": "no_explicit_teacher_opinion",
-                         "note": "这是“未匹配到老师意见”的待确认提示，不是老师发言"},
-            "order_index": len(items),
-        })
+    # 不再生成“未识别到明确教师修改意见”的系统提示 pending 项：
+    # 无老师明确要求时前端直接隐藏该板块，避免与复盘其他内容重复制造噪音。
 
     # 全局按原始顺序 + 生成顺序稳定排序
     items.sort(key=lambda x: (int(x.get("order_index") or 0), str(x.get("local_id") or "")))
@@ -871,6 +845,8 @@ def validate_review_items(items: list[dict], segments: list[dict],
                 errs.append("ai_suggestion_cannot_be_teacher_quote")
             if not item.get("ai_generated"):
                 errs.append("ai_suggestion_missing_ai_generated_flag")
+            if item.get("role") != "ai":
+                errs.append("ai_suggestion_role_not_ai")
         if itype == "pending_confirmation" and item.get("is_teacher_quote"):
             errs.append("pending_item_cannot_be_teacher_quote")
         if errs:

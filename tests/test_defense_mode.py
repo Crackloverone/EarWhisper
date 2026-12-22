@@ -142,6 +142,73 @@ def test_defense_auto_flow_detects_end_phrase_and_script_finished():
     assert detect_end_phrase("我的报告到此结束") == "我的报告到此结束"
 
 
+def test_real_asr_partial_emits_event_for_defense_end_phrase():
+    """真实音频识别路径的 partial 也必须上报，提词播报期间无需等静音收句即可判断结束语。"""
+    from backend.defense_flow import detect_auto_qa
+    from conftest import make_harness
+
+    async def scene():
+        h = make_harness(config={"scene_mode": "defense", "threshold": 2.0})
+        s = h.session
+        try:
+            await s.start()
+            # 模拟正在播放提词/耳语：会话尚未收句，也没有 final 事件
+            s.whispered_in_excursion = True
+            s.last_whisper = {"text": "下一句提示", "cue_index": 1}
+            await s._on_asr_update("我的演讲到此结束", False, s._now())
+            partials = [
+                m for m in h.of("asr")
+                if m.get("partial") and not m.get("final")
+            ]
+            assert partials, "真实 ASR partial 应发送 asr 事件"
+            assert partials[-1]["partial"] == "我的演讲到此结束"
+            hit = detect_auto_qa(partials[-1])
+            assert hit and hit["reason"] == "end_phrase"
+            assert "我的演讲到此结束" in hit["phrase"]
+        finally:
+            s.close()
+
+    asyncio.run(scene())
+
+
+def test_defense_whisper_window_does_not_drop_audio_by_speaker_gate():
+    """答辩提词播报期间不因残余回声触发声纹拒绝而丢弃用户结束语；播报窗后恢复门控。"""
+    from conftest import make_harness
+
+    async def scene():
+        h = make_harness(config={"scene_mode": "defense"})
+        s = h.session
+        calls = []
+
+        class _RejectingGate:
+            def feed(self, samples, voiced):
+                calls.append(bool(voiced))
+                return {
+                    "action": "reject",
+                    "samples": np.zeros(0, dtype=np.float32),
+                    "event": "rejected",
+                    "similarity": 0.12,
+                }
+
+        try:
+            s.speaker_gate = _RejectingGate()
+            s.whispered_in_excursion = True
+            s.last_whisper = {"text": "下一句提示", "cue_index": 1}
+            now = s._now()
+            s.last_whisper_time = now
+            pcm = np.full(640, 0.05, dtype=np.float32)
+            during = s._process_audio_sync(pcm, now)
+            assert during["action"] == "pass"
+            assert calls == [], "提词播报窗口内不应走声纹拒绝"
+            after = s._process_audio_sync(pcm, now + 20.0)
+            assert after["action"] == "reject"
+            assert calls, "播报窗口结束后应恢复声纹门控"
+        finally:
+            s.close()
+
+    asyncio.run(scene())
+
+
 def test_defense_session_update_model_config(tmp_path):
     mgr = DefenseSessionManager(tmp_path)
     sid = "ds_cfg_test"

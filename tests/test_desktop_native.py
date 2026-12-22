@@ -10,7 +10,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtWidgets import QApplication  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from desktop import audio, media_keys, session_client, theme  # noqa: E402
 from desktop.window import MainWindow  # noqa: E402
@@ -98,6 +98,116 @@ def test_theme_qss_generation(qapp):
     assert "QMainWindow" in qss and "QFrame#Card" in qss and "QFrame#CueItem" in qss
     theme.apply_theme(qapp)
     assert qapp.styleSheet() == qss
+    # 运行时界面缩放：放大阅读内容字号（提词舞台/耳返/稿件列表等），顶栏与按钮保持固定尺寸
+    scaled = theme.build_qss(1.1)
+    assert theme.build_qss(1.0) == qss
+    assert "font-size: 31px" in scaled  # StageCurText 28px * 1.1 ≈ 31px
+    assert "font-size: 21px" in scaled  # WhisperText 19px * 1.1 ≈ 21px
+    assert "border-bottom: 1px solid" in scaled
+    theme.apply_theme(qapp, 1.1)
+    assert qapp.styleSheet() == scaled
+    probe = QLabel("x")
+    probe.setObjectName("StageCurText")
+    probe.show()
+    qapp.processEvents()
+    assert probe.font().pixelSize() == 31  # QSS 必须真实生效（整数 px 才能被 Qt 解析）
+    probe.close()
+    theme.apply_theme(qapp)
+
+
+def test_desktop_echo_suppressor_blocks_bleed_without_swallowing_user(qapp):
+    """无回声（耳机）原样透传；扬声器回声被自适应抵消，同时保留讲者语音。"""
+    from desktop.echo_guard import DesktopEchoSuppressor, _pcm_to_float
+
+    sr, chunk = 16000, 640
+
+    def speech_like(rng, n):
+        x = rng.standard_normal(n).astype(np.float32)
+        x = np.convolve(x, np.ones(8, dtype=np.float32) / 8, mode="same") * 0.35
+        t = np.arange(n) / sr
+        return (x * (0.35 + 0.65 * (0.5 + 0.5 * np.sin(2 * np.pi * 3.1 * t)) ** 2)).astype(np.float32)
+
+    def rms(x):
+        return float(np.sqrt(np.mean(np.asarray(x, dtype=np.float64) ** 2)) + 1e-12)
+
+    def run(ref, mic):
+        sup = DesktopEchoSuppressor()
+        started, now = 100.0, 100.04
+        outs, ins = [], []
+        for i in range(0, len(mic) - chunk + 1, chunk):
+            mc = mic[i:i + chunk]
+            pcm = (np.clip(mc, -1, 1) * 32767).astype("<i2").tobytes()
+            out = sup.process(pcm, now, (ref, started, True, "item"))
+            outs.append(_pcm_to_float(out))
+            ins.append(mc)
+            now += 0.04
+        return sup, np.concatenate(ins), np.concatenate(outs)
+
+    rng = np.random.default_rng(7)
+    ref = speech_like(rng, 2 * sr)
+    user = speech_like(rng, 2 * sr) * 0.6
+
+    # 1) 耳机/无回声场景：原样透传，不误锁、不吞讲者
+    sup, inp, out = run(ref, user)
+    assert sup._delay_samples is None
+    assert np.allclose(out, inp, atol=1e-3)
+
+    # 2) 扬声器漏音：检测到回声后显著衰减；讲者同时说话仍保留语音
+    delay = int(0.11 * sr)
+    echo = np.concatenate([np.zeros(delay, dtype=np.float32), ref[: len(ref) - delay]]) * 0.75
+    echo = echo.astype(np.float32)
+    sup2, inp2, out2 = run(ref, echo)
+    assert sup2._delay_samples == delay
+    late = slice(len(inp2) // 2, len(inp2))
+    reduction = 20.0 * np.log10(rms(inp2[late]) / rms(out2[late]))
+    assert reduction > 8.0
+
+    mixed = (echo + user).astype(np.float32)
+    sup3, inp3, out3 = run(ref, mixed)
+    assert rms(out3) < rms(inp3)
+    assert rms(out3) > rms(user) * 0.5
+
+
+def test_desktop_ui_zoom_controls(qapp, tmp_path: Path):
+    """主界面提供 A-/A+/重置缩放、快捷键与持久化，缩放实时作用于阅读字号且不破坏固定布局。"""
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    try:
+        assert window._ui_scale == 1.0
+        assert window.zoom_label_btn.text() == "100%"
+        base_qss = qapp.styleSheet()
+        window.zoom_in()
+        assert window._ui_scale == pytest.approx(1.1)
+        assert window.zoom_label_btn.text() == "110%"
+        assert window.ui_prefs["ui_scale"] == pytest.approx(1.1)
+        assert window.header_bar.maximumHeight() == 64  # 顶栏布局不随阅读字号缩放
+        assert window._font_px(28) == 31 and window._font_px(19) == 21
+        assert qapp.styleSheet() != base_qss
+        assert "font-size: 31px" in qapp.styleSheet()  # StageCurText 28px * 1.1 ≈ 31px
+        window.zoom_out()
+        window.zoom_out()
+        assert window._ui_scale == pytest.approx(0.9)
+        window.reset_zoom()
+        assert window._ui_scale == pytest.approx(1.0)
+        assert qapp.styleSheet() == base_qss
+        window.set_ui_scale(5.0)
+        assert window._ui_scale == pytest.approx(2.0)
+        assert "font-size: 56px" in qapp.styleSheet()  # StageCurText 28px * 2.0
+        window.zoom_in()
+        assert window._ui_scale == pytest.approx(2.0)
+        window.set_ui_scale(0.1)
+        assert window._ui_scale == pytest.approx(0.8)
+        window.zoom_out()
+        assert window._ui_scale == pytest.approx(0.8)
+        keys = {sc.key().toString() for sc in window._shortcuts}
+        assert "Ctrl+=" in keys and "Ctrl+-" in keys and "Ctrl+0" in keys
+        # 缩放比例落盘，重启后能恢复
+        window.set_ui_scale(1.2)
+        saved = window.settings_path.read_text(encoding="utf-8")
+        assert '"ui_scale": 1.2' in saved
+    finally:
+        window.set_ui_scale(1.0, save=False)
+        window.close()
+        theme.apply_theme(qapp)
 
 
 def test_main_window_constructs_native_widgets(qapp, tmp_path: Path):
@@ -462,9 +572,22 @@ def test_audio_output_avoids_virtual_default_and_appcommand_actions(qapp, monkey
     player.set_options(device=None)
     assert player.device is None
 
+    # 播放器向回声抑制模块暴露当前音频的 16k 参考波形与播放时间
+    assert player.playback_reference() is None
+    ref = np.zeros(1600, dtype=np.float32)
+    player._ref_mono = ref
+    player._ref_started_at = 12.5
+    player._ref_playing = True
+    player._ref_item_id = "w1"
+    got = player.playback_reference()
+    assert got is not None
+    assert got[0] is ref and got[1] == pytest.approx(12.5) and got[2] is True and got[3] == "w1"
+    player.stop()
+    assert player.playback_reference()[2] is False
+
 
 def test_desktop_echo_guard_and_realtime_settings(qapp, tmp_path: Path):
-    """耳返播报及尾音期间发送静音帧避免自触发打断；设置中修改背诵遮稿/声纹/设备/模式立即生效。"""
+    """播报期间不再整段静音麦克风：无回声时原音透传，随讲停止/录音不丢失；设置实时生效。"""
     window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
     window.mic = mock.MagicMock()
     window.mic.running = False
@@ -474,19 +597,25 @@ def test_desktop_echo_guard_and_realtime_settings(qapp, tmp_path: Path):
     window.session.update({"started": True, "finished": False, "paused": False})
     pcm = b"\x20\x10" * 320
     try:
-        # 1) 播报期间与 300ms 尾音期内，送往 ASR 的必须是静音帧，避免把耳返识别为本人讲话
+        # 1) 播报期间与 300ms 尾音期内，真实麦克风 PCM 必须继续送往识别后端（不得整段静音）
         window.player._playing = True
         window._on_mic_chunk(pcm)
         sent = window.ws.send_audio.call_args[0][0]
-        assert sent == b"\x00" * len(pcm)
+        assert sent == pcm
 
         window.player._playing = False
         window._on_player_finished("w1")
         window.ws.send_audio.reset_mock()
         window._on_mic_chunk(pcm)
-        assert window.ws.send_audio.call_args[0][0] == b"\x00" * len(pcm)
+        assert window.ws.send_audio.call_args[0][0] == pcm
 
-        # 尾音保护期过后（或关闭 echo_guard），立即恢复真实收音
+        # 播报期间麦克风电平表也保持真实反馈，不再被强制压成 0
+        window.player._playing = True
+        window._on_mic_level(0.72)
+        assert window._mic_level == pytest.approx(0.72)
+
+        # 尾音保护期过后恢复真实收音
+        window.player._playing = False
         window._echo_guard_until = 0.0
         window.ws.send_audio.reset_mock()
         window._on_mic_chunk(pcm)
@@ -512,16 +641,18 @@ def test_desktop_echo_guard_and_realtime_settings(qapp, tmp_path: Path):
 
         # 4) 修改 threshold / hint_mode / speaker_enabled 立即同步到 WS 与界面
         window.ws.send_json.reset_mock()
-        window._apply_config_patch({"threshold": 2.4, "hint_mode": "fixed", "hint_chars": 12, "speaker_enabled": False})
+        window._apply_config_patch({"threshold": 2.4, "hint_mode": "fixed", "hint_chars": 12, "speaker_enabled": False, "recite_reminder_mode": "active"})
         assert window.config["threshold"] == 2.4
         assert window.config["hint_mode"] == "fixed"
         assert window.config["hint_chars"] == 12
         assert window.config["speaker_enabled"] is False
+        assert window.config["recite_reminder_mode"] == "active"
         cfg_sent = window.ws.send_json.call_args[0][0]
         assert cfg_sent["type"] == "config"
         assert cfg_sent["config"]["threshold"] == 2.4
         assert cfg_sent["config"]["hint_mode"] == "fixed"
         assert cfg_sent["config"]["speaker_enabled"] is False
+        assert cfg_sent["config"]["recite_reminder_mode"] == "active"
     finally:
         window.close()
 

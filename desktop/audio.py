@@ -477,6 +477,11 @@ class SoundPlayer(QObject):
         self._current_id = ""
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        # 当前耳语/倒计时音频的 16k 单声道参考波形，供桌面端本地回声抑制使用
+        self._ref_mono: Optional[np.ndarray] = None
+        self._ref_started_at = 0.0
+        self._ref_playing = False
+        self._ref_item_id = ""
 
     @property
     def playing(self) -> bool:
@@ -485,6 +490,18 @@ class SoundPlayer(QObject):
     @property
     def current_id(self) -> str:
         return self._current_id
+
+    def playback_reference(self) -> Optional[tuple[np.ndarray, float, bool, str]]:
+        """返回 (参考波形@16k, 播放开始时间, 是否仍在播放, 条目 id)。"""
+        with self._lock:
+            if self._ref_mono is None or self._ref_mono.size == 0:
+                return None
+            return (
+                self._ref_mono,
+                float(self._ref_started_at),
+                bool(self._ref_playing),
+                str(self._ref_item_id),
+            )
 
     def set_options(self, volume: Optional[float] = None, pan: Optional[str] = None,
                     device: Any = _UNSET) -> None:
@@ -507,6 +524,7 @@ class SoundPlayer(QObject):
             self._stop_event.set()
             self._playing = False
             self._current_id = ""
+            self._ref_playing = False
         if sd is not None:
             try:
                 sd.stop()
@@ -529,6 +547,12 @@ class SoundPlayer(QObject):
             self.error.emit("耳语音频为空")
             return False
         stereo = self._build_stereo(mono)
+        # 提前准备 16k 参考波形（含当前音量），用于播放期间本地回声抑制
+        try:
+            ref16 = _resample_to_16k(mono, sr) * max(0.0, min(1.0, float(self.volume)))
+            ref16 = np.clip(ref16, -1.0, 1.0).astype(np.float32)
+        except Exception:
+            ref16 = None
         self.stop()
         with self._lock:
             self._token += 1
@@ -536,6 +560,10 @@ class SoundPlayer(QObject):
             self._stop_event = threading.Event()
             self._current_id = item_id
             self._playing = True
+            self._ref_mono = ref16 if (ref16 is not None and ref16.size > 0) else None
+            self._ref_started_at = 0.0
+            self._ref_playing = False
+            self._ref_item_id = str(item_id)
         thread = threading.Thread(
             target=self._run,
             args=(token, sr, stereo, item_id, self._stop_event),
@@ -581,6 +609,12 @@ class SoundPlayer(QObject):
             if token != self._token:
                 sd.stop()
                 return
+            # sd.play 返回后再记播放起点，此时实际出声还包含输出设备缓冲延迟，
+            # 由回声对齐搜索在 0~450ms 范围内自动找到真实声学延迟。
+            with self._lock:
+                if token == self._token:
+                    self._ref_started_at = time.monotonic()
+                    self._ref_playing = True
             self.started.emit(item_id)
             while not stop_event.wait(0.04):
                 stream = sd.get_stream() if sd is not None else None
@@ -594,11 +628,15 @@ class SoundPlayer(QObject):
             if token == self._token:
                 self._playing = False
                 self._current_id = ""
+                with self._lock:
+                    self._ref_playing = False
                 self.error.emit(f"播放耳语失败：{exc}")
             return
         if token == self._token:
             self._playing = False
             self._current_id = ""
+            with self._lock:
+                self._ref_playing = False
             self.finished.emit(item_id)
 
 

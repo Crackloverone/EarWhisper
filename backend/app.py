@@ -298,6 +298,7 @@ async def health():
                 "keyboard_shortcuts": True,
                 "recite_mode": True,
                 "recite_hint_stages": "first_3|more_8|full_sentence",
+                "recite_reminder_modes": "passive|active",
                 "voice_assistant": True,
                 "wake_word": "小爱同学",
                 "assistant_commands": "restart_all|restart_cue|seek_from|skip|prev|hint|pause|resume",
@@ -316,6 +317,7 @@ async def health():
                 "resume_stop", "fixed", "next_words", "word_by_word", "adaptive") else "resume_stop",
             "hint_chars": max(4, min(30, int(settings.default_hint_chars))),
             "scene_mode": settings.default_scene_mode if settings.default_scene_mode in ("speech", "defense", "recite") else "speech",
+            "recite_reminder_mode": "passive",
             "llm_timeout_ms": settings.ollama_timeout_ms,
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
@@ -329,7 +331,7 @@ async def health():
             {"id": "wake_restart_all", "label": "小爱同学，重新开始", "phrases": ["小爱同学，重新开始", "小爱同学，从头开始", "小爱同学，回到开头"]},
             {"id": "wake_seek", "label": "小爱同学，从XXX开始", "phrases": ["小爱同学，从第二段开始", "小爱同学，从春天来了开始"]},
             {"id": "wake_skip", "label": "小爱同学，下一句", "phrases": ["小爱同学，跳过", "小爱同学，下一句", "小爱同学，上一句"]},
-            {"id": "wake_hint", "label": "小爱同学，提示一下", "phrases": ["小爱同学，提示一下", "小爱同学，提醒我"]},
+            {"id": "wake_hint", "label": "小爱同学，提醒", "phrases": ["小爱同学，提醒", "小爱同学，提醒一下", "小爱同学，提示一下", "小爱同学，提醒我"]},
             {"id": "wake_pause", "label": "小爱同学，暂停", "phrases": ["小爱同学，暂停", "小爱同学，停"]},
         ],
     }
@@ -1312,14 +1314,19 @@ async def offline_undo_suggestion(suggestion_id: str):
 @app.get("/api/review/status")
 async def review_status():
     out = app.state.offline.review_status()
-    out["llm_available"] = bool(getattr(app.state.llm, "ollama_ok", False) or getattr(app.state.llm, "api_ok", False))
+    local_qwen = bool(getattr(app.state.llm, "ollama_ok", False))
+    out["llm_available"] = local_qwen
+    out["llm_provider"] = "ollama" if local_qwen else ""
+    out["llm_model"] = str(getattr(app.state.llm, "ollama_model", "") or "") if local_qwen else ""
     return out
 
 
 @app.post("/api/offline/runs/{run_id}/review")
 async def offline_generate_review(run_id: str, payload: dict = Body(default={})):
     try:
-        return app.state.offline.generate_review(run_id, force_rerun=bool((payload or {}).get("force_rerun")))
+        return await app.state.offline.generate_review(
+            run_id, force_rerun=bool((payload or {}).get("force_rerun")),
+            llm=getattr(app.state, "llm", None))
     except OfflineError as exc:
         raise _offline_http(exc)
 

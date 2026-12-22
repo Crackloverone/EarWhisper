@@ -13,6 +13,10 @@ from .review import (
     AI_DISCLAIMER, REVIEW_ALGORITHM, REVIEW_ENGINE_VERSION,
     make_review_items, role_attribution_errors, validate_review_items,
 )
+from .review_ai import (
+    AI_SUGGESTION_SYSTEM_PROMPT, build_ai_suggestion_items, build_ai_suggestion_prompt,
+    collect_ai_anchors, parse_ai_suggestion_response,
+)
 
 
 def _jdump(obj) -> str:
@@ -73,7 +77,7 @@ class OfflineReviewMixin:
         return detail, segments, audio
 
     @staticmethod
-    def _review_fingerprint(segments: list[dict], audio: dict) -> str:
+    def _review_fingerprint(segments: list[dict], audio: dict, extra: dict | None = None) -> str:
         basis = []
         for s in segments:
             basis.append({
@@ -85,7 +89,10 @@ class OfflineReviewMixin:
                 "wav_start_ms": s.get("wav_start_ms"), "wav_end_ms": s.get("wav_end_ms"),
                 "quality_flags": s.get("quality_flags") or [],
             })
-        return hashlib.sha256(_jdump({"segments": basis, "audio": audio, "engine": REVIEW_ENGINE_VERSION}).encode("utf-8")).hexdigest()
+        payload = {"segments": basis, "audio": audio, "engine": REVIEW_ENGINE_VERSION}
+        if extra:
+            payload["ai_suggestion_generation"] = extra
+        return hashlib.sha256(_jdump(payload).encode("utf-8")).hexdigest()
 
     def _review_run_rows(self, conn, run_id: str) -> list[dict]:
         rows = conn.execute(
@@ -100,102 +107,278 @@ class OfflineReviewMixin:
         return out
 
     # ------------------------------------------------------------------ 生成/查询
-    def generate_review(self, run_id: str, *, force_rerun: bool = False) -> dict:
+    @staticmethod
+    def _qwen_model_name(llm) -> str:
+        return str(getattr(llm, "ollama_model", "") or "").strip()
+
+    async def _generate_ai_suggestions(self, llm, base_items: list[dict], rule_ai_items: list[dict],
+                                       segments: list[dict], audio: dict) -> tuple[list[dict], dict]:
+        """AI 推导建议：优先本地 Qwen 证据约束生成；无模型/失败/校验不通过时回退确定性规则。"""
+        anchors = collect_ai_anchors(base_items)
+        diag = {
+            "engine": "deterministic_rule_fallback",
+            "llm_used": False,
+            "provider": "",
+            "model": "",
+            "attempted_provider": "",
+            "attempted_model": "",
+            "anchor_count": len(anchors),
+            "anchor_local_ids": [a["local_id"] for a in anchors],
+            "suggestion_count": 0,
+            "persisted_suggestion_count": 0,
+            "fallback_used": False,
+            "fallback_reason": "",
+            "error": "",
+            "llm_ms": 0.0,
+        }
+
+        def use_rule_fallback(reason: str, error: str = "") -> tuple[list[dict], dict]:
+            diag.update({
+                "engine": "deterministic_rule_fallback",
+                "llm_used": False,
+                "provider": "",
+                "model": "",
+                "fallback_used": bool(rule_ai_items),
+                "fallback_reason": reason,
+                "error": error,
+            })
+            out: list[dict] = []
+            for it in rule_ai_items:
+                copied = dict(it)
+                md = dict(copied.get("metadata") or {})
+                md["generation_mode"] = "deterministic_rule_fallback"
+                md["fallback_reason"] = reason
+                copied["metadata"] = md
+                out.append(copied)
+            diag["suggestion_count"] = len(out)
+            return out, diag
+
+        if not anchors:
+            diag.update({
+                "engine": "no_teacher_evidence_anchor",
+                "fallback_reason": "无可约束 AI 建议的老师问题/明确要求证据锚点",
+            })
+            return [], diag
+        if llm is None or not getattr(llm, "ollama_ok", False) or not hasattr(llm, "complete"):
+            return use_rule_fallback("本地 Qwen/Ollama 不可用，已回退确定性规则")
+
+        model_hint = self._qwen_model_name(llm) or "qwen"
+        diag["attempted_provider"] = "ollama"
+        diag["attempted_model"] = model_hint
+        prompt = build_ai_suggestion_prompt(anchors)
+        t_llm = time.perf_counter()
+        try:
+            kwargs = {"timeout_s": 90.0, "temperature": 0.1, "max_tokens": 900}
+            try:
+                raw, used_model, provider = await llm.complete(
+                    AI_SUGGESTION_SYSTEM_PROMPT, prompt, json_mode=True, **kwargs)
+            except TypeError as exc:
+                if "json_mode" not in str(exc):
+                    raise
+                raw, used_model, provider = await llm.complete(
+                    AI_SUGGESTION_SYSTEM_PROMPT, prompt, **kwargs)
+        except Exception as exc:
+            diag["llm_ms"] = round((time.perf_counter() - t_llm) * 1000.0, 1)
+            return use_rule_fallback("本地 Qwen 调用失败，已回退确定性规则",
+                                     f"{type(exc).__name__}: {exc}")
+        diag["llm_ms"] = round((time.perf_counter() - t_llm) * 1000.0, 1)
+        used_provider = str(provider or "ollama")
+        used_model = str(used_model or model_hint)
+
+        parsed, parse_error = parse_ai_suggestion_response(raw, anchors)
+        if parsed is None:
+            return use_rule_fallback("本地 Qwen 输出未通过证据约束校验，已回退确定性规则", parse_error)
+        if not parsed:
+            if rule_ai_items:
+                return use_rule_fallback("本地 Qwen 未返回有证据支撑的建议，已回退确定性规则")
+            diag.update({
+                "engine": "qwen_evidence_constrained", "llm_used": True,
+                "provider": used_provider, "model": used_model,
+                "suggestion_count": 0, "fallback_used": False,
+            })
+            return [], diag
+
+        order_start = max([int(it.get("order_index") or 0) for it in base_items] or [-1]) + 1
+        new_items = build_ai_suggestion_items(
+            parsed, anchors, provider=used_provider, model=used_model,
+            start_index=1, order_start=order_start)
+        if not new_items:
+            return use_rule_fallback("本地 Qwen 建议缺少有效证据锚点，已回退确定性规则")
+        ai_validation = validate_review_items(
+            new_items, segments, audio["duration_ms"], audio["wav_duration_ms"])
+        if not ai_validation["valid"]:
+            return use_rule_fallback(
+                "本地 Qwen 建议未通过证据校验，已回退确定性规则",
+                json.dumps(ai_validation["errors"], ensure_ascii=False))
+        diag.update({
+            "engine": "qwen_evidence_constrained", "llm_used": True,
+            "provider": used_provider, "model": used_model,
+            "suggestion_count": len(new_items), "fallback_used": False,
+            "fallback_reason": "", "error": "",
+        })
+        return new_items, diag
+
+    async def generate_review(self, run_id: str, *, force_rerun: bool = False, llm=None) -> dict:
         t0 = time.perf_counter()
         detail, segments, audio = self._review_segments(run_id)
         session_id = (detail.get("run") or {}).get("session_id")
-        digest = self._review_fingerprint(segments, audio)
+        # Ollama 可能在应用启动后才启动：本地模型未就绪时轻量刷新一次状态（≤1.5s）
+        if llm is not None and not getattr(llm, "ollama_ok", False) and hasattr(llm, "refresh_status"):
+            try:
+                await llm.refresh_status()
+            except Exception:
+                pass
+        qwen_ready = bool(llm is not None and getattr(llm, "ollama_ok", False))
+        qwen_model = self._qwen_model_name(llm) if qwen_ready else ""
+        ai_engine_hint = "qwen_evidence_constrained" if qwen_ready else "deterministic_rule_fallback"
+        digest = self._review_fingerprint(segments, audio, {
+            "ai_suggestion_engine": ai_engine_hint,
+            "ai_suggestion_model": qwen_model,
+        })
         with self._lock():
             conn = self._conn()
             latest = conn.execute(
                 "SELECT * FROM review_runs WHERE run_id=? ORDER BY version_no DESC, created_at DESC LIMIT 1",
                 (run_id,)).fetchone()
+            existing_id = None
             if latest and not force_rerun and latest["input_digest"] == digest and latest["status"] == "completed":
                 existing_id = latest["review_run_id"]
-                out = self.get_review(run_id, existing_id)
-                out["reused"] = True
-                out["timings_ms"] = {"total_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
-                return out
-            version_no = int(latest["version_no"]) + 1 if latest else 1
-            parent_id = latest["review_run_id"] if latest else None
-            review_run_id = "rev_" + uuid.uuid4().hex[:14]
-            tracemalloc.start()
-            tracemalloc.reset_peak()
-            try:
-                extracted = make_review_items(segments)
-                items = extracted["items"]
-                diags = extracted["diagnostics"]
-                validation = validate_review_items(items, segments, audio["duration_ms"], audio["wav_duration_ms"])
-                invalid_ids = {e["local_id"] for e in validation["errors"]}
-                valid_items = [it for it in items if it["local_id"] not in invalid_ids]
-                # 过滤掉因无效引用导致的悬空子项
-                valid_ids = {it["local_id"] for it in valid_items}
-                valid_items = [it for it in valid_items if not it.get("parent_item_local_id") or it["parent_item_local_id"] in valid_ids]
-                valid_ids = {it["local_id"] for it in valid_items}
-                _, peak_mem = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
-            now = now_ts()
-            id_map = {it["local_id"]: f"{review_run_id}_{it['local_id']}" for it in valid_items}
-            inserted = 0
-            for it in valid_items:
-                item_id = id_map[it["local_id"]]
-                qid = id_map.get(it.get("local_question_id")) if it.get("local_question_id") else None
-                parent_id_global = id_map.get(it.get("parent_item_local_id")) if it.get("parent_item_local_id") else None
-                md = dict(it.get("metadata") or {})
-                if "linked_question_local_ids" in md:
-                    md["linked_question_ids"] = [id_map.get(x, x) for x in md.pop("linked_question_local_ids") or []]
-                if "derived_from_item_local_ids" in md:
-                    _local_src = list(md.get("derived_from_item_local_ids") or [])
-                    md["derived_from_item_ids"] = [id_map.get(x, x) for x in _local_src]
-                    md["derived_from_item_local_ids"] = _local_src
-                if "question_local_id" in md:
-                    md["question_id"] = id_map.get(md.pop("question_local_id"))
-                if "response_to_opinion_local_id" in md:
-                    md["response_to_opinion_id"] = id_map.get(md.pop("response_to_opinion_local_id"))
+        if existing_id:
+            out = self.get_review(run_id, existing_id)
+            out["reused"] = True
+            out["timings_ms"] = {"total_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+            return out
+
+        tracemalloc.start()
+        tracemalloc.reset_peak()
+        try:
+            extracted = make_review_items(segments)
+            all_items = extracted["items"]
+            diags = dict(extracted["diagnostics"])
+            rule_ai_items = [it for it in all_items if it["item_type"] == "ai_suggestion"]
+            base_items = [it for it in all_items if it["item_type"] != "ai_suggestion"]
+            _, peak_mem = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # 本地 Qwen 调用全程不持有 SQLite 锁，避免阻塞其他复盘/转写操作
+        ai_items, ai_gen = await self._generate_ai_suggestions(
+            llm, base_items, rule_ai_items, segments, audio)
+        items = base_items + ai_items
+        for idx, it in enumerate(items):
+            it["order_index"] = idx
+        validation = validate_review_items(items, segments, audio["duration_ms"], audio["wav_duration_ms"])
+        invalid_ids = {e["local_id"] for e in validation["errors"]}
+        valid_items = [it for it in items if it["local_id"] not in invalid_ids]
+        # 过滤掉因无效引用导致的悬空子项
+        valid_ids = {it["local_id"] for it in valid_items}
+        valid_items = [it for it in valid_items if not it.get("parent_item_local_id") or it["parent_item_local_id"] in valid_ids]
+        counts: dict[str, int] = {}
+        for it in valid_items:
+            counts[it["item_type"]] = counts.get(it["item_type"], 0) + 1
+        ai_gen["persisted_suggestion_count"] = counts.get("ai_suggestion", 0)
+        diags.update({
+            "item_count": len(valid_items),
+            "item_type_counts": counts,
+            "ai_inferred_suggestions": counts.get("ai_suggestion", 0),
+            "pending_items": counts.get("pending_confirmation", 0),
+        })
+        qwen_used = bool(ai_gen.get("llm_used"))
+        algorithm = ("qwen_evidence_constrained_ai_suggestions_plus_rule_review"
+                     if qwen_used else "deterministic_rules_plus_confirmed_roles_and_segment_evidence")
+
+        now = now_ts()
+        with self._lock():
+            conn = self._conn()
+            latest = conn.execute(
+                "SELECT * FROM review_runs WHERE run_id=? ORDER BY version_no DESC, created_at DESC LIMIT 1",
+                (run_id,)).fetchone()
+            existing_id = None
+            if latest and not force_rerun and latest["input_digest"] == digest and latest["status"] == "completed":
+                existing_id = latest["review_run_id"]
+            else:
+                version_no = int(latest["version_no"]) + 1 if latest else 1
+                parent_id = latest["review_run_id"] if latest else None
+                review_run_id = "rev_" + uuid.uuid4().hex[:14]
+                id_map = {it["local_id"]: f"{review_run_id}_{it['local_id']}" for it in valid_items}
+                inserted = 0
+                for it in valid_items:
+                    item_id = id_map[it["local_id"]]
+                    qid = id_map.get(it.get("local_question_id")) if it.get("local_question_id") else None
+                    parent_id_global = id_map.get(it.get("parent_item_local_id")) if it.get("parent_item_local_id") else None
+                    md = dict(it.get("metadata") or {})
+                    if "linked_question_local_ids" in md:
+                        md["linked_question_ids"] = [id_map.get(x, x) for x in md.pop("linked_question_local_ids") or []]
+                    if "derived_from_item_local_ids" in md:
+                        _local_src = list(md.get("derived_from_item_local_ids") or [])
+                        md["derived_from_item_ids"] = [id_map.get(x, x) for x in _local_src]
+                        md["derived_from_item_local_ids"] = _local_src
+                    if "question_local_id" in md:
+                        md["question_id"] = id_map.get(md.pop("question_local_id"))
+                    if "response_to_opinion_local_id" in md:
+                        md["response_to_opinion_id"] = id_map.get(md.pop("response_to_opinion_local_id"))
+                    conn.execute(
+                        "INSERT INTO review_items (item_id, review_run_id, run_id, session_id, item_type, question_id,"
+                        " parent_item_id, order_index, original_text, confirmed_text, quote_text, char_start, char_end,"
+                        " speaker_cluster, speaker_label, role, role_source, role_verification_status,"
+                        " evidence_segment_ids, answer_segment_ids, source_audio_ranges, extraction_method,"
+                        " extraction_basis, confidence_or_rank, confidence_calibration_status, review_status,"
+                        " is_teacher_quote, ai_generated, risk_flags, metadata_json, created_at, updated_at)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (item_id, review_run_id, run_id, session_id, it["item_type"], qid, parent_id_global,
+                         int(it.get("order_index") or 0), it.get("original_text") or "", it.get("confirmed_text") or "",
+                         it.get("quote_text") or "", int(it.get("char_start") or 0), int(it.get("char_end") or 0),
+                         it.get("speaker_cluster"), it.get("speaker_label") or "", it.get("role") or "unknown",
+                         it.get("role_source") or "none", it.get("role_verification_status") or "unconfirmed",
+                         _jdump(it.get("evidence_segment_ids") or []), _jdump(it.get("answer_segment_ids") or []),
+                         _jdump(it.get("source_audio_ranges") or []), it.get("extraction_method") or "",
+                         it.get("extraction_basis") or "", float(it.get("confidence_or_rank") or 0.0),
+                         it.get("confidence_calibration_status") or "uncalibrated_rank_only",
+                         it.get("review_status") or "pending_confirmation", 1 if it.get("is_teacher_quote") else 0,
+                         1 if it.get("ai_generated") else 0, _jdump(it.get("risk_flags") or []), _jdump(md), now, now))
+                    inserted += 1
+                self._recompute_question_answers(conn, review_run_id, run_id)
+                role_errs = role_attribution_errors(valid_items)
+                summary = {
+                    "diagnostics": diags, "evidence_validation": {
+                        "checked_count": validation["checked_count"], "valid_count": validation["valid_count"],
+                        "invalid_count": validation["invalid_count"],
+                        "rejected_invalid_items": validation["errors"],
+                        "validated_after_persistence": True,
+                    },
+                    "role_attribution_errors": role_errs,
+                    "inserted_items": inserted,
+                    "disclaimer": "老师提问/老师明确要求仅来自人工确认或声纹确认的教师发言；AI 推导建议由本地 Qwen 证据约束生成（或规则兜底），不是老师原话。",
+                    "llm_used": qwen_used,
+                    "llm_provider": ai_gen.get("provider") or "",
+                    "llm_model": ai_gen.get("model") or "",
+                    "ai_suggestion_generation": ai_gen,
+                    "algorithm": algorithm,
+                }
+                config_obj = {
+                    "llm_used": qwen_used,
+                    "llm_provider": ai_gen.get("provider") or "",
+                    "llm_model": ai_gen.get("model") or "",
+                    "ai_suggestion_generation": ai_gen,
+                    "algorithm": algorithm,
+                    "engine_version": REVIEW_ENGINE_VERSION,
+                }
                 conn.execute(
-                    "INSERT INTO review_items (item_id, review_run_id, run_id, session_id, item_type, question_id,"
-                    " parent_item_id, order_index, original_text, confirmed_text, quote_text, char_start, char_end,"
-                    " speaker_cluster, speaker_label, role, role_source, role_verification_status,"
-                    " evidence_segment_ids, answer_segment_ids, source_audio_ranges, extraction_method,"
-                    " extraction_basis, confidence_or_rank, confidence_calibration_status, review_status,"
-                    " is_teacher_quote, ai_generated, risk_flags, metadata_json, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (item_id, review_run_id, run_id, session_id, it["item_type"], qid, parent_id_global,
-                     int(it.get("order_index") or 0), it.get("original_text") or "", it.get("confirmed_text") or "",
-                     it.get("quote_text") or "", int(it.get("char_start") or 0), int(it.get("char_end") or 0),
-                     it.get("speaker_cluster"), it.get("speaker_label") or "", it.get("role") or "unknown",
-                     it.get("role_source") or "none", it.get("role_verification_status") or "unconfirmed",
-                     _jdump(it.get("evidence_segment_ids") or []), _jdump(it.get("answer_segment_ids") or []),
-                     _jdump(it.get("source_audio_ranges") or []), it.get("extraction_method") or "",
-                     it.get("extraction_basis") or "", float(it.get("confidence_or_rank") or 0.0),
-                     it.get("confidence_calibration_status") or "uncalibrated_rank_only",
-                     it.get("review_status") or "pending_confirmation", 1 if it.get("is_teacher_quote") else 0,
-                     1 if it.get("ai_generated") else 0, _jdump(it.get("risk_flags") or []), _jdump(md), now, now))
-                inserted += 1
-            self._recompute_question_answers(conn, review_run_id, run_id)
-            role_errs = role_attribution_errors(valid_items)
-            summary = {
-                "diagnostics": diags, "evidence_validation": {
-                    "checked_count": validation["checked_count"], "valid_count": validation["valid_count"],
-                    "invalid_count": validation["invalid_count"], "rejected_invalid_items": validation["errors"],
-                    "validated_after_persistence": True,
-                },
-                "role_attribution_errors": role_errs,
-                "inserted_items": inserted,
-                "disclaimer": "老师提问/老师明确要求仅来自人工确认或声纹确认的教师发言；AI 推导建议不是老师原话。",
-                "llm_used": False, "algorithm": "deterministic_rules_plus_confirmed_roles_and_segment_evidence",
-            }
-            conn.execute(
-                "INSERT INTO review_runs (review_run_id, run_id, session_id, version_no, parent_review_run_id,"
-                " input_digest, status, config_json, summary_json, created_at, completed_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (review_run_id, run_id, session_id, version_no, parent_id, digest, "completed",
-                 _jdump({"llm_used": False, "algorithm": REVIEW_ALGORITHM, "engine_version": REVIEW_ENGINE_VERSION}), _jdump(summary), now, now))
-            conn.commit()
+                    "INSERT INTO review_runs (review_run_id, run_id, session_id, version_no, parent_review_run_id,"
+                    " input_digest, status, config_json, summary_json, created_at, completed_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (review_run_id, run_id, session_id, version_no, parent_id, digest, "completed",
+                     _jdump(config_obj), _jdump(summary), now, now))
+                conn.commit()
+        if existing_id:
+            out = self.get_review(run_id, existing_id)
+            out["reused"] = True
+            out["timings_ms"] = {"total_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+            return out
         out = self.get_review(run_id, review_run_id)
         out["reused"] = False
         out["timings_ms"] = {"generate_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                             "llm_ms": ai_gen.get("llm_ms", 0.0),
                              "total_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
         out["peak_memory_kb"] = round(peak_mem / 1024.0, 1)
         return out
@@ -260,13 +443,17 @@ class OfflineReviewMixin:
         questions = [i for i in items if i["item_type"] == "teacher_question"]
         teacher_opinions = [i for i in items if i["item_type"] == "teacher_opinion"]
         ai_suggestions = [i for i in items if i["item_type"] == "ai_suggestion"]
-        answers = [i for i in items if i["item_type"] in ("student_answer", "student_response", "student_statement")]
+        # 仅保留真正的回答/对老师意见的回应；旧版本中的 student_statement（演讲陈述）前端不再展示
+        answers = [i for i in items if i["item_type"] in ("student_answer", "student_response")]
         answered_qids = {q["item_id"] for q in questions if not q["unanswered"]}
         pending_items = []
         for i in items:
             if i["item_type"] != "pending_confirmation":
                 continue
             subtype = (i.get("metadata") or {}).get("subtype")
+            if subtype == "no_explicit_teacher_opinion":
+                # 旧版本兼容：不再把“未识别到修改意见”作为待人工确认项展示
+                continue
             if subtype == "unanswered_question":
                 refq = (i.get("metadata") or {}).get("question_id") or i.get("parent_item_id")
                 if refq in answered_qids:
@@ -439,7 +626,7 @@ class OfflineReviewMixin:
             if after_cmp == before:
                 return {"ok": True, "already": True, "item": _review_item_dict(row)}
             cascade_ai: list[dict] = []
-            if row["item_type"] == "teacher_opinion" and "review_status" in sets:
+            if row["item_type"] in ("teacher_opinion", "teacher_question") and "review_status" in sets:
                 new_status = str(sets["review_status"])
                 for ai_row, ai_md in self._linked_ai_rows(conn, review_run_id, item_id):
                     cur_status = ai_row["review_status"]
@@ -567,10 +754,18 @@ class OfflineReviewMixin:
             return f"证据段：{segs}；原声：{rs}"
 
         status_label = {"pending_confirmation": "待确认", "confirmed": "已确认", "rejected": "已拒绝", "resolved": "已处理"}
+        ai_gen = (rr.get("summary") or {}).get("ai_suggestion_generation") or {}
+        if ai_gen.get("llm_used"):
+            gen_mode = (f"本地 Qwen 证据约束生成（{ai_gen.get('model') or ai_gen.get('provider') or 'ollama'}）"
+                        " + 规则抽取与证据校验")
+        elif ai_gen.get("fallback_used"):
+            gen_mode = "规则抽取与证据校验 + 确定性规则兜底"
+        else:
+            gen_mode = "规则抽取与证据校验"
         lines = [
             f"# EarWhisper 答辩复盘 · {sid}", "",
             f"- 转写版本：`{rev.get('run_id')}`；复盘版本：v{rr.get('version_no')}（`{review_run_id}`）",
-            f"- 生成方式：本地确定性规则 + 声纹自动确认角色 + 分段证据（未调用 LLM）",
+            f"- 生成方式：{gen_mode}",
             f"- 免责声明：{rev.get('disclaimer')}", "",
             "## 一、老师提问与学生回答（角色由声纹自动确认）", "",
         ]
@@ -594,21 +789,24 @@ class OfflineReviewMixin:
             else:
                 lines.append("- 学生回答：**未回答（待人工确认，不代表一定没有回答）**")
             lines.append("")
-        lines += ["## 二、老师明确修改要求（原话证据，角色由声纹自动确认）", ""]
-        if not rev["teacher_opinions"]:
-            lines.append("- 未识别到明确的老师修改意见（待人工确认；系统未编造意见）。")
-        for i, op in enumerate(rev["teacher_opinions"], 1):
-            lines.append(f"### 要求 {i}（{op.get('speaker_label')} · {status_label.get(op.get('review_status'), op.get('review_status'))}）")
-            lines.append(f"> {op.get('quote_text')}")
-            lines.append(f"- 依据：{op.get('extraction_basis')}；类型：老师明确要求")
-            opmd = op.get("metadata") or {}
-            if opmd.get("enumeration_marker") and opmd.get("enumeration_marker") != "无序号":
-                lines.append(f"- 枚举标记：{opmd.get('enumeration_marker')}；可独立确认/拒绝/撤销/原声回听")
-            if opmd.get("ambiguous_requirement"):
-                lines.append("- 歧义提示：该条含不确定措辞，保持待人工确认，不自动视为已确认事实")
-            lines.append(f"- {ev_refs(op)}")
-            lines.append("")
-        lines += [f"## 三、AI 推导建议（{AI_DISCLAIMER}，不得作为老师引用）", ""]
+        cn_num = ["零", "一", "二", "三", "四", "五", "六"]
+        sec_cursor = 1
+        if rev["teacher_opinions"]:
+            sec_cursor += 1
+            lines += [f"## {cn_num[sec_cursor]}、老师明确修改要求（原话证据，角色由声纹自动确认）", ""]
+            for i, op in enumerate(rev["teacher_opinions"], 1):
+                lines.append(f"### 要求 {i}（{op.get('speaker_label')} · {status_label.get(op.get('review_status'), op.get('review_status'))}）")
+                lines.append(f"> {op.get('quote_text')}")
+                lines.append(f"- 依据：{op.get('extraction_basis')}；类型：老师明确要求")
+                opmd = op.get("metadata") or {}
+                if opmd.get("enumeration_marker") and opmd.get("enumeration_marker") != "无序号":
+                    lines.append(f"- 枚举标记：{opmd.get('enumeration_marker')}；可独立确认/拒绝/撤销/原声回听")
+                if opmd.get("ambiguous_requirement"):
+                    lines.append("- 歧义提示：该条含不确定措辞，保持待人工确认，不自动视为已确认事实")
+                lines.append(f"- {ev_refs(op)}")
+                lines.append("")
+        sec_cursor += 1
+        lines += [f"## {cn_num[sec_cursor]}、AI 推导建议（{AI_DISCLAIMER}，不得作为老师引用）", ""]
         if not rev["ai_suggestions"]:
             lines.append("- 无可用的 AI 推导建议。")
         for i, ai in enumerate(rev["ai_suggestions"], 1):
@@ -621,18 +819,19 @@ class OfflineReviewMixin:
                 src_desc = "、".join(
                     f"{sid}（{status_label.get(src_statuses.get(sid), src_statuses.get(sid) or '未找到')}）"
                     for sid in src_ids)
-                lines.append(f"   - 关联来源意见：{src_desc}")
+                lines.append(f"   - 关联来源：{src_desc}")
             lines.append(f"   - {ev_refs(ai)}")
-        lines += ["", "## 四、待人工确认事项", ""]
-        if not rev["pending_items"]:
-            lines.append("- 无待确认事项。")
-        for i, p in enumerate(rev["pending_items"], 1):
-            subtype = (p.get("metadata") or {}).get("subtype") or "pending"
-            lines.append(f"{i}. [{subtype}] {p.get('quote_text')}")
-            lines.append(f"   - 状态：{status_label.get(p.get('review_status'), p.get('review_status'))}")
-            lines.append(f"   - 说话人：{p.get('speaker_label')}（角色确认状态：{p.get('role_verification_status')}）")
-            lines.append(f"   - {ev_refs(p)}")
-        lines += ["", "## 五、证据分段索引", "",
+        if rev["pending_items"]:
+            sec_cursor += 1
+            lines += ["", f"## {cn_num[sec_cursor]}、待人工确认事项", ""]
+            for i, p in enumerate(rev["pending_items"], 1):
+                subtype = (p.get("metadata") or {}).get("subtype") or "pending"
+                lines.append(f"{i}. [{subtype}] {p.get('quote_text')}")
+                lines.append(f"   - 状态：{status_label.get(p.get('review_status'), p.get('review_status'))}")
+                lines.append(f"   - 说话人：{p.get('speaker_label')}（角色确认状态：{p.get('role_verification_status')}）")
+                lines.append(f"   - {ev_refs(p)}")
+        sec_cursor += 1
+        lines += ["", f"## {cn_num[sec_cursor]}、证据分段索引", "",
                   "| 分段 | 时间轴(ms) | WAV(ms) | 说话人 | 角色 | 确认文本 |", "|---|---|---|---|---|---|"]
         for s in rev["evidence_segments"]:
             lines.append(f"| `{s.get('segment_id')}` | {s.get('start_ms')}–{s.get('end_ms')} | {s.get('wav_start_ms')}–{s.get('wav_end_ms')} |"
@@ -651,10 +850,10 @@ class OfflineReviewMixin:
         return {
             "enabled": True, "algorithm": REVIEW_ALGORITHM,
             "engine_version": REVIEW_ENGINE_VERSION,
-            "llm_used": False, "llm_available_integration": False,
-            "llm_note": "本轮未接入或调用 LLM；无本地模型授权/证据收益前保持确定性复盘。",
+            "llm_used": True, "llm_available_integration": True,
+            "llm_note": "AI 推导建议由本地 Ollama Qwen 基于已校验证据锚点生成；无可用本地模型、输出非 JSON 或证据校验失败时回退确定性规则。",
             "review_runs": runs, "review_items": items,
             "teacher_label_policy": "仅 role_source in (manual, verified, voiceprint) 且 role=teacher 才标注为老师",
-            "ai_suggestion_policy": "AI 推导建议独立类型、is_teacher_quote=false，禁止作为老师原话引用",
-            "evidence_validator": "rejects missing segment_id and out-of-bounds audio ranges",
+            "ai_suggestion_policy": "AI 推导建议由本地 Qwen 证据约束生成（规则兜底），独立类型、ai_generated=true、is_teacher_quote=false，禁止作为老师原话引用",
+            "evidence_validator": "rejects missing segment_id and out-of-bounds audio ranges; AI suggestions only cite supplied review anchors and server-backfilled evidence",
         }

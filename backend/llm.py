@@ -418,12 +418,40 @@ class LLMService:
         return text, settings.openai_model, "api"
 
     async def complete(self, system_prompt: str, user_prompt: str, *, timeout_s: float = 60.0,
-                       temperature: float = 0.1, max_tokens: int = 1400) -> tuple[str, str, str]:
-        """通用长文本补全（答辩纪要整理/术语纠错）。返回 (text, model, provider)，失败抛异常。"""
+                       temperature: float = 0.1, max_tokens: int = 1400,
+                       json_mode: bool = False) -> tuple[str, str, str]:
+        """通用长文本补全（答辩纪要整理/术语纠错/证据约束建议）。
+
+        返回 (text, model, provider)，失败抛异常。本地 Ollama 可用时优先本地 Qwen，
+        避免已配置 API 时答辩复盘意外走云端；仅本地不可用时才回退 API。
+        """
         if not (self.ollama_ok or self.api_ok):
             raise RuntimeError("未配置可用的本地大模型或 API 模型")
         timeout = httpx.Timeout(max(5.0, float(timeout_s)), connect=3.0)
         client = self._get_client()
+        if self.ollama_ok:
+            payload = {
+                "model": self.ollama_model,
+                "stream": False,
+                "keep_alive": "30m",
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "options": {
+                    "temperature": float(temperature),
+                    "num_predict": int(max_tokens),
+                    "num_ctx": 4096,
+                    "top_p": 0.8,
+                },
+            }
+            if json_mode:
+                payload["format"] = "json"
+            r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload, timeout=timeout)
+            r.raise_for_status()
+            data = r.json()
+            text = (data.get("message") or {}).get("content", "")
+            return text.strip(), self.ollama_model, "ollama"
         if self.api_ok:
             base = settings.openai_base_url.rstrip("/")
             if not base.endswith("/v1") and "/chat/completions" not in base:
@@ -447,26 +475,7 @@ class LLMService:
             data = r.json()
             text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
             return text.strip(), settings.openai_model, "api"
-        payload = {
-            "model": self.ollama_model,
-            "stream": False,
-            "keep_alive": "30m",
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "options": {
-                "temperature": float(temperature),
-                "num_predict": int(max_tokens),
-                "num_ctx": 4096,
-                "top_p": 0.8,
-            },
-        }
-        r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload, timeout=timeout)
-        r.raise_for_status()
-        data = r.json()
-        text = (data.get("message") or {}).get("content", "")
-        return text.strip(), self.ollama_model, "ollama"
+        raise RuntimeError("未配置可用的本地大模型或 API 模型")
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

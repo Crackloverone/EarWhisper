@@ -26,6 +26,7 @@ const DEFAULT_CONFIG = {
   hint_mode: 'resume_stop',
   hint_chars: 16,
   scene_mode: 'speech',
+  recite_reminder_mode: 'passive',
   speaker_enabled: true,
   speaker_threshold: 0.36,
 }
@@ -34,6 +35,7 @@ const DEFAULT_CONFIG = {
 const LEGACY_VOICES = new Set(['huihui', 'kangkang', 'yaoyao'])
 const HINT_MODES = ['resume_stop', 'fixed']
 const SCENE_MODES = ['speech', 'defense', 'recite']
+const RECITE_REMINDER_MODES = ['passive', 'active']
 
 function normalizeHintMode(mode) {
   return HINT_MODES.includes(mode) ? mode : 'resume_stop'
@@ -41,6 +43,10 @@ function normalizeHintMode(mode) {
 
 function normalizeSceneMode(mode) {
   return SCENE_MODES.includes(mode) ? mode : 'speech'
+}
+
+function normalizeReciteReminderMode(mode) {
+  return RECITE_REMINDER_MODES.includes(mode) ? mode : 'passive'
 }
 
 function sceneModePatch(mode, current) {
@@ -62,6 +68,7 @@ function pickServerConfig(c) {
     hint_mode: normalizeHintMode(c.hint_mode),
     hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 1, 60),
     scene_mode: normalizeSceneMode(c.scene_mode),
+    recite_reminder_mode: normalizeReciteReminderMode(c.recite_reminder_mode),
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
   }
@@ -80,6 +87,7 @@ function loadConfig() {
       hint_mode: normalizeHintMode(obj.hint_mode),
       hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 1, 60),
       scene_mode: normalizeSceneMode(obj.scene_mode),
+      recite_reminder_mode: normalizeReciteReminderMode(obj.recite_reminder_mode),
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
     }
@@ -1744,6 +1752,7 @@ export default function Console({
   const defenseMode = normalizeSceneMode(config.scene_mode) === 'defense'
   const defensePanelOpen = defenseMode && (defense.phase === 'qa' || defense.phase === 'feedback' || defense.ended)
   const reciteMode = normalizeSceneMode(config.scene_mode) === 'recite'
+  const reciteReminderActive = reciteMode && normalizeReciteReminderMode(config.recite_reminder_mode) === 'active'
   const reciteVeil = reciteMode && uiPrefs.reciteVeil !== false
   const active = session.started && !session.paused && !session.finished
   const rawStall = active && !session.holding ? (tick.stall_seconds || 0) : 0
@@ -1781,6 +1790,7 @@ export default function Console({
         resumeInfo={resumeInfo}
         playerState={playerState}
         reciteMode={reciteMode}
+        reciteReminderActive={reciteReminderActive}
         onReplay={replayWhisper}
       />
 
@@ -1963,6 +1973,7 @@ export default function Console({
             onStart={() => startSession()}
             requesting={requesting}
             reciteMode={reciteMode}
+            reciteReminderActive={reciteReminderActive}
             defenseMode={defenseMode}
             veil={reciteVeil}
             onToggleVeil={() => updateUiPrefs({ reciteVeil: !reciteVeil })}
@@ -1989,6 +2000,7 @@ export default function Console({
               cueIndex={cueIndex}
               totalCues={totalCues}
               reciteMode={reciteMode}
+              reciteReminderActive={reciteReminderActive}
               onSpeak={simSpeak}
               onJump={simJump}
               onParaphrase={simParaphrase}
@@ -2006,6 +2018,7 @@ export default function Console({
             requesting={requesting}
             conn={conn}
             reciteMode={reciteMode}
+            reciteReminderActive={reciteReminderActive}
             defenseMode={defenseMode}
             onStart={hasScript ? () => startSession() : openScriptPicker}
             onPause={pauseSession}
@@ -2309,7 +2322,7 @@ function CueList({ script, cueIndex, pos, overall, interactive, reciteMode, onSe
 function StageCard({
   script, session, cue, prevCue, nextCue, cueIndex, consumedNorm, totalCues,
   status, demoMode, micError, onRetryMic, onUseDemo, onStart, requesting,
-  reciteMode, defenseMode, veil, onToggleVeil, onOpenDefenseWorkbench,
+  reciteMode, reciteReminderActive, defenseMode, veil, onToggleVeil, onOpenDefenseWorkbench,
   onOpenScriptPicker, onBackToLibrary,
 }) {
   const pct = Math.round((session.align.overall_progress || 0) * 100)
@@ -2402,7 +2415,9 @@ function StageCard({
 
   const normLen = cue.norm ? cue.norm.length : 0
   const statusHint = status === 'speaking' || status === 'tracking'
-    ? (reciteMode ? '正在听你背 · 记住的部分自动跟上' : '正在聆听 · 没有卡顿，耳语不出声')
+    ? (reciteMode
+      ? (reciteReminderActive ? '正在听你背 · 主动提醒待命，说「小爱同学，提醒」' : '正在听你背 · 记住的部分自动跟上')
+      : '正在聆听 · 没有卡顿，耳语不出声')
     : status === 'adjusting'
       ? '识别到你在换说法，先不打扰'
       : status === 'stalling'
@@ -2474,7 +2489,7 @@ function StageCard({
           <div className="stage-veil-mask">
             <span className="stage-veil-icon"><EyeOff size={20} /></span>
             <b>稿件已遮住</b>
-            <span>按记忆往下背，卡顿时耳朵里会先给一点引子</span>
+            <span>{reciteReminderActive ? '按记忆往下背，忘记时说「小爱同学，提醒」，不会自动出声' : '按记忆往下背，卡顿时耳朵里会先给一点引子'}</span>
           </div>
         ) : null}
         <div className={cx('stage-prev', !prevCue && 'is-empty')}>
@@ -2493,7 +2508,9 @@ function StageCard({
         <div className="stage-next">
           <span className="stage-label">
             {nextCue
-              ? (reciteMode ? '下一句 · 忘记时先由耳朵提醒，不用翻书' : '下一句 · 只有卡壳时才会从耳机里提醒')
+              ? (reciteMode
+                ? (reciteReminderActive ? '下一句 · 忘记时说「小爱同学，提醒」，不会自动出声' : '下一句 · 忘记时先由耳朵提醒，不用翻书')
+                : '下一句 · 只有卡壳时才会从耳机里提醒')
               : (reciteMode ? '最后一句 · 背完就结束本场' : '最后一句 · 讲完就结束本场')}
           </span>
           <p>{nextCue ? nextCue.text : (reciteMode ? '背完当前这句，本次背诵就完成了。' : '讲完当前这句，本次提词就完成了。')}</p>
@@ -2508,13 +2525,21 @@ function StageCard({
           <span className="stage-foot-tip">
             {defenseMode
               ? '戴好耳机，点「开始答辩」；汇报阶段与演讲模式一样的提词器，讲完自动进入答辩提问、纪要与复盘。'
-              : (reciteMode ? '遮好稿件，点「开始背诵」；忘记时不用翻书，停住就会轻声提醒。' : '戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。')}
+              : (reciteMode
+                ? (reciteReminderActive
+                  ? '遮好稿件，点「开始背诵」；忘记时说「小爱同学，提醒」，停顿不会自动出声。'
+                  : '遮好稿件，点「开始背诵」；忘记时不用翻书，停住就会轻声提醒。')
+                : '戴好耳机，点「开始提词」；不用盯着屏幕，正常讲就好。')}
           </span>
         ) : (
           <span className="stage-foot-tip">
             {defenseMode
               ? '汇报阶段正常看题词；讲完最后一句或说出「我的汇报到此结束」会自动进入答辩环节，录音不中断。'
-              : (reciteMode ? '按记忆往下背；停住超过阈值，耳朵里会按「首字引子 → 完整句」提醒' : '听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句')}
+              : (reciteMode
+                ? (reciteReminderActive
+                  ? '主动提醒待命；停顿时保持安静，说「小爱同学，提醒」才提示接下来未背诵的部分'
+                  : '按记忆往下背；停住超过阈值，耳朵里会按「首字引子 → 完整句」提醒')
+                : '听到新词就继续跟读；超过阈值没匹配到，耳朵里才会轻轻补一句')}
           </span>
         )}
       </footer>
@@ -2523,14 +2548,14 @@ function StageCard({
 }
 
 // ------------------------------------------------------------------ 演示注入条
-function DemoStrip({ active, cueIndex, totalCues, reciteMode, onSpeak, onJump, onParaphrase, onVoice }) {
+function DemoStrip({ active, cueIndex, totalCues, reciteMode, reciteReminderActive, onSpeak, onJump, onParaphrase, onVoice }) {
   return (
     <section className="demo-strip">
       <div className="demo-strip-head">
         <span className="demo-badge"><Wand2 size={13} /> 演示注入</span>
         <span className="demo-hint">
           {active
-            ? `当前第 ${cueIndex + 1} / ${totalCues} 句 · 点一下模拟你说出的内容，然后停住等耳语`
+            ? `当前第 ${cueIndex + 1} / ${totalCues} 句 · ${reciteReminderActive ? '点「提醒」触发主动提示' : '点一下模拟你说出的内容，然后停住等耳语'}`
             : '先点下方「开始提词」——演示模式不占用麦克风'}
         </span>
       </div>
@@ -2555,7 +2580,7 @@ function DemoStrip({ active, cueIndex, totalCues, reciteMode, onSpeak, onJump, o
           <>
             <span className="demo-voice-label">小爱同学（背诵模式）</span>
             <span className="demo-voice-group">
-              <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，提示一下')} disabled={!active}>「提示一下」</button>
+              <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，提醒')} disabled={!active}>「提醒」</button>
               <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，重新开始')} disabled={!active}>「重新开始」</button>
               <button type="button" className="demo-chip" onClick={() => onVoice('小爱同学，从第三段开始')} disabled={!active}>「从第三段开始」</button>
             </span>
@@ -2567,7 +2592,7 @@ function DemoStrip({ active, cueIndex, totalCues, reciteMode, onSpeak, onJump, o
 }
 
 // ------------------------------------------------------------------ 右侧耳返卡
-function WhisperCard({ session, status, threshold, resumeInfo, playerState, reciteMode, onReplay }) {
+function WhisperCard({ session, status, threshold, resumeInfo, playerState, reciteMode, reciteReminderActive, onReplay }) {
   const last = session.last_whisper
   const thinking = !last && !resumeInfo && (session.whisper_pending || status === 'thinking')
   let mode = 'idle'
@@ -2612,10 +2637,12 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, reci
 
       {mode === 'idle' ? (
         <div className="whisper-body">
-          <h3>{reciteMode ? '背不出来？耳朵替你翻书' : '平时闭麦，不打扰'}</h3>
+          <h3>{reciteMode ? (reciteReminderActive ? '忘记时，说「小爱同学，提醒」' : '背不出来？耳朵替你翻书') : '平时闭麦，不打扰'}</h3>
           <p>
             {reciteMode
-              ? <>点「开始背诵」正常背。忘记或卡住超过 <b>{threshold.toFixed(1)} 秒</b>，耳朵里会先给首字引子，还想不起再补完整句。</>
+              ? (reciteReminderActive
+                ? <>点「开始背诵」正常背。主动提醒已开启：停顿时不会自动出声；忘记时说 <b>「小爱同学，提醒」</b>，耳机里才会按「首字引子 → 完整句」提示接下来未背诵的部分。</>
+                : <>点「开始背诵」正常背。忘记或卡住超过 <b>{threshold.toFixed(1)} 秒</b>，耳朵里会先给首字引子，还想不起再补完整句。</>)
               : <>戴上耳机，点「开始提词」正常讲。只有你停住超过 <b>{threshold.toFixed(1)} 秒</b>，这里才会轻轻提醒下一句。</>}
           </p>
         </div>
@@ -2626,7 +2653,9 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, reci
           <h3>{reciteMode ? '正在听你背…' : '正在听你说…'}</h3>
           <p>
             {reciteMode
-              ? <>背到哪，跟到哪。记住的部分不会出声；卡顿超过 <b>{threshold.toFixed(1)} 秒</b>，按「首字引子 → 完整句」提醒。</>
+              ? (reciteReminderActive
+                ? <>背到哪，跟到哪。主动提醒已开启：停顿时保持安静，说 <b>「小爱同学，提醒」</b> 才会提示接下来未背诵的部分。</>
+                : <>背到哪，跟到哪。记住的部分不会出声；卡顿超过 <b>{threshold.toFixed(1)} 秒</b>，按「首字引子 → 完整句」提醒。</>)
               : <>讲到哪，跟到哪。没有卡顿，耳朵里就是安静的。当前阈值 <b>{threshold.toFixed(1)} 秒</b>。</>}
           </p>
         </div>
@@ -2788,7 +2817,7 @@ function EventsCard({ events }) {
 
 // ------------------------------------------------------------------ 底部控制坞
 function ControlDock({
-  hasScript = true, session, config, updateConfig, stall, status, requesting, conn, reciteMode, defenseMode,
+  hasScript = true, session, config, updateConfig, stall, status, requesting, conn, reciteMode, reciteReminderActive, defenseMode,
   onStart, onPause, onResume, onStop, onHold, onSkip, onRestart,
 }) {
   const threshold = Number(config.threshold) || 2.0
@@ -2796,7 +2825,7 @@ function ControlDock({
   const paused = hasScript && session.started && session.paused && !session.finished
   const finished = hasScript && session.started && session.finished
   const connected = hasScript && conn === 'open'
-  const ratio = clamp(stall / threshold, 0, 1)
+  const ratio = reciteReminderActive ? 0 : clamp(stall / threshold, 0, 1)
   const hot = ratio >= 0.98
   const warm = ratio >= 0.55 && !hot
 
@@ -2815,11 +2844,13 @@ function ControlDock({
   }
   const primaryDisabled = hasScript ? (requesting || !connected || (finished && defenseMode)) : false
 
-  const gaugeState = !active
-    ? (finished ? '本场已结束' : '待机')
-    : session.holding
-      ? '手动停一下'
-      : hot ? (reciteMode ? '正在准备提醒' : '已触发耳语') : warm ? '快到了' : '闭麦监听'
+  const gaugeState = reciteReminderActive
+    ? (active ? '说「提醒」触发' : '语音提醒待命')
+    : !active
+      ? (finished ? '本场已结束' : '待机')
+      : session.holding
+        ? '手动停一下'
+        : hot ? (reciteMode ? '正在准备提醒' : '已触发耳语') : warm ? '快到了' : '闭麦监听'
 
   return (
     <section className="control-dock">
@@ -2838,10 +2869,16 @@ function ControlDock({
 
       <div className={cx('dock-gauge', warm && 'is-warm', hot && 'is-hot')}>
         <div className="dock-gauge-top">
-          <span className="dock-gauge-label">卡顿时长</span>
-          <div className="dock-stall">
-            <b>{fmtSeconds(stall, 1)}</b><em>s</em>
-            <span>/ {threshold.toFixed(1)}s</span>
+          <span className="dock-gauge-label">{reciteReminderActive ? '主动提醒' : '卡顿时长'}</span>
+          <div className={cx('dock-stall', reciteReminderActive && 'is-static')}>
+            {reciteReminderActive ? (
+              <span>仅语音触发</span>
+            ) : (
+              <>
+                <b>{fmtSeconds(stall, 1)}</b><em>s</em>
+                <span>/ {threshold.toFixed(1)}s</span>
+              </>
+            )}
           </div>
           <span className={cx('dock-gauge-state', hot && 'is-hot', warm && 'is-warm')}>{gaugeState}</span>
         </div>
@@ -2849,7 +2886,7 @@ function ControlDock({
           <i className={cx(hot && 'is-hot', warm && 'is-warm')} style={{ width: `${ratio * 100}%` }} />
         </div>
         <div className="dock-slider-row">
-          <span>修正阈值</span>
+          <span>{reciteReminderActive ? '被动模式阈值' : '修正阈值'}</span>
           <input
             type="range"
             className="range range-orange"
@@ -2857,6 +2894,7 @@ function ControlDock({
             max="2.5"
             step="0.1"
             value={threshold}
+            disabled={reciteReminderActive}
             onChange={(e) => updateConfig({ threshold: Number(e.target.value) })}
             aria-label="卡顿时长阈值"
           />
