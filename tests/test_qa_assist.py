@@ -234,6 +234,28 @@ def test_qa_assistant_streaming_finalizes_and_emits_card():
     asyncio.run(run())
 
 
+def test_qa_assistant_english_hint_uses_english_voice():
+    async def run():
+        async def on_event(ev):
+            pass
+
+        tts = FakeQATTS()
+        tts.voices = ["xiaoya", "en_lessac"]
+        script = build_script(
+            "Hello everyone. My project is EarWhisper, a realtime teleprompter using streaming speech recognition. "
+            "The innovation is dual-speed recognition and idle prefetch.",
+            title="EarWhisper Defense", scene="答辩",
+        )
+        qa = QAAssistant(engine=FakeQAEngine(), script=script, tts=tts, on_event=on_event, voice="xiaoya")
+        card = await qa.sim_text("What is the main innovation of your system?")
+        assert card is not None
+        assert card["question_type"] == "innovation"
+        assert tts.calls and tts.calls[-1][1] == "en_lessac"
+        await qa.close()
+
+    asyncio.run(run())
+
+
 def test_qa_assistant_skips_non_questions_and_presenter_answers():
     async def run():
         events = []

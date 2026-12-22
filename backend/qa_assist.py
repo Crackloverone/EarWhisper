@@ -18,6 +18,7 @@ from typing import Any, Optional
 import numpy as np
 
 from .config import DEFAULT_VOICE, settings
+from .lang import is_english_dominant
 from .script_model import normalize_text
 
 try:  # 可选依赖：jieba 用于中文关键词与术语抽取
@@ -861,6 +862,20 @@ class QAAssistant:
             self._spawn_llm_refine(card)
         return card
 
+    def _voice_for(self, text: str) -> str:
+        """英文耳返短句优先英文音色，避免中文词典模型丢弃英文单词。"""
+        if not bool(getattr(settings, "bilingual_auto_voice", True)):
+            return self.voice
+        if not is_english_dominant(text or ""):
+            return self.voice
+        available = list(getattr(self.tts, "voices", []) or [])
+        en_voice = next((v for v in available if str(v).startswith("en_")), None)
+        if en_voice:
+            return en_voice
+        if "xiaoyu" in available:
+            return "xiaoyu"
+        return self.voice
+
     async def _synth(self, spoken: str) -> Optional[str]:
         tts = self.tts
         if tts is None:
@@ -868,19 +883,20 @@ class QAAssistant:
         fn = getattr(tts, "ensure_async", None)
         if not callable(fn):
             return None
+        voice = self._voice_for(spoken)
         try:
             try:
-                path = await fn(spoken, self.voice, self.speed, timeout=3.0, priority=0, lane="main")
+                path = await fn(spoken, voice, self.speed, timeout=3.0, priority=0, lane="main")
             except TypeError:
-                path = await fn(spoken, self.voice, self.speed)
+                path = await fn(spoken, voice, self.speed)
             if not path:
                 return None
             url_fn = getattr(tts, "url_for", None)
             if callable(url_fn):
                 try:
-                    return url_fn(spoken, self.voice, self.speed)
+                    return url_fn(spoken, voice, self.speed)
                 except TypeError:
-                    return url_fn(spoken, self.voice)
+                    return url_fn(spoken, voice)
             return None
         except Exception:
             return None

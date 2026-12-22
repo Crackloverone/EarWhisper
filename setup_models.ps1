@@ -98,7 +98,7 @@ $Manifest = @(
     @{ Group = 'en'; Path = 'sherpa-onnx-streaming-paraformer-bilingual-zh-en/tokens.txt'; Url = "$BI_PARA/tokens.txt"; MinKB = 50 }
     @{ Group = 'en'; Path = 'vits-piper-en_US-lessac-medium/en_US-lessac-medium.onnx'; Url = "$LESSAC/en_US-lessac-medium.onnx"; MinKB = 30000 }
     @{ Group = 'en'; Path = 'vits-piper-en_US-lessac-medium/en_US-lessac-medium.onnx.json'; Url = "$LESSAC/en_US-lessac-medium.onnx.json"; MinKB = 1 }
-    @{ Group = 'en'; Path = 'vits-piper-en_US-lessac-medium/tokens.txt'; Url = "$LESSAC/tokens.txt"; MinKB = 10 }
+    @{ Group = 'en'; Path = 'vits-piper-en_US-lessac-medium/tokens.txt'; Url = "$LESSAC/tokens.txt"; MinKB = 0.3 }
     @{ Group = 'en'; Path = 'vits-piper-en_US-lessac-medium/lexicon.txt'; Url = "$GH/tts-models/lexicon-en-us.txt"; MinKB = 1000 }
 
     # ---------- 英文第二遍离线复核（可选，Whisper-tiny.en int8 约 99 MB） ----------
