@@ -4,6 +4,25 @@
 
 ---
 
+## 修复与真实模型联调 —— 2026-12-22（UTC+8）
+
+**背景**：下载中文核心模型后进行真实启动自检，暴露出两处模型加载兼容问题，修复后完成真实端到端验证。
+
+### 修复
+- `backend/asr.py`：主引擎 `SpeechEngine._load` 改为调用 `_find_transducer_files`，兼容 sherpa-onnx 发布包的 `encoder-epoch-99-avg-1.onnx` 等文件名并优先 `.int8.onnx`，解决 `zipformer-zh-14M` 误报“模型文件不完整”导致 `asr_ready=False`。
+- `backend/tts.py`：sherpa-onnx 原生 FST/词典读取在 Windows 上不支持非 ASCII 路径；新增 `TTSService._native_root`，当模型目录包含中文时自动在 `%LOCALAPPDATA%\EarWhisper\links` 建立纯 ASCII 目录联接（junction）供原生库加载，解决小雅 TTS 打开 `date.fst` 失败。
+- `setup_models.ps1`：修正两个 `tokens.txt` 的 `MinKB` 校验阈值（zipformer tokens 50→40KB，小雅 tokens 10→0.3KB），避免完整文件被误判为下载不完整。
+- `.gitignore`：忽略运行时生成的 `data/defense/` 数据库文件。
+- 新增 `tests/test_model_loading.py`（3 条）：epoch 文件名查找、int8 优先、Windows 非 ASCII 路径目录联接。
+
+### 真实验证
+- 中文核心 15 个模型文件 `setup_models.ps1 -Preset zh -Check` 全部完整。
+- `/api/health` 真实启动：`asr_ready=True`（zipformer-zh-14M）、`final_ready=True`（paraformer-zh-small）、`vad_ready=True`、声纹可用、`tts.available=True`（小雅）。
+- 真实链路：小雅 TTS 合成 2 条评委问题 → 流式 ASR → `QAAssistant` 收句 → 生成提示卡（创新与贡献 / 实验与数据，含关键词、稿本依据、耳返音频）。
+- 全量后端测试（排除 `test_desktop*.py`）：`125 passed`。
+
+---
+
 ## 新增功能 —— 2026-12-22（UTC+8，答辩问答助听 MVP）
 
 **功能定位**：答辩进入「老师提问」阶段后，实时捕捉评委问题中的关键信息，生成题型 / 关键词 / 回答骨架 / 稿本依据提示卡，并通过耳返低音量短句播报，解决答辩问答时“听清问题但来不及组织回答”的问题。

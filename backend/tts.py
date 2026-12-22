@@ -10,6 +10,8 @@ import heapq
 import itertools
 import os
 import re
+import subprocess
+import tempfile
 import threading
 import time
 import wave
@@ -370,6 +372,52 @@ class TTSService:
             return Path(settings.models_dir) / prof["subdir"]
         return Path(settings.tts_model_dir)
 
+    @staticmethod
+    def _native_root(root: Path) -> Path:
+        """sherpa-onnx 的原生 FST/词典读取在 Windows 上不支持非 ASCII 路径。
+
+        项目目录含中文时，为模型目录创建一个纯 ASCII 的目录联接（junction），
+        再把该 ASCII 路径交给原生库；非 Windows 或已是 ASCII 路径时原样返回。
+        """
+        if os.name != "nt":
+            return root
+        raw = str(root)
+        try:
+            raw.encode("ascii")
+            return root
+        except UnicodeEncodeError:
+            pass
+        try:
+            import hashlib
+            target = root.resolve()
+            base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "EarWhisper" / "links"
+            base.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha1(str(target).encode("utf-8")).hexdigest()[:12]
+            link = base / digest
+            if os.path.lexists(link):
+                same = False
+                try:
+                    same = link.resolve() == target
+                except OSError:
+                    same = False
+                if same:
+                    return link
+                try:
+                    os.rmdir(link)  # 只移除失效的目录联接本身，不会删除目标文件
+                except OSError:
+                    pass
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if mk.returncode == 0 and link.exists():
+                return link
+        except Exception:
+            pass
+        return root
+
     def _load_engines(self) -> None:
         try:
             import sherpa_onnx
@@ -395,16 +443,19 @@ class TTSService:
                 errors.append(f"{prof['name']}：缺少 {', '.join(missing)}（目录 {root}）")
                 continue
             try:
-                rules = [root / name for name in ("date.fst", "phone.fst", "number.fst", "new_heteronym.fst")]
+                # 原生库读取 FST/词典需 ASCII 路径；校验仍针对真实目录
+                nroot = self._native_root(root)
+                nmodel = nroot / prof["model_file"]
+                rules = [nroot / name for name in ("date.fst", "phone.fst", "number.fst", "new_heteronym.fst")]
                 rules = [str(p) for p in rules if p.exists()]
                 threads = max(1, min(16, min(int(prof.get("threads", 8)), int(settings.tts_num_threads))))
                 vits_kwargs = {
-                    "model": str(model),
-                    "lexicon": str(root / "lexicon.txt"),
-                    "tokens": str(root / "tokens.txt"),
+                    "model": str(nmodel),
+                    "lexicon": str(nroot / "lexicon.txt"),
+                    "tokens": str(nroot / "tokens.txt"),
                 }
                 if is_melo:
-                    vits_kwargs["dict_dir"] = str(root / "dict")
+                    vits_kwargs["dict_dir"] = str(nroot / "dict")
                 cfg = sherpa_onnx.OfflineTtsConfig(
                     model=sherpa_onnx.OfflineTtsModelConfig(
                         vits=sherpa_onnx.OfflineTtsVitsModelConfig(**vits_kwargs),

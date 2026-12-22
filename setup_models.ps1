@@ -75,7 +75,7 @@ $Manifest = @(
     @{ Group = 'zh'; Path = 'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/encoder-epoch-99-avg-1.onnx'; Url = "$ZH_STREAM/encoder-epoch-99-avg-1.onnx"; MinKB = 10000 }
     @{ Group = 'zh'; Path = 'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/decoder-epoch-99-avg-1.onnx'; Url = "$ZH_STREAM/decoder-epoch-99-avg-1.onnx"; MinKB = 1000 }
     @{ Group = 'zh'; Path = 'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/joiner-epoch-99-avg-1.onnx'; Url = "$ZH_STREAM/joiner-epoch-99-avg-1.onnx"; MinKB = 1000 }
-    @{ Group = 'zh'; Path = 'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/tokens.txt'; Url = "$ZH_STREAM/tokens.txt"; MinKB = 50 }
+    @{ Group = 'zh'; Path = 'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/tokens.txt'; Url = "$ZH_STREAM/tokens.txt"; MinKB = 40 }
     @{ Group = 'zh'; Path = 'sherpa-onnx-paraformer-zh-small-2024-03-09/model.int8.onnx'; Url = "$ZH_PARA/model.int8.onnx"; MinKB = 40000 }
     @{ Group = 'zh'; Path = 'sherpa-onnx-paraformer-zh-small-2024-03-09/tokens.txt'; Url = "$ZH_PARA/tokens.txt"; MinKB = 50 }
     @{ Group = 'zh'; Path = 'silero_vad.onnx'; Url = "$GH/asr-models/silero_vad.onnx"; MinKB = 500 }
@@ -83,7 +83,7 @@ $Manifest = @(
     @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/zh_CN-xiao_ya-medium.onnx'; Url = "$XIAOYA/zh_CN-xiao_ya-medium.onnx"; MinKB = 30000 }
     @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/zh_CN-xiao_ya-medium.onnx.json'; Url = "$XIAOYA/zh_CN-xiao_ya-medium.onnx.json"; MinKB = 1 }
     @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/lexicon.txt'; Url = "$XIAOYA/lexicon.txt"; MinKB = 100 }
-    @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/tokens.txt'; Url = "$XIAOYA/tokens.txt"; MinKB = 10 }
+    @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/tokens.txt'; Url = "$XIAOYA/tokens.txt"; MinKB = 0.3 }
     @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/date.fst'; Url = "$XIAOYA/date.fst"; MinKB = 1 }
     @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/phone.fst'; Url = "$XIAOYA/phone.fst"; MinKB = 1 }
     @{ Group = 'zh'; Path = 'vits-piper-zh_CN-xiao_ya-medium/number.fst'; Url = "$XIAOYA/number.fst"; MinKB = 1 }

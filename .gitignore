@@ -11,6 +11,7 @@ data/scripts.json
 data/speaker_profile.json
 data/server*.log
 data/logs/
+data/defense/
 data/gui_profile/
 data/gui_settings.json
 

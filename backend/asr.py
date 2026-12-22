@@ -447,13 +447,11 @@ class SpeechEngine:
                 continue
             try:
                 if kind == "transducer":
-                    enc = d / "encoder.onnx"
-                    dec = d / "decoder.onnx"
-                    joi = d / "joiner.onnx"
-                    tok = d / "tokens.txt"
-                    if not all(p.exists() for p in (enc, dec, joi, tok)):
+                    files = _find_transducer_files(d)
+                    if not files:
                         last_err = f"{name} 模型文件不完整"
                         continue
+                    enc, dec, joi, tok = files
                     self.online = self._from_transducer(enc, dec, joi, tok, self.cfg.asr_num_threads)
                     self._tokens_paths["zh"] = str(tok)
                     self._tokens_kind["zh"] = "transducer"
