@@ -9,4 +9,6 @@ numpy==1.26.4
 scipy==1.15.3
 onnxruntime==1.23.2
 sherpa-onnx==2.0.1
+jieba==0.42.1
+pypinyin==0.56.0
 pytest==8.3.5
