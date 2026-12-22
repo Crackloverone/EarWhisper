@@ -205,6 +205,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
   const [defense, setDefense] = useState(() => ({
     sid: '', phase: 'presentation', presenter: null,
     ended: false, endedInfo: null, autoNotice: '', startAt: 0,
+    qaCards: [], qaPartial: '',
   }))
 
   const playerState = useWhisperPlayer()
@@ -322,11 +323,68 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
     if (!s.last_whisper) setResumeInfo(null)
   }, [])
 
+  const playQaCard = useCallback((card, { manual = false } = {}) => {
+    if (!card) return
+    try {
+      if (card.audio_url) {
+        const rawVol = Number(uiPrefsRef.current.whisperVolume)
+        const volume = Math.max(0.18, Math.min(1, (Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0.85) * 0.7))
+        const p = whisperPlayer.playUrl(card.audio_url, {
+          id: card.id, key: card.id, fallbackText: card.spoken || '', manual,
+          options: { volume },
+        })
+        if (p && typeof p.catch === 'function') p.catch(() => {})
+      } else if (manual || uiPrefsRef.current.autoWhisper !== false) {
+        const p = whisperPlayer.play(
+          { id: card.id, text: card.spoken || '', audio_url: '', audio_key: card.id },
+          { manual },
+        )
+        if (p && typeof p.catch === 'function') p.catch(() => {})
+      }
+    } catch (e) { /* 浏览器阻止自动播放时保留文字提示卡 */ }
+  }, [])
+
   onMessageRef.current = (msg) => {
     if (!msg || !msg.type) return
     switch (msg.type) {
       case 'session_state': {
         applyState(msg)
+        break
+      }
+      case 'qa_partial': {
+        const text = msg.text || ''
+        setDefense((prev) => {
+          if ((prev.qaPartial || '') === text) return prev
+          const next = { ...prev, qaPartial: text }
+          defenseRef.current = next
+          return next
+        })
+        break
+      }
+      case 'qa_hint': {
+        const card = { ...msg }
+        delete card.type
+        setDefense((prev) => {
+          const exists = (prev.qaCards || []).some((c) => c.id === card.id)
+          const qaCards = exists
+            ? prev.qaCards.map((c) => (c.id === card.id ? card : c))
+            : [...(prev.qaCards || []), card].slice(-30)
+          const next = { ...prev, qaCards, qaPartial: '' }
+          defenseRef.current = next
+          return next
+        })
+        if (uiPrefsRef.current.autoWhisper !== false) playQaCard(card, { manual: false })
+        break
+      }
+      case 'qa_hint_update': {
+        const card = { ...msg }
+        delete card.type
+        setDefense((prev) => {
+          const qaCards = (prev.qaCards || []).map((c) => (c.id === card.id ? { ...c, ...card } : c))
+          const next = { ...prev, qaCards }
+          defenseRef.current = next
+          return next
+        })
         break
       }
       case 'defense_state': {
@@ -345,6 +403,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
               duration_ms: msg.duration_ms || 0,
               recording_status: msg.recording_status || {},
             } : prev.endedInfo,
+            qaPartial: (msg.ended || (nextPhase && nextPhase !== prev.phase)) ? '' : prev.qaPartial,
           }
           defenseRef.current = next
           return next
@@ -912,6 +971,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         const nextDefense = {
           sid: '', phase: 'presentation', presenter: null,
           ended: false, endedInfo: null, autoNotice: '', startAt: Date.now(),
+          qaCards: [], qaPartial: '',
         }
         defenseRef.current = nextDefense
         setDefense(nextDefense)
@@ -1609,6 +1669,9 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
             attachedLastWhisper={session.last_whisper}
             attachedCues={cues}
             attachedAlign={session.align}
+            attachedQaCards={defense.qaCards}
+            attachedQaPartial={defense.qaPartial}
+            onAttachedQaReplay={(card) => playQaCard(card, { manual: true })}
             onAttachedPhase={(p) => {
               if (sendWs({ type: 'defense_session', action: 'phase', phase: p })) {
                 setDefense((prev) => ({ ...prev, phase: p }))
@@ -1625,6 +1688,7 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
               setDefense({
                 sid: '', phase: 'presentation', presenter: null,
                 ended: false, endedInfo: null, autoNotice: '', startAt: 0,
+                qaCards: [], qaPartial: '',
               })
               startSession()
             }}

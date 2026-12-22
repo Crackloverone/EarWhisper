@@ -4,6 +4,33 @@
 
 ---
 
+## 新增功能 —— 2026-12-22（UTC+8，答辩问答助听 MVP）
+
+**功能定位**：答辩进入「老师提问」阶段后，实时捕捉评委问题中的关键信息，生成题型 / 关键词 / 回答骨架 / 稿本依据提示卡，并通过耳返低音量短句播报，解决答辩问答时“听清问题但来不及组织回答”的问题。
+
+### 1. 新增 `backend/qa_assist.py`
+- 规则版问题分析：`classify_question`（实验与数据 / 方法与方案 / 创新与贡献 / 概念与原理 / 工作量与分工 / 不足与展望 / 压力追问 / 综合追问 8 类题型 + 回答骨架）、`extract_script_terms`（从答辩稿抽取术语词表并用于识别热词）、`extract_keywords`（稿本术语优先，合并模型名 / 指标 / 数字 / 中文名词）、`find_script_evidence`（按关键词命中 + bigram 重叠检索稿本 cue，返回第 N 段与片段）、`build_hint_card`（生成结构化提示卡与 3 步耳返短句）。
+- 无依据保护：稿本未检索到依据时明确写入“稿本未提及，如实说明 / 别编造”，不虚构实验数据。
+- `QAAssistant`：独立于 `CoachSession` 的流式 ASR 会话，支持 partial 实时转写、停顿 0.75s 或引擎 endpoint 收句、`sim_text` 演示注入、TTS 短句合成并附 `audio_url`（TTS 不可用时只回文字卡）；主讲人声纹相似度过滤（跳过主讲人自己的回答）；非问句跳过。
+- 可选大模型压缩：本地 Ollama / OpenAI 兼容模型可用时，后台 4s 超时压缩要点并推送 `qa_hint_update`；只允许改写压缩，返回非法 JSON 时保留规则卡；同一问题命中缓存不重复调用。
+- `config.py` 新增 `qa_assist_enabled`（`EAR_QA_ASSIST`）、`qa_assist_llm`（`EAR_QA_ASSIST_LLM`）、`qa_assist_llm_timeout_s`、`qa_assist_presenter_threshold`、`qa_assist_settle_s`。
+
+### 2. 后端集成
+- `app.py`：`/api/health` 的 `features` 增加 `qa_assist` / `qa_assist_llm` / `qa_assist_question_types`；`ws_session` 在答辩 `qa` 阶段把同一路麦克风 PCM 帧送入 `QAAssistant`（其他阶段自动关闭并清空）；主讲人声纹建立 / 渐进更新时同步给问答助听。
+- 问答事件 `qa_hint` / `qa_hint_update` 以 `qa_assist` 来源写入 `session_events`，新增 `GET /api/defense/sessions/{session_id}/qa` 返回合并后的最新提示卡列表。
+
+### 3. 前端界面
+- `Console.jsx`：答辩状态增加 `qaCards` / `qaPartial`；处理 `qa_partial` / `qa_hint` / `qa_hint_update`，自动用现有耳语播放器（尊重耳返输出设备与音量，音量约为耳语 0.7 倍）播放提示短句，并支持重播。
+- `DefenseMode.jsx`：提问 / 点评阶段新增「答辩问答助听」面板：实时提问转写、题型徽标（规则版 / LLM 压缩）、关键词标签、回答骨架列表、稿本依据（第 N 段）、耳返短句与重播按钮；答辩结束后保留「本场问答记录」。独立模式与 Console attached 模式均可用。
+- `styles/transcript.css`：新增问答助听卡片样式；`frontend/dist` 已重新构建。
+
+### 4. 文档与测试
+- `使用手册.md`：答辩模式新增「答辩问答助听」说明、常见问题排查与验收清单第 8 项。
+- 新增 `tests/test_qa_assist.py`（8 条）：问句检测与 8 类题型、术语 / 关键词 / 稿本依据、提示卡字段与缺依据保护、英文问题、LLM 返回校验、流式收句与 TTS、非问句与主讲人跳过、LLM 后台更新与缓存、WebSocket 端到端问答阶段事件下发与 SQLite 持久化 / `/qa` 接口。
+- 全量后端测试（排除需 PyQt5 的 `tests/test_desktop*.py`）：`122 passed`；`frontend` 构建成功。
+
+---
+
 ## 本地优化 —— 2026-12-22（UTC+8，基于 v1.6.3）
 
 **版本定位**：不改动核心交互协议的前提下，落地可靠性、可测性、英文识别与提词响应速度的一组改进。

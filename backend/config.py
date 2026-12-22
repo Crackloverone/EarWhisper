@@ -176,6 +176,13 @@ class Settings:
     # 使用场景：speech = 演讲/汇报提词；recite = 背诵助记（稿件已收起，卡顿时递进提示）
     default_scene_mode: str = field(default_factory=lambda: os.getenv("EAR_SCENE_MODE", "speech"))
 
+    # 答辩问答助听：qa 阶段捕捉评委问题关键词、题型与稿本依据，生成耳返短提示
+    qa_assist_enabled: bool = field(default_factory=lambda: os.getenv("EAR_QA_ASSIST", "1") not in ("0", "false", "False"))
+    qa_assist_llm: bool = field(default_factory=lambda: os.getenv("EAR_QA_ASSIST_LLM", "1") not in ("0", "false", "False"))
+    qa_assist_llm_timeout_s: float = field(default_factory=lambda: _env_float("EAR_QA_ASSIST_LLM_TIMEOUT", 4.0))
+    qa_assist_presenter_threshold: float = field(default_factory=lambda: _env_float("EAR_QA_PRESENTER_THRESHOLD", 0.36))
+    qa_assist_settle_s: float = field(default_factory=lambda: _env_float("EAR_QA_SETTLE_S", 0.75))
+
     # 本地神经语音合成（sherpa-onnx + Piper / MeloTTS）
     tts_model_dir: Path = field(default_factory=lambda: Path(os.getenv(
         "EAR_TTS_MODEL_DIR", str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "vits-melo-tts-zh_en")

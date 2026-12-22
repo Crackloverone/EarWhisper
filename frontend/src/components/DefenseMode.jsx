@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  AlertTriangle, CheckCircle2, Clock3, FileAudio, History, Loader2, Mic, RefreshCw,
+  AlertTriangle, CheckCircle2, Clock3, FileAudio, History, Loader2, MessageSquareText, Mic, RefreshCw,
   ShieldCheck, Sparkles, Square, UploadCloud, Users,
 } from 'lucide-react'
 import { api, wsUrl } from '../lib/api'
@@ -33,6 +33,14 @@ function fmtDate(ts) {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+function fmtCardTime(ts) {
+  if (!ts) return ''
+  try {
+    const d = new Date(ts * 1000)
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+  } catch (e) { return '' }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
@@ -51,6 +59,9 @@ export default function DefenseMode({
   attachedLastWhisper = null,
   attachedCues = [],
   attachedAlign = null,
+  attachedQaCards = [],
+  attachedQaPartial = '',
+  onAttachedQaReplay,
   onAttachedPhase,
   onAttachedEnd,
   onAttachedRestart,
@@ -75,6 +86,8 @@ export default function DefenseMode({
   const [attachedElapsed, setAttachedElapsed] = useState(0)
   const [attachedStopping, setAttachedStopping] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [qaCards, setQaCards] = useState([])
+  const [qaPartial, setQaPartial] = useState('')
 
   useEffect(() => {
     if (!attached) return undefined
@@ -103,7 +116,19 @@ export default function DefenseMode({
   const endedRef = useRef(false)
   const aliveRef = useRef(true)
   const whisperAudioRef = useRef(null)
+  const qaAudioRef = useRef(null)
   const autoNoticeTimerRef = useRef(null)
+
+  const playQaAudio = useCallback((url) => {
+    if (!url || !aliveRef.current) return
+    try {
+      if (qaAudioRef.current) { try { qaAudioRef.current.pause() } catch (e) { /* ignore */ } }
+      const audio = new Audio(url)
+      audio.volume = 0.65
+      qaAudioRef.current = audio
+      audio.play().catch(() => {})
+    } catch (e) { /* 浏览器阻止自动播放时保留文字提示卡 */ }
+  }, [])
 
   useEffect(() => {
     activeSidRef.current = activeSid
@@ -128,6 +153,7 @@ export default function DefenseMode({
       if (timerRef.current) window.clearInterval(timerRef.current)
       if (autoNoticeTimerRef.current) window.clearTimeout(autoNoticeTimerRef.current)
       if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } whisperAudioRef.current = null }
+      if (qaAudioRef.current) { try { qaAudioRef.current.pause() } catch (e) { /* ignore */ } qaAudioRef.current = null }
       if (capRef.current) { try { capRef.current.stop() } catch (e) { /* ignore */ } }
       if (wsRef.current) { try { wsRef.current.close() } catch (e) { /* ignore */ } }
     }
@@ -176,9 +202,25 @@ export default function DefenseMode({
           }
         } else if (msg.type === 'whisper_cancel') {
           if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } }
+        } else if (msg.type === 'qa_partial') {
+          setQaPartial(msg.text || '')
+        } else if (msg.type === 'qa_hint') {
+          const card = { ...msg }
+          delete card.type
+          setQaPartial('')
+          setQaCards((prev) => {
+            const exists = prev.some((c) => c.id === card.id)
+            return exists ? prev.map((c) => (c.id === card.id ? card : c)) : [...prev, card].slice(-30)
+          })
+          if (!attached && card.audio_url) playQaAudio(card.audio_url)
+        } else if (msg.type === 'qa_hint_update') {
+          const card = { ...msg }
+          delete card.type
+          setQaCards((prev) => prev.map((c) => (c.id === card.id ? { ...c, ...card } : c)))
         } else if (msg.type === 'defense_state') {
           if (msg.session_id) setActiveSid(msg.session_id)
           if (msg.phase) setActivePhase(msg.phase)
+          if (msg.phase && msg.phase !== 'qa') setQaPartial('')
           if (msg.presenter_voiceprint && msg.presenter_voiceprint.locked) setPresenterInfo(msg.presenter_voiceprint)
           if (msg.auto && msg.message) {
             setAutoNotice(msg.message)
@@ -197,6 +239,8 @@ export default function DefenseMode({
             })
             setElapsedMs(msg.duration_ms || 0)
             if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } whisperAudioRef.current = null }
+            if (qaAudioRef.current) { try { qaAudioRef.current.pause() } catch (e) { /* ignore */ } qaAudioRef.current = null }
+            setQaPartial('')
             if (capRef.current) { try { capRef.current.stop() } catch (e) { /* ignore */ } capRef.current = null }
             if (timerRef.current) { window.clearInterval(timerRef.current); timerRef.current = null }
             runPipelineRef.current?.(msg.session_id)
@@ -269,6 +313,8 @@ export default function DefenseMode({
       setPresenterInfo(null)
       setLastWhisper(null)
       setAutoNotice('')
+      setQaCards([])
+      setQaPartial('')
       const cap = new AudioCapture({
         onChunk: (buf) => {
           const sock = wsRef.current
@@ -338,6 +384,24 @@ export default function DefenseMode({
   const effPresenter = attached ? attachedPresenter : presenterInfo
   const effLastWhisper = attached ? attachedLastWhisper : lastWhisper
   const effAutoNotice = attached ? attachedAutoNotice : autoNotice
+  const effQaCards = attached ? (attachedQaCards || []) : qaCards
+  const effQaPartial = attached ? (attachedQaPartial || '') : qaPartial
+
+  const reloadQaAudio = (card) => {
+    if (!card) return
+    if (attached && onAttachedQaReplay) { onAttachedQaReplay(card); return }
+    if (card.audio_url) { playQaAudio(card.audio_url); return }
+    if (card.spoken && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel()
+        const u = new SpeechSynthesisUtterance(card.spoken)
+        u.lang = 'zh-CN'
+        u.rate = 1.05
+        u.volume = 0.6
+        window.speechSynthesis.speak(u)
+      } catch (e) { /* ignore */ }
+    }
+  }
 
   const running = effPhase === 'recording'
   const stepIndex = PIPELINE_STEPS.findIndex((s) => s.key === pipeline.stage)
@@ -350,6 +414,8 @@ export default function DefenseMode({
   const currentCue = cueList[activeCueIndex]
   const nextCue = cueList[activeCueIndex + 1]
   const overallPct = Math.max(0, Math.min(100, Math.round((Number(effAlign?.overall_progress) || 0) * 100)))
+  const showQa = (running && (effActivePhase === 'qa' || effActivePhase === 'feedback'))
+    || (effPhase === 'ended' && effQaCards.length > 0)
 
   return (
     <div className="defense-mode defense-compact">
@@ -449,8 +515,106 @@ export default function DefenseMode({
       {attached && running ? (
         <div className="defense-qa-strip">
           <Users size={15} />
-          <span>答辩提问与点评进行中：系统会按汇报阶段逐步建模的主讲人声纹，自动确认<b>主讲人（学生）</b>与<b>评委（教师）</b>，结束后分别写入纪要与转写记录。</span>
+          <span>{effActivePhase === 'qa'
+            ? '答辩提问进行中：问答助听已开启，评委问题会实时提炼为提示卡并以低音量耳返短句播报；主讲人开口回答会自动跳过提示。'
+            : effActivePhase === 'feedback'
+              ? '点评阶段进行中：系统会继续按主讲人声纹区分学生与评委，结束后分别写入纪要与转写记录。'
+              : '答辩提问与点评进行中：系统会按汇报阶段逐步建模的主讲人声纹，自动确认主讲人（学生）与评委（教师），结束后分别写入纪要与转写记录。'}</span>
         </div>
+      ) : null}
+
+      {showQa ? (
+        <section className="qa-assist" aria-label="答辩问答助听">
+          <div className="qa-assist-head">
+            <div className="qa-assist-title">
+              <span className="qa-assist-icon"><MessageSquareText size={17} /></span>
+              <div>
+                <h3>{effPhase === 'ended' ? '本场问答记录' : '答辩问答助听'}</h3>
+                <p>实时捕捉评委问题 → 提炼关键词与回答骨架 → 耳返低音量提示；主讲人开口回答会自动跳过</p>
+              </div>
+            </div>
+            <span className="qa-count-chip">{effQaCards.length} 个问题</span>
+          </div>
+          {effQaPartial ? (
+            <div className="qa-live" role="status">
+              <Loader2 size={14} className="spin" />
+              <span>正在识别提问：</span>
+              <b>{effQaPartial}</b>
+            </div>
+          ) : null}
+          {!effQaCards.length ? (
+            <div className="qa-assist-empty">
+              <MessageSquareText size={18} />
+              <p>{running && effActivePhase === 'qa'
+                ? '等待评委提问… 识别到问句后会自动生成提示卡，并播报简短耳返提示。'
+                : '当前没有问答提示卡。切换到“提问”阶段后开始捕捉评委问题。'}</p>
+            </div>
+          ) : (
+            <div className="qa-card-list">
+              {[...effQaCards].reverse().map((card, idx) => {
+                const isLatest = idx === 0 && effPhase !== 'ended'
+                const evs = Array.isArray(card.evidence) ? card.evidence : []
+                const kws = Array.isArray(card.keywords) ? card.keywords : []
+                const pts = Array.isArray(card.points) ? card.points : []
+                return (
+                  <article key={card.id || idx} className={`qa-card ${isLatest ? 'is-latest' : ''}`}>
+                    <div className="qa-card-head">
+                      <div className="qa-card-badges">
+                        <span className="qa-type-badge">{card.type_label || '综合追问'}</span>
+                        {card.llm_used ? <span className="qa-llm-badge">LLM 压缩</span> : <span className="qa-rule-badge">规则版</span>}
+                        {isLatest ? <span className="qa-now-badge">最新</span> : null}
+                      </div>
+                      <span className="qa-card-time">{fmtCardTime(card.created_at)}</span>
+                    </div>
+                    <p className="qa-question">“{card.question}”</p>
+                    {kws.length ? (
+                      <div className="qa-tags">
+                        {kws.map((k, i) => <span key={`${k}-${i}`} className="qa-tag">{k}</span>)}
+                      </div>
+                    ) : null}
+                    {pts.length ? (
+                      <div className="qa-points">
+                        <span className="qa-block-label">回答骨架</span>
+                        <ol>{pts.map((p, i) => <li key={`${p}-${i}`}>{p}</li>)}</ol>
+                      </div>
+                    ) : null}
+                    <div className={`qa-evidence ${evs.length ? '' : 'is-empty'}`}>
+                      <span className="qa-block-label">稿本依据</span>
+                      {evs.length ? (
+                        <ul>
+                          {evs.map((ev, i) => (
+                            <li key={i}>
+                              <b>第 {ev.cue_number || ((Number(ev.cue_index) || 0) + 1)} 段</b> {ev.text}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p>稿本未检索到直接依据：建议坦诚说明研究边界，不要编造数据。</p>
+                      )}
+                    </div>
+                    {card.spoken ? (
+                      <div className="qa-spoken">
+                        <div className="qa-spoken-text">
+                          <span className="qa-block-label">耳返短句</span>
+                          <p>{card.spoken}</p>
+                        </div>
+                        <button type="button" className="btn btn-sm btn-ghost" onClick={() => reloadQaAudio(card)} title="重播耳返提示">
+                          <RefreshCw size={13} /> 重播
+                        </button>
+                      </div>
+                    ) : null}
+                    {!card.audio_url && card.spoken ? (
+                      <span className="qa-tts-hint">TTS 未就绪时仅显示文字提示；点“重播”可用浏览器语音兜底</span>
+                    ) : null}
+                  </article>
+                )
+              })}
+            </div>
+          )}
+          {running && effActivePhase === 'feedback' && effQaCards.length ? (
+            <p className="qa-assist-foot">当前为点评阶段，问答助听已暂停；提示卡会随本场答辩保留，结束后可在纪要工作台查看录音与转写。</p>
+          ) : null}
+        </section>
       ) : null}
 
       {running && !attached && effActivePhase === 'presentation' ? (

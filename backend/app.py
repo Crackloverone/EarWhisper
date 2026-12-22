@@ -27,6 +27,7 @@ from .hotwords import build_hotword_bias
 from .lang import is_english_dominant
 from .llm import get_llm
 from .offline import OfflineError, OfflineManager
+from .qa_assist import QAAssistant
 from .recorder import SessionRecorder
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
@@ -305,6 +306,9 @@ async def health():
                 "offline_review": True,
                 "defense_minutes_llm": True,
                 "defense_minutes_llm_available": bool(getattr(llm, "ollama_ok", False) or getattr(llm, "api_ok", False)),
+                "qa_assist": bool(settings.qa_assist_enabled),
+                "qa_assist_llm": bool(settings.qa_assist_llm),
+                "qa_assist_question_types": "stress|experiment|innovation|concept|method|workload|limitation|general",
             },
         },
         "defaults": {
@@ -600,6 +604,12 @@ async def _store_presenter_embedding(defense_ctx: dict, emb, samples_count: int,
     meta = _presenter_voiceprint_payload(merged.size, samples_ms, updates)
     defense_ctx["presenter_embedding"] = vec
     defense_ctx["presenter_meta"] = meta
+    qa = defense_ctx.get("qa_assist")
+    if qa is not None:
+        try:
+            qa.set_presenter_embedding(vec)
+        except Exception:
+            pass
     defense_ctx["presenter_total_samples"] = total_samples
     defense_ctx["presenter_updates"] = updates
     defense_ctx["presenter_chunks"] = []
@@ -710,6 +720,16 @@ def _collect_presenter_audio(defense_ctx: dict, pcm: bytes, session) -> Optional
     return None
 
 
+def _defense_offset_ms(defense_ctx: dict) -> int:
+    rec = defense_ctx.get("recorder")
+    if rec is None:
+        return 0
+    try:
+        return int(round(rec.timeline_samples() * 1000.0 / 16000))
+    except Exception:
+        return 0
+
+
 async def _apply_defense_phase(defense_ctx: dict, phase: str, send_json, *,
                                 auto: bool = False, reason: str = "", detail: str = "") -> None:
     """切换答辩阶段（汇报/提问/点评/结束）；自动切换时暂停提词耳语并通知前端。"""
@@ -719,12 +739,7 @@ async def _apply_defense_phase(defense_ctx: dict, phase: str, send_json, *,
     defense_ctx["phase"] = phase
     sid = defense_ctx.get("sid")
     rec = defense_ctx.get("recorder")
-    offset_ms = 0
-    if rec is not None:
-        try:
-            offset_ms = int(round(rec.timeline_samples() * 1000.0 / 16000))
-        except Exception:
-            offset_ms = 0
+    offset_ms = _defense_offset_ms(defense_ctx)
     if sid and (auto or prev != phase):
         try:
             app.state.defense_mgr.record_phase(sid, phase, offset_ms)
@@ -740,6 +755,17 @@ async def _apply_defense_phase(defense_ctx: dict, phase: str, send_json, *,
         try:
             if not getattr(sess, "finished", False) and not getattr(sess, "paused", False):
                 await sess.pause()
+        except Exception:
+            pass
+    # 答辩问答助听只在 qa 阶段激活；其他阶段立即关闭并清空未完成转写
+    qa = defense_ctx.get("qa_assist")
+    if qa is not None:
+        try:
+            if phase == "qa" and bool(getattr(settings, "qa_assist_enabled", True)):
+                qa.set_presenter_embedding(defense_ctx.get("presenter_embedding"))
+                qa.set_active(True)
+            else:
+                qa.set_active(False)
         except Exception:
             pass
     msg = {"type": "defense_state", "session_id": sid, "phase": phase, "active": True,
@@ -823,6 +849,10 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
                     ctx["presenter_updates"] = int((ctx.get("presenter_meta") or {}).get("updates") or 1)
             except Exception:
                 pass
+            qa = ctx.get("qa_assist")
+            if qa is not None:
+                qa.set_presenter_embedding(ctx.get("presenter_embedding"))
+                qa.set_active(ctx.get("phase") == "qa" and bool(getattr(settings, "qa_assist_enabled", True)))
             if sess is not None and not getattr(sess, "started", False):
                 try:
                     sess._merge_config({"scene_mode": "defense",
@@ -858,6 +888,11 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
                     "presenter_window_n": 0, "presenter_total_samples": 0, "presenter_updates": 0,
                     "presenter_samples_n": 0, "pre_chunks": [], "pre_samples_n": 0,
                     "align_seen": False, "auto_phase_lock": False, "last_auto_reason": ""})
+        qa = ctx.get("qa_assist")
+        if qa is not None:
+            qa.set_presenter_embedding(None)
+            qa.set_active(False)
+            qa.reset()
         # 汇报阶段与演讲模式一致：启动 CoachSession 稿本对齐与耳语提词（音频由下方二进制分支同时送入）
         if sess is not None:
             try:
@@ -907,6 +942,11 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
                     "presenter_window_n": 0, "presenter_total_samples": 0, "presenter_updates": 0,
                     "presenter_samples_n": 0, "pre_chunks": [], "pre_samples_n": 0,
                     "align_seen": False, "auto_phase_lock": False, "last_auto_reason": ""})
+        qa = ctx.get("qa_assist")
+        if qa is not None:
+            qa.set_presenter_embedding(None)
+            qa.set_active(False)
+            qa.reset()
         await send_json({"type": "defense_state", "session_id": sid, "ended": True,
                          "duration_ms": duration_ms, "recording_status": rec_status})
         return
@@ -955,6 +995,32 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         speaker=getattr(app.state, "speaker", None),
     )
     defense_ctx["session"] = session
+
+    async def _qa_event(ev: dict) -> None:
+        sid = defense_ctx.get("sid")
+        if ev.get("type") in ("qa_hint", "qa_hint_update") and sid:
+            try:
+                app.state.defense_mgr.record_event(
+                    sid, str(ev["type"]), _defense_offset_ms(defense_ctx),
+                    source="qa_assist", payload=ev)
+            except Exception:
+                pass
+        await send_json(ev)
+
+    qa_assist = None
+    if bool(getattr(settings, "qa_assist_enabled", True)):
+        qa_assist = QAAssistant(
+            engine=app.state.engine,
+            script=script,
+            tts=app.state.tts,
+            llm=app.state.llm,
+            speaker=getattr(app.state, "speaker", None),
+            voice=settings.default_voice,
+            on_event=_qa_event,
+            presenter_threshold=float(getattr(settings, "qa_assist_presenter_threshold", 0.36)),
+        )
+        defense_ctx["qa_assist"] = qa_assist
+
     session.start_ticker()
     session._schedule_lookahead(cue_index=0, force=True)
     try:
@@ -988,6 +1054,12 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                             has_emb = defense_ctx.get("presenter_embedding") is not None
                             await _lock_presenter_embedding(defense_ctx, samples, send_json,
                                                             incremental=has_emb, notify=not has_emb)
+                    elif defense_ctx.get("phase") == "qa" and qa_assist is not None:
+                        # 答辩提问阶段：同一路麦克风音频送入独立的问答助听 ASR 流
+                        try:
+                            await qa_assist.feed_audio(pcm)
+                        except Exception:
+                            pass
                     continue
                 await session.feed_audio(data)
                 continue
@@ -1018,6 +1090,11 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         except Exception:
             pass
     finally:
+        if qa_assist is not None:
+            try:
+                await qa_assist.close()
+            except Exception:
+                pass
         rec = defense_ctx.get("recorder")
         if rec is not None:
             try:
@@ -1079,6 +1156,34 @@ async def defense_session_audio(session_id: str):
     if not wav.exists():
         raise HTTPException(status_code=404, detail={"code": "audio_not_found", "message": "录音文件不存在"})
     return FileResponse(str(wav), media_type="audio/wav", filename=f"{session_id}.wav")
+
+
+@app.get("/api/defense/sessions/{session_id}/qa")
+async def defense_session_qa(session_id: str):
+    """返回该场答辩持久化的问答提示卡（按 qa_hint_update 合并为最新版本）。"""
+    if app.state.defense_mgr.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail={"code": "session_not_found", "message": "会话不存在"})
+    cards: dict[str, dict] = {}
+    order: list[str] = []
+    for ev in app.state.defense_mgr.list_events(session_id, limit=10000):
+        if ev.get("event_type") not in ("qa_hint", "qa_hint_update"):
+            continue
+        payload = ev.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                continue
+        if not isinstance(payload, dict):
+            continue
+        cid = str(payload.get("id") or "")
+        if not cid:
+            continue
+        if cid not in cards:
+            order.append(cid)
+        meta = {"audio_offset_ms": ev.get("audio_offset_ms", 0), "wall_ms": ev.get("wall_ms")}
+        cards[cid] = {**payload, **meta}
+    return {"session_id": session_id, "cards": [cards[cid] for cid in order]}
 
 
 @app.get("/api/offline/capability")
