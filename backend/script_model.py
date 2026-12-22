@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Iterable
 
 from .lang import detect_script_language, expand_english_segments, expand_english_spoken, is_english_dominant
+from .project_qa import project_qa_script_text
 
 
 SENTENCE_END = "。！？!?…"
@@ -91,6 +92,13 @@ SAMPLE_SCRIPTS = [
             "予观夫巴陵胜状，在洞庭一湖。衔远山，吞长江，浩浩汤汤，横无际涯；朝晖夕阴，气象万千。\n\n"
             "此则岳阳楼之大观也，前人之述备矣。"
         ),
+    },
+    {
+        "id": "sample-project-qa",
+        "title": "答辩 · 项目问答库",
+        "scene": "答辩",
+        "accent": "ink",
+        "text": project_qa_script_text(),
     },
 ]
 

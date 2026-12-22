@@ -446,12 +446,34 @@ def _snippet_around(text: str, keywords: list[str], width: int = 42) -> str:
     return f"{prefix}{raw[start:end].strip()}{suffix}"
 
 
+_MODULE_QUESTION_RE = re.compile(
+    r"((哪些|哪几|哪几个|哪三个|哪四个|什么|几个|三个|四个|五个).{0,4}模块"
+    r"|模块.{0,4}(组成|划分|构成|有哪些|包含|包括|是什么)"
+    r"|(包含|分为|分成|分成哪|包括).{0,8}(哪些|哪几|哪几个|哪三个|哪四个|什么|几个|三个|四个)?模块"
+    r"|组成|构成|子系统|组件|功能块|架构"
+    r"|(哪些|哪几).{0,2}部分"
+    r"|\b(what|which|list|name)\b.{0,24}\b(modules?|components?|subsystems?)\b"
+    r"|consist|compris|subsystem|architecture)",
+    re.IGNORECASE,
+)
+_MODULE_CUE_RE = re.compile(
+    r"(模块|组成|构成|包含|分为|架构|子系统|组件|功能块|"
+    r"\bmodules?\b|\bcomponents?\b|consist|compris|subsystem)",
+    re.IGNORECASE,
+)
+
+
+def _is_module_question(question: str) -> bool:
+    return bool(_MODULE_QUESTION_RE.search(question or ""))
+
+
 def find_script_evidence(question: str, keywords: list[str], script,
                          top_k: int = 2) -> list[dict[str, Any]]:
     """在答辩稿 cue 中检索与问题最相关的段落（按关键词命中 + 字符 bigram 重叠）。"""
     cues = list(getattr(script, "cues", None) or [])
     if not cues:
         return []
+    module_intent = _is_module_question(question)
     qnorm = normalize_text(question)
     qgrams = {qnorm[i:i + 2] for i in range(max(0, len(qnorm) - 1)) if len(qnorm) >= 2}
     kw_norms = [(kw, normalize_text(kw)) for kw in (keywords or [])]
@@ -462,12 +484,24 @@ def find_script_evidence(question: str, keywords: list[str], script,
         cnorm = normalize_text(ctext)
         if not cnorm:
             continue
+        # 问“系统包含哪些模块/组成部分”时，只接受真正描述模块组成的稿本句，
+        # 避免把“我做了提词系统/它会实时判断……”这类流程句误当成模块回答。
+        if module_intent and not _MODULE_CUE_RE.search(ctext):
+            continue
         hit_weight = 0.0
+        head_weight = 0.0
         for kw, kn in kw_norms:
             if kn and kn in cnorm:
                 hit_weight += 1.0 + min(1.0, len(kn) / 6.0)
+                # 多段问答稿里答案常以题干主题开头；同一术语在段首出现时优先，
+                # 避免正文顺带提及（如模块清单里一句“支持开口即打断”）抢走主题段落。
+                pos = cnorm.find(kn)
+                if pos <= 2:
+                    head_weight = max(head_weight, 0.55)
+                elif pos <= 14:
+                    head_weight = max(head_weight, 0.3)
         denom = max(1.0, float(len(kw_norms)))
-        score = hit_weight / denom
+        score = hit_weight / denom + head_weight
         if qgrams and len(cnorm) >= 2:
             cgrams = {cnorm[i:i + 2] for i in range(len(cnorm) - 1)}
             if cgrams:
@@ -485,6 +519,17 @@ def find_script_evidence(question: str, keywords: list[str], script,
     if results:
         top_score = float(results[0]["score"])
         results = [r for r in results if float(r["score"]) >= max(0.28, top_score * 0.92)]
+        # 多段落问答稿：每个段落本身就是一条完整回答，只保留最匹配段落，
+        # 避免同一术语在别段顺带出现时混入另一条答案（如“开口打断响应 30ms”）。
+        para_by_idx = {
+            int(getattr(cue, "index", i)): getattr(cue, "paragraph", None)
+            for i, cue in enumerate(cues)
+        }
+        if len(set(para_by_idx.values())) > 1:
+            top_para = para_by_idx.get(int(results[0]["cue_index"]))
+            same = [r for r in results if para_by_idx.get(int(r["cue_index"])) == top_para]
+            if same:
+                results = same
     return results[:max(1, top_k)]
 
 
@@ -494,7 +539,7 @@ _EN_CONTINUATION_PREFIXES = ("it ", "this ", "that ", "which ", "so ", "and ", "
 
 
 def _split_clauses(text: str) -> list[str]:
-    parts = re.split(r"[，,；;。！？!?\.]+", str(text or "").strip())
+    parts = re.split(r"[，,；;。！？!?]+|(?<!\d)\.(?!\d)", str(text or "").strip())
     return [p.strip(" \t\r\n：:") for p in parts if len(p.strip(" \t\r\n：:")) >= 2]
 
 
@@ -531,8 +576,12 @@ def _cue_answer_parts(question: str, keywords: list[str], evidence: list[dict[st
         return [], ""
 
     # 1) 详细回答：把命中依据与其顺承句拼成完整可照读段落（合并跨 cue 的断句）
+    raw_cues = list(getattr(script, "cues", None) or [])
+    paragraphs = {getattr(c, "paragraph", None) for c in raw_cues}
+    multi_para = len(paragraphs) > 1
     chunks: list[tuple[int, str]] = []
     used: set[int] = set()
+    used_paras: set[Any] = set()
     for ev in evidence[:2]:
         try:
             idx = int(ev.get("cue_index"))
@@ -540,6 +589,27 @@ def _cue_answer_parts(question: str, keywords: list[str], evidence: list[dict[st
             continue
         pos = pos_by_idx.get(idx)
         if pos is None or idx in used:
+            continue
+        # 多段落稿本（如「答辩 · 项目问答库」）：一个段落就是一条完整回答，直接取整段；
+        # 单段落稿本保持按 cue 召回，避免把整篇稿子混成一条回答。
+        para = getattr(raw_cues[pos], "paragraph", None) if pos < len(raw_cues) else None
+        if multi_para and para is not None:
+            if para in used_paras:
+                continue
+            used_paras.add(para)
+            para_texts = [
+                ordered[i][1]
+                for i, cue in enumerate(raw_cues)
+                if getattr(cue, "paragraph", None) == para and ordered[i][1]
+            ]
+            merged = (" " if english else "").join(para_texts).strip()
+            if not merged:
+                continue
+            if not english:
+                merged = _strip_leading_connector(merged)
+            else:
+                merged = re.sub(r"^(So|Therefore|And|But|Thus|Hence)[,\s]+", "", merged, flags=re.IGNORECASE)
+            chunks.append((pos, merged))
             continue
         part_cues = [ordered[pos][1]]
         used.add(idx)
@@ -568,8 +638,8 @@ def _cue_answer_parts(question: str, keywords: list[str], evidence: list[dict[st
         chunks.append((pos, merged))
     chunks.sort(key=lambda item: item[0])
     detail = (" " if english else "").join(text for _, text in chunks if text).strip()
-    if len(detail) > 260:
-        detail = detail[:257].rstrip() + "…"
+    if len(detail) > 600:
+        detail = detail[:597].rstrip() + "…"
 
     # 2) 关键点：从详细回答中拆成可直接说出口的短句（最多 4 条）
     clauses: list[str] = []
@@ -594,13 +664,17 @@ def _cue_answer_parts(question: str, keywords: list[str], evidence: list[dict[st
 
 
 def _join_spoken(points: list[str], *, english: bool, limit: int) -> str:
+    """按回答顺序取能放进长度预算的最长前缀，保证耳返要点连贯不跳条。"""
     sep = "; " if english else "；"
     usable = [p for p in points if p][:4]
     for n in range(len(usable), 0, -1):
         joined = sep.join(usable[:n])
         if len(joined) <= limit:
             return joined
-    return (usable[0] if usable else "")[:limit]
+    first = usable[0] if usable else ""
+    if len(first) <= limit:
+        return first
+    return first[: max(0, limit - 1)].rstrip() + "…"
 
 
 def _compose_spoken(label: str, keywords: list[str], points: list[str],
@@ -628,24 +702,43 @@ def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
     if english is None:
         try:
             from .lang import is_english_dominant
-            english = bool(is_english_dominant(q))
+            # 中文问题里夹带 Whisper / Zipformer / TTS 等英文术语时仍按中文处理，
+            # 只有中文几乎可忽略（纯英文/双语英文问句）才切英文提示。
+            zh_chars = len(re.findall(r"[\u4e00-\u9fff]", q))
+            english = bool(is_english_dominant(q) and zh_chars <= 2)
         except Exception:
             english = False
     label = cls["label_en"] if english else cls["label"]
     key_points, detailed_answer = _cue_answer_parts(q, keywords, evidence, script, english=bool(english))
+    module_missing = _is_module_question(q) and not evidence
     if key_points:
         pts = key_points
     elif evidence:
         pts = [str(evidence[0].get("text") or "").strip()[:60]]
+    elif english and module_missing:
+        pts = ["The script does not specify the system modules", "Do not replace modules with workflow steps"]
     elif english:
         pts = ["Not in the script; state it honestly", "Do not invent facts"]
+    elif module_missing:
+        pts = ["稿本未提及系统模块组成", "不要用流程描述代替模块名称"]
     else:
         pts = ["稿本未提及，如实说明", "不要编造数据或结论"]
     if not detailed_answer:
-        if english:
+        if english and module_missing:
+            detailed_answer = (
+                "The current script does not clearly list the system modules or components. "
+                "Say honestly that the script does not specify them, and do not use workflow "
+                "descriptions as module names; you may add the modules your real system has."
+            )
+        elif english:
             detailed_answer = (
                 "The current script does not contain direct evidence for this question. "
                 "State honestly that it is not covered and do not invent data or conclusions."
+            )
+        elif module_missing:
+            detailed_answer = (
+                "当前稿本没有明确写出系统由哪些模块组成（模块名称、各模块作用）。回答时请如实说明稿本未提及模块组成，"
+                "不要用“做了提词系统 / 实时判断 / 提醒下一句”这类流程描述代替模块回答；可以补充你实际系统的模块划分。"
             )
         else:
             detailed_answer = (
@@ -653,6 +746,11 @@ def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
                 "不要编造实验数据或结论；可以补充“这部分需要结合实际情况说明”。"
             )
     spoken = _compose_spoken(label, keywords, pts, evidence, english=bool(english))
+    if module_missing:
+        spoken = (
+            "Modules are not specified in the script; state it honestly and do not invent them."
+            if english else "稿本未提及模块组成，如实说明，别编造。"
+        )
     now = time.time() if created_at is None else float(created_at)
     cid = card_id or f"qa_{int(now * 1000)}"
     return {

@@ -112,29 +112,80 @@ def test_build_hint_card_rule_fields_and_missing_evidence():
     assert "Key points" in en_card["spoken"]
 
 
+def test_project_qa_library_imported_and_gives_correct_hints():
+    """v1.6.5 项目问答库：内置样例可用、每条问题都能命中对应答案，并与已知事实一致。"""
+    from backend.project_qa import PROJECT_QA_PAIRS, project_qa_script_text
+    from backend.script_model import SAMPLE_SCRIPTS
+    from backend.storage import sample_list
+
+    assert any(s["id"] == "sample-project-qa" for s in SAMPLE_SCRIPTS)
+    assert any(s["id"] == "sample-project-qa" for s in sample_list())
+
+    script = build_script(project_qa_script_text(), title="答辩 · 项目问答库", scene="答辩")
+    terms = extract_script_terms(script)
+    for i, item in enumerate(PROJECT_QA_PAIRS):
+        card = build_hint_card(str(item["question"]), script, terms)
+        paras = {
+            cue.paragraph
+            for ev in card["evidence"]
+            for cue in script.cues
+            if cue.index == ev["cue_index"]
+        }
+        assert i in paras, f"Q{i + 1} 命中错误段落：{item['question']} -> {paras}"
+        assert card["spoken"].startswith("回答要点：")
+        assert "思路：" not in card["spoken"] and "关键词：" not in card["spoken"]
+        assert str(item["answer"])[:12] in card["detailed_answer"]
+
+    cards = [build_hint_card(str(item["question"]), script, terms) for item in PROJECT_QA_PAIRS]
+    assert "五层离线架构" in cards[4]["spoken"] and "采集交互层" in cards[4]["spoken"]
+    assert all(name in cards[5]["spoken"] for name in ("声学前端门控", "双语流式识别", "讲稿模糊对齐", "提词与耳返播报", "答辩问答助听"))
+    for module_q in ("系统包含哪些模块？", "你的系统由哪几个模块组成？", "系统吧包含哪些模块"):
+        module_card = build_hint_card(module_q, script, terms)
+        assert "五个功能模块" in module_card["spoken"] and "声学前端门控" in module_card["spoken"]
+        assert "答辩问答助听" in module_card["spoken"]
+    interrupt_card = build_hint_card("什么叫开口即打断", script, terms)
+    assert "耳机正在播放耳语提示音" in interrupt_card["detailed_answer"]
+    assert "40ms" not in interrupt_card["spoken"]
+    assert "260ms" in cards[10]["spoken"] and "260ms" in cards[10]["detailed_answer"]
+    assert "WH_KEYBOARD_LL" in cards[17]["spoken"] and "RegisterHotKey" in cards[17]["spoken"]
+    assert "0.75" in cards[25]["detailed_answer"] and "耳返短句" in cards[25]["spoken"]
+
+
 def test_hint_card_gives_concrete_answer_and_detail():
-    """用户截图场景：耳返必须直接播报具体答案，卡片给出详细可照读回答。"""
+    """耳返必须直接播报具体答案；模块问题不能被流程描述冒答。"""
     from backend.script_model import SAMPLE_SCRIPTS
 
+    # 内置开场陈述没有写模块组成：必须明确提示未提及，不能用“做了提词系统/实时判断”等流程句代替
     data = next(x for x in SAMPLE_SCRIPTS if x["id"] == "sample-defense")
-    script = build_script(data["text"], title=data["title"], scene=data["scene"])
-    terms = extract_script_terms(script)
-    card = build_hint_card("请你介绍一下你的课题和系统包含哪些模块？", script, terms)
-    assert any("智能耳返提词系统" in p for p in card["points"])
+    sample = build_script(data["text"], title=data["title"], scene=data["scene"])
+    sample_terms = extract_script_terms(sample)
+    missing = build_hint_card("请你介绍一下你的课题和系统包含哪些模块？", sample, sample_terms)
+    assert missing["evidence"] == []
+    assert any("模块组成" in p for p in missing["points"])
+    assert "稿本未提及模块组成" in missing["spoken"]
+    assert "只用耳朵听" not in missing["spoken"]
+    assert "实时判断你讲到了哪里" not in missing["spoken"]
+    assert "只用耳朵听的提词系统" not in missing["detailed_answer"]
+
+    # 稿本写明三个模块时：直接给模块答案，不混入课题/流程描述
+    custom = build_script(
+        "大家好，我叫张三。我的课题是耳语提词系统，采用流式语音识别和语义对齐。"
+        "系统包含声纹门控、热词偏置和耳返语音提醒三个模块。"
+        "我们做了消融实验，对比了基线和完整模型，准确率提升了12%，参数量为18M。",
+        title="答辩问答", scene="答辩",
+    )
+    terms = extract_script_terms(custom)
+    card = build_hint_card("请你介绍一下你的课题和系统包含哪些模块？", custom, terms)
+    assert [c["cue_number"] for c in card["evidence"]] == [3]
+    assert card["points"] == ["系统包含声纹门控、热词偏置和耳返语音提醒三个模块"]
     assert "回答要点" in card["spoken"]
-    assert "智能耳返提词系统" in card["spoken"]
+    assert "声纹门控" in card["spoken"] and "热词偏置" in card["spoken"] and "耳返语音提醒" in card["spoken"]
     assert "思路：" not in card["spoken"] and "关键词：" not in card["spoken"]
-    assert "只用耳朵听的提词系统" in card["detailed_answer"]
-    assert "停顿超过两秒" in card["detailed_answer"]
-    assert "轻轻提醒下一句" in card["detailed_answer"]
+    assert not card["points"][0].startswith("我的课题")
+    assert "只用耳朵听" not in card["detailed_answer"]
 
     # 多个依据合并时，详细回答也给出完整数据
-    sample = build_script(
-        "系统包含声纹门控、热词偏置和耳返提醒三个模块。"
-        "我们做了消融实验，对比了基线和完整模型，准确率提升了12%，参数量为18M。",
-        title="答辩", scene="答辩",
-    )
-    exp = build_hint_card("你们做了哪些实验，准确率提升了多少，参数量是多少？", sample)
+    exp = build_hint_card("你们做了哪些实验，准确率提升了多少，参数量是多少？", custom)
     assert "消融实验" in exp["spoken"] and "18M" in exp["spoken"]
     assert "12%" in exp["detailed_answer"]
 
