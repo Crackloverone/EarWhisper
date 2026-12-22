@@ -49,7 +49,7 @@ export function estimateFromText(text) {
       const n = part.replace(/[\s\p{P}\p{S}]/gu, '').length
       if (!n) continue
       chars += n
-      cues += Math.max(1, Math.ceil(n / 34))
+      cues += Math.max(1, Math.ceil(n / 240))
     }
   }
   return {

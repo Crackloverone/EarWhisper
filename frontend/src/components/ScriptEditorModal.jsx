@@ -3,7 +3,7 @@ import { Check, FileText, Loader2, Save, X } from 'lucide-react'
 import { api } from '../lib/api'
 import { cx, estimateFromText, fmtDuration } from '../lib/format'
 
-const SCENES = ['答辩', '致辞', '面试', '汇报', '自定义']
+const SCENES = ['答辩', '演讲', '致辞', '面试', '汇报', '背诵', '自定义']
 
 export default function ScriptEditorModal({ script, onClose, onSaved, notify }) {
   const [title, setTitle] = useState(script.title || '')
@@ -28,9 +28,11 @@ export default function ScriptEditorModal({ script, onClose, onSaved, notify }) 
     }
     setSaving(true)
     try {
+      const cleanedText = text.trim()
+      const autoTitle = cleanedText.replace(/\s+/g, ' ').replace(/[，。！？、；：,.!?;:]+.*$/, '').slice(0, 14).trim()
       const payload = {
-        title: title.trim() || '未命名稿件',
-        text: text.trim(),
+        title: title.trim() || autoTitle || '未命名稿件',
+        text: cleanedText,
         scene: SCENES.includes(scene) ? scene : '自定义',
       }
       let res

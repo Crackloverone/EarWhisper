@@ -499,3 +499,18 @@ def test_english_speaker_reject_keeps_aligned_progress():
         assert session.partial == ""
     finally:
         session.close()
+
+
+def test_english_phonetic_fallback_triggers_when_literal_candidates_empty():
+    """英文 ASR 重度拼写偏差导致字面候选为空时，词级音素兜底应能保守推进。"""
+    script = build_script(
+        "Cough rough tough knight write phone research.",
+        title="PhoneticFallback",
+        scene="答辩",
+    )
+    a = ScriptAligner(script)
+    # 逐词高度同音但字面拼写偏差极大（字符 DP 无候选），必须靠词级音素兜底推进
+    r = a.update("koff ruff tuff nite")
+    assert r.changed is True
+    assert r.pos > 0
+    assert r.method == "phonetic"

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, ArrowRight, Check, Clock, FileText, FileUp, Headphones, Layers, Scissors,
+  ArrowLeft, ArrowRight, Check, Clock, FileText, FileUp, Headphones, Layers, Pencil, Save, Scissors,
   Loader2, Mic, Sparkles, Trash2, Upload, Wand2, X,
 } from 'lucide-react'
 import { Brand } from './Brand'
@@ -8,9 +8,10 @@ import Console from './Console'
 import { api } from '../lib/api'
 import { estimateFromText, fmtDate, fmtDuration } from '../lib/format'
 
-const SCENES = ['答辩', '致辞', '面试', '汇报', '背诵', '自定义']
+const SCENES = ['答辩', '演讲', '致辞', '面试', '汇报', '背诵', '自定义']
 const SCENE_HINTS = {
   答辩: '汇报开场、研究背景、系统设计、实验结果',
+  演讲: '主题演讲、英文演讲、公开宣讲',
   致辞: '婚礼、毕业、聚会、感谢词',
   面试: '自我介绍、项目经历、求职陈述',
   汇报: '结项陈述、周报月报、路演',
@@ -20,6 +21,7 @@ const SCENE_HINTS = {
 
 const ACCENT_MAP = {
   答辩: 'orange',
+  演讲: 'rose',
   致辞: 'rose',
   面试: 'sage',
   汇报: 'ink',
@@ -41,7 +43,8 @@ function cueUnits(text) {
 
 function splitLongCue(text) {
   const english = /^[\x00-\x7F]*$/.test(text)
-  const limit = english ? 96 : 36
+  // 中文优先按完整句号/问号/感叹号成句，不在逗号/分号/冒号处强拆；仅对超长无句号文本做安全兜底
+  const limit = english ? 96 : 240
   if (cueUnits(text) <= limit) return [text.trim()].filter(Boolean)
   const clauses = text.match(/[^，,；;：:]+[，,；;：:]?/g) || [text]
   const chunks = []
@@ -126,15 +129,30 @@ function cleanImportLine(line) {
   return value.trim()
 }
 
+function loadSavedSceneMode() {
+  try {
+    const raw = localStorage.getItem('ear_config')
+    if (raw) {
+      const obj = JSON.parse(raw)
+      if (obj && ['speech', 'defense', 'recite'].includes(obj.scene_mode)) return obj.scene_mode
+    }
+  } catch (e) { /* ignore */ }
+  return 'speech'
+}
+
 export default function Studio({ sampleId, onHome }) {
   const [scripts, setScripts] = useState([])
   const [samples, setSamples] = useState([])
   const [booting, setBooting] = useState(true)
-  const [activeScript, setActiveScript] = useState(null)
+  const [view, setView] = useState('console') // 'console' | 'library'
+  const [sceneMode, setSceneMode] = useState(loadSavedSceneMode)
+  const [sceneScripts, setSceneScripts] = useState({ speech: null, defense: null, recite: null })
   const [revision, setRevision] = useState(0)
   const [toast, setToast] = useState(null)
   const toastTimer = useRef(null)
-  const manualLibraryRef = useRef(false)
+  const sceneModeRef = useRef(sceneMode)
+
+  useEffect(() => { sceneModeRef.current = sceneMode }, [sceneMode])
 
   const notify = useCallback((text, tone = 'info') => {
     setToast({ text, tone, id: Date.now() })
@@ -146,9 +164,13 @@ export default function Studio({ sampleId, onHome }) {
 
   const refreshLibrary = useCallback(async () => {
     try {
-      const res = await api.listScripts()
-      const list = res.scripts || []
+      const [libRes, smpRes] = await Promise.all([
+        api.listScripts(),
+        api.samples().catch(() => null),
+      ])
+      const list = (libRes && libRes.scripts) || []
       setScripts(list)
+      if (smpRes && Array.isArray(smpRes.samples)) setSamples(smpRes.samples)
       return list
     } catch (e) {
       notify(e.message || '稿本库读取失败', 'error')
@@ -156,46 +178,34 @@ export default function Studio({ sampleId, onHome }) {
     }
   }, [notify])
 
-  const openScript = useCallback((script) => {
+  const openScript = useCallback((script, targetMode) => {
     if (!script) return
-    setActiveScript(script)
-    try {
-      localStorage.setItem('ear_last_script', script.id)
-    } catch (e) { /* 忽略隐私模式存储失败 */ }
+    const mode = ['speech', 'defense', 'recite'].includes(targetMode) ? targetMode : sceneModeRef.current
+    setSceneScripts((prev) => ({ ...prev, [mode]: script }))
+    setView('console')
   }, [])
 
-  // 首次进入：按 sampleId → 最近稿 → 空库显示导入页
+  const clearSceneScript = useCallback((targetMode) => {
+    const mode = ['speech', 'defense', 'recite'].includes(targetMode) ? targetMode : sceneModeRef.current
+    setSceneScripts((prev) => ({ ...prev, [mode]: null }))
+  }, [])
+
+  // 首次进入提词台默认无稿子；仅当首页明确带 sampleId 跳转时才加载该示例稿到当前场景
   useEffect(() => {
     let cancelled = false
     async function boot() {
-      if (manualLibraryRef.current && !sampleId) {
-        manualLibraryRef.current = false
-        setBooting(false)
-        return
-      }
       setBooting(true)
       try {
-        api.samples().then((r) => { if (!cancelled) setSamples(r.samples || []) }).catch(() => {})
-        const list = await refreshLibrary()
+        await refreshLibrary()
         if (cancelled) return
         if (sampleId) {
           try {
             const res = await api.getScript(sampleId)
-            if (!cancelled && res.script) openScript(res.script)
+            if (!cancelled && res.script) {
+              openScript(res.script, sceneModeRef.current)
+            }
           } catch (e) {
             if (!cancelled) notify(e.message || '示例稿件读取失败', 'error')
-          }
-        } else if (activeScript === null) {
-          let recentId = ''
-          try { recentId = localStorage.getItem('ear_last_script') || '' } catch (e) { /* ignore */ }
-          const candidateId = recentId || (list[0] && list[0].id) || ''
-          if (candidateId) {
-            try {
-              const res = await api.getScript(candidateId)
-              if (!cancelled && res.script) openScript(res.script)
-            } catch (e) {
-              // 最近稿已被删除，留在导入页
-            }
           }
         }
       } finally {
@@ -208,43 +218,73 @@ export default function Studio({ sampleId, onHome }) {
   }, [sampleId])
 
   const backToLibrary = useCallback(async () => {
-    setActiveScript(null)
-    try { localStorage.removeItem('ear_last_script') } catch (e) { /* ignore */ }
+    setView('library')
     if (sampleId) {
-      manualLibraryRef.current = true
       window.location.hash = '#/studio'
     }
     await refreshLibrary()
   }, [refreshLibrary, sampleId])
 
-  const switchScript = useCallback(async (id) => {
+  const selectScriptById = useCallback(async (id, targetMode) => {
+    if (!id) {
+      clearSceneScript(targetMode)
+      return null
+    }
     try {
       const res = await api.getScript(id)
-      if (res.script) openScript(res.script)
+      if (res && res.script) {
+        openScript(res.script, targetMode)
+        return res.script
+      }
     } catch (e) {
       notify(e.message || '稿件打开失败', 'error')
     }
-  }, [notify, openScript])
+    return null
+  }, [clearSceneScript, notify, openScript])
 
   const handleSavedNew = useCallback(async (script) => {
     await refreshLibrary()
     if (script) {
       setRevision((r) => r + 1)
-      openScript(script)
+      // 同步更新所有正在使用同一稿本 ID 的场景，以及当前场景
+      setSceneScripts((prev) => {
+        const next = { ...prev, [sceneModeRef.current]: script }
+        for (const k of ['speech', 'defense', 'recite']) {
+          if (prev[k] && prev[k].id === script.id) next[k] = script
+        }
+        return next
+      })
+      setView('console')
     }
-  }, [openScript, refreshLibrary])
+  }, [refreshLibrary])
 
-  if (activeScript) {
+  const activeScript = sceneScripts[sceneMode] || null
+
+  if (view === 'console') {
     return (
-      <Console
-        key={`${activeScript.id}:${revision}`}
-        script={activeScript}
-        onHome={onHome}
-        onBackToLibrary={backToLibrary}
-        onSwitchScript={switchScript}
-        onScriptSaved={handleSavedNew}
-        notify={notify}
-      />
+      <>
+        <Console
+          script={activeScript}
+          scriptRevision={revision}
+          scripts={scripts}
+          samples={samples}
+          sceneScripts={sceneScripts}
+          onHome={onHome}
+          onBackToLibrary={backToLibrary}
+          onSelectScript={selectScriptById}
+          onClearScript={clearSceneScript}
+          onRefreshLibrary={refreshLibrary}
+          onSceneModeChange={setSceneMode}
+          onScriptSaved={handleSavedNew}
+          notify={notify}
+        />
+        {toast && (
+          <div className={`toast toast-${toast.tone}`} key={toast.id}>
+            {toast.tone === 'error' ? <X size={15} /> : <Check size={15} />}
+            <span>{toast.text}</span>
+          </div>
+        )}
+      </>
     )
   }
 
@@ -254,6 +294,9 @@ export default function Studio({ sampleId, onHome }) {
         <Brand onClick={onHome} />
         <div className="picker-nav-right">
           <span className="picker-nav-note">本地离线运行 · 不用注册</span>
+          <button type="button" className="btn btn-soft btn-sm" onClick={() => setView('console')}>
+            返回提词台 <ArrowRight size={15} />
+          </button>
           <button type="button" className="btn btn-quiet btn-sm" onClick={onHome}>
             <ArrowLeft size={15} /> 返回介绍
           </button>
@@ -297,6 +340,8 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
   const [reading, setReading] = useState(false)
   const [confirmId, setConfirmId] = useState(null)
   const [openingId, setOpeningId] = useState(null)
+  const [editingScript, setEditingScript] = useState(null)
+  const [loadingEditId, setLoadingEditId] = useState(null)
   const fileRef = useRef(null)
   const taRef = useRef(null)
 
@@ -342,30 +387,86 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
     }
   }
 
-  async function handleSubmit(e) {
-    e.preventDefault()
+  function cancelEdit() {
+    setEditingScript(null)
+    setTitle('')
+    setScene('答辩')
+    updateText('')
+  }
+
+  async function saveScript({ openAfter = true } = {}) {
     if (!canSubmit) {
       if (!busy) notify('先把稿子正文放进来（至少一两句话）', 'error')
       return
     }
     setBusy(true)
     try {
+      const cleanedText = text.trim()
+      const autoTitle = cleanedText.replace(/\s+/g, ' ').replace(/[，。！？、；：,.!?;:]+.*$/, '').slice(0, 14).trim()
       const payload = {
-        title: title.trim() || '未命名稿件',
-        text: text.trim(),
+        title: title.trim() || autoTitle || '未命名稿件',
+        text: cleanedText,
         scene: SCENES.includes(scene) ? scene : '自定义',
         cue_segments: segments,
       }
-      const res = await api.createScript(payload)
-      await refreshLibrary()
-      if (res && res.script) {
-        notify(`已切分成 ${res.script.cues.length} 句提词稿`, 'ok')
-        openScript(res.script)
+      let res
+      if (editingScript) {
+        res = await api.updateScript(editingScript.id, payload)
+        await refreshLibrary()
+        if (res && res.script) {
+          notify(`已保存「${res.script.title}」（${res.script.cues.length} 句）`, 'ok')
+          if (openAfter) {
+            setEditingScript(null)
+            openScript(res.script)
+          } else {
+            setEditingScript({ id: res.script.id, title: res.script.title })
+          }
+        }
+      } else {
+        res = await api.createScript(payload)
+        await refreshLibrary()
+        if (res && res.script) {
+          notify(`已切分成 ${res.script.cues.length} 句提词稿`, 'ok')
+          openScript(res.script)
+        }
       }
     } catch (err) {
-      notify(err.message || '生成提词稿失败', 'error')
+      notify(err.message || (editingScript ? '保存修改失败' : '生成提词稿失败'), 'error')
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault()
+    await saveScript({ openAfter: true })
+  }
+
+  async function handleStartEdit(id) {
+    setLoadingEditId(id)
+    setConfirmId(null)
+    try {
+      const res = await api.getScript(id)
+      const sc = res && res.script
+      if (!sc) throw new Error('稿件读取失败')
+      setEditingScript({ id: sc.id, title: sc.title })
+      setTitle(sc.title || '')
+      setScene(SCENES.includes(sc.scene) ? sc.scene : '自定义')
+      const raw = sc.raw_text || ''
+      setText(raw)
+      const existingCues = (sc.cues || []).map((c) => c.text).filter(Boolean)
+      const autoSegs = autoSegmentText(raw)
+      const sameAsAuto = existingCues.length === autoSegs.length
+        && existingCues.every((seg, i) => seg === autoSegs[i])
+      setSegments(existingCues.length ? existingCues : autoSegs)
+      setManualSegments(existingCues.length > 0 && !sameAsAuto)
+      setSplitIndex(-1)
+      notify(`正在修改「${sc.title}」，改完点右下角保存`, 'info')
+      window.setTimeout(() => { taRef.current && taRef.current.focus() }, 30)
+    } catch (err) {
+      notify(err.message || '加载稿件失败', 'error')
+    } finally {
+      setLoadingEditId(null)
     }
   }
 
@@ -385,6 +486,7 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
     try {
       await api.deleteScript(id)
       setConfirmId(null)
+      if (editingScript && editingScript.id === id) cancelEdit()
       await refreshLibrary()
       notify('已从稿本库删除', 'ok')
     } catch (err) {
@@ -428,7 +530,7 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
           ) : (
             <ul className="library-list">
               {scripts.map((s) => (
-                <li key={s.id} className="library-item">
+                <li key={s.id} className={`library-item${editingScript && editingScript.id === s.id ? ' is-editing' : ''}`}>
                   <button type="button" className="library-open" onClick={() => handleOpen(s.id)} disabled={!!openingId}>
                     <span className="library-title">{s.title}</span>
                     <span className="library-meta">
@@ -449,9 +551,21 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
                       <button type="button" className="btn btn-sm btn-quiet" onClick={() => setConfirmId(null)}>取消</button>
                     </span>
                   ) : (
-                    <button type="button" className="icon-btn library-del" title="删除这份稿子" onClick={() => setConfirmId(s.id)}>
-                      <Trash2 size={15} />
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn library-edit"
+                        title="修改这份稿子"
+                        aria-label={`修改 ${s.title}`}
+                        onClick={() => handleStartEdit(s.id)}
+                        disabled={loadingEditId === s.id}
+                      >
+                        {loadingEditId === s.id ? <Loader2 size={14} className="spin" /> : <Pencil size={14} />}
+                      </button>
+                      <button type="button" className="icon-btn library-del" title="删除这份稿子" onClick={() => setConfirmId(s.id)}>
+                        <Trash2 size={15} />
+                      </button>
+                    </>
                   )}
                 </li>
               ))}
@@ -465,6 +579,14 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
         </aside>
 
         <form className="importer-panel" onSubmit={handleSubmit}>
+          {editingScript ? (
+            <div className="importer-edit-banner">
+              <span><Pencil size={14} /> 正在修改稿本：<b>{editingScript.title}</b></span>
+              <button type="button" className="btn btn-sm btn-quiet" onClick={cancelEdit} disabled={busy}>
+                <X size={14} /> 取消修改 / 新建稿子
+              </button>
+            </div>
+          ) : null}
           <div className="importer-top">
             <div className="importer-title-field">
               <label htmlFor="imp-title">稿子标题</label>
@@ -610,10 +732,22 @@ function Importer({ scripts, samples, refreshLibrary, openScript, notify }) {
                 <i />
                 <span><Clock size={12} /> 约 <b>{fmtDuration(estimate.seconds)}</b></span>
               </div>
-              <button type="submit" className="btn btn-primary btn-lg importer-submit" disabled={!canSubmit}>
-                {busy ? <Loader2 size={17} className="spin" /> : <Wand2 size={17} />}
-                {busy ? '正在切分与预热…' : '生成提词稿 →'}
-              </button>
+              <div className="importer-submit-group">
+                {editingScript ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-lg"
+                    disabled={!canSubmit}
+                    onClick={() => saveScript({ openAfter: false })}
+                  >
+                    <Save size={16} /> 仅保存修改
+                  </button>
+                ) : null}
+                <button type="submit" className="btn btn-primary btn-lg importer-submit" disabled={!canSubmit}>
+                  {busy ? <Loader2 size={17} className="spin" /> : (editingScript ? <Check size={17} /> : <Wand2 size={17} />)}
+                  {busy ? '正在保存与切分…' : (editingScript ? '保存并进入提词台 →' : '生成提词稿 →')}
+                </button>
+              </div>
             </div>
           </div>
           <p className="importer-readme">

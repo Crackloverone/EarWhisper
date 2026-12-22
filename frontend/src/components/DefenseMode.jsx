@@ -39,6 +39,7 @@ function sleep(ms) {
 
 export default function DefenseMode({
   script, onToast,
+  micDeviceId = '',
   attached = false,
   attachedPhase = 'presentation',
   attachedSid = '',
@@ -258,7 +259,14 @@ export default function DefenseMode({
     setErr('')
     if (!consent) { setErr('请先勾选“已获得现场录音授权”再开始答辩'); return }
     try {
-      const stream = await AudioCapture.requestStream()
+      let effectiveMicId = micDeviceId || ''
+      if (!effectiveMicId) {
+        try {
+          const saved = JSON.parse(localStorage.getItem('ear_ui') || '{}')
+          if (saved && typeof saved.micDeviceId === 'string') effectiveMicId = saved.micDeviceId
+        } catch (e) { /* ignore */ }
+      }
+      const stream = await AudioCapture.requestStream(effectiveMicId)
       const ws = await ensureWs()
       endedRef.current = false
       setEndedInfo(null)

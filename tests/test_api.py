@@ -106,7 +106,7 @@ def test_script_creation_preserves_manual_cue_segments(client):
 def test_builtin_sample_accessible_but_readonly(client):
     r = client.get("/api/scripts/sample-defense")
     assert r.status_code == 200
-    assert len(r.json()["script"]["cues"]) == 10
+    assert len(r.json()["script"]["cues"]) == 7
 
     put = client.put("/api/scripts/sample-defense", json={"title": "不该能改"})
     assert put.status_code == 404
@@ -118,7 +118,7 @@ def test_ws_ping_start_and_sim_whisper(client):
         init = ws.receive_json()
         assert init["type"] == "session_state"
         assert init["started"] is False
-        assert len(init["cues"]) == 10
+        assert len(init["cues"]) == 7
 
         ws.send_json({"type": "ping"})
         pong = ws.receive_json()
@@ -164,10 +164,10 @@ def test_ws_ping_start_and_sim_whisper(client):
                 jump_align = m
             elif m.get("type") == "session_state":
                 latest_state = m
-            if jump_align and latest_state and latest_state.get("align", {}).get("cue_index", 0) >= 4:
+            if jump_align and latest_state and latest_state.get("align", {}).get("cue_index", 0) >= 3:
                 break
         assert jump_align is not None
-        assert jump_align["cue_index"] == 4
+        assert jump_align["cue_index"] == 3
         assert jump_align["event"]["kind"] == "skip"
         assert jump_align["stats"]["jump_count"] == 1
         assert latest_state is not None
@@ -232,6 +232,17 @@ def test_ws_defense_end_phrase_auto_enters_qa(client, tmp_path):
                 m = ws.receive_json()
                 if m.get("type") == "defense_state" and m.get("phase") == "presentation":
                     started = m
+                    # 答辩汇报阶段实时修改耳语触发秒数应立即生效，且不允许借 config 改掉 scene_mode
+                    ws.send_json({"type": "config", "config": {"threshold": 1.3, "scene_mode": "speech"}})
+                    cfg_applied = False
+                    cfg_deadline = time.time() + 2
+                    while time.time() < cfg_deadline:
+                        cm = ws.receive_json()
+                        if cm.get("type") == "session_state" and cm.get("config", {}).get("threshold") == 1.3:
+                            assert cm.get("scene_mode") == "defense"
+                            cfg_applied = True
+                            break
+                    assert cfg_applied is True
                     ws.send_json({"type": "sim", "text": "各位老师，我的演讲到此结束，谢谢！", "final": True})
                 elif m.get("type") == "defense_state" and m.get("phase") == "qa":
                     auto = m
@@ -265,10 +276,17 @@ def test_tts_say_endpoint_for_countdown(client):
             return "/api/audio/fake.wav"
 
     app.state.tts = _TTS()
-    r = client.get("/api/tts/say", params={"text": "三", "voice": "xiaoya", "priority": -2})
+    # 中文倒计时数字直接走内置标准普通话 WAV（零延迟、免单字失真）
+    r_cd = client.get("/api/tts/say", params={"text": "三", "voice": "xiaoya", "priority": -2})
+    assert r_cd.status_code == 200
+    d_cd = r_cd.json()
+    assert d_cd["ok"] is True and d_cd["audio_url"] == "/api/countdown/zh/3.wav" and d_cd["text"] == "三"
+    assert client.get(d_cd["audio_url"]).status_code == 200
+    # 其余短句与英文倒计时走本地 TTS 优先级队列
+    r = client.get("/api/tts/say", params={"text": "3", "voice": "en_lessac", "priority": -2})
     assert r.status_code == 200
     data = r.json()
-    assert data["ok"] is True and data["audio_url"] == "/api/audio/fake.wav" and data["text"] == "三"
+    assert data["ok"] is True and data["audio_url"] == "/api/audio/fake.wav" and data["text"] == "3"
     assert seen_priorities == [-2]
     assert client.get("/api/tts/say", params={"text": "  "}).status_code == 400
 

@@ -66,12 +66,13 @@ def _to_pcm16(samples: np.ndarray) -> bytes:
 
 _NON_MIC_KEYWORDS = (
     "映射器", "主声音捕获", "主声音驱动", "立体声混音", "sound mapper",
-    "primary sound capture", "stereo mix", "loopback", "what u hear",
+    "primary sound capture", "primary sound driver", "stereo mix", "loopback", "what u hear",
 )
 _VIRTUAL_MIC_KEYWORDS = (
     "virtual", "todesk", "gvaudio", "nahimic", "remote sound",
     "虚拟", "远程音频",
 )
+_UNSET = object()
 
 
 def _looks_non_mic(name: str) -> bool:
@@ -196,6 +197,96 @@ def _input_candidates(device_index: Optional[int]) -> list[int]:
     return order
 
 
+def _output_entries(devices: Any) -> list[dict[str, Any]]:
+    """整理可用输出设备：过滤声音映射器/主声音驱动等占位设备，按名称去重并标注虚拟声卡。"""
+    entries: list[dict[str, Any]] = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_output_channels") or 0) <= 0:
+            continue
+        name = str(dev.get("name") or f"设备 {idx}")
+        entries.append({
+            "index": idx,
+            "name": name,
+            "channels": int(dev.get("max_output_channels") or 0),
+            "samplerate": int(round(float(dev.get("default_samplerate") or 48000))),
+            "virtual": _looks_virtual(name),
+            "usable": not _looks_non_mic(name),
+        })
+    usable = [e for e in entries if e["usable"]] or entries
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for e in usable:
+        key = " ".join(e["name"].split()).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(e)
+    return deduped
+
+
+def _preferred_output_index(devices: Any = None) -> Optional[int]:
+    """选择实际可用的默认输出：系统默认若是 GVAUDIO / ToDesk 等虚拟声卡，优先挑物理耳机或扬声器。"""
+    if sd is None:
+        return None
+    try:
+        raw = devices if devices is not None else sd.query_devices()
+        entries = _output_entries(raw)
+        if not entries:
+            return None
+        try:
+            default_out = int(sd.default.device[1])
+        except Exception:
+            default_out = None
+        if default_out is not None:
+            for e in entries:
+                if e["index"] == default_out and not e["virtual"]:
+                    return int(default_out)
+        for e in entries:
+            if not e["virtual"]:
+                return int(e["index"])
+        if default_out is not None:
+            for e in entries:
+                if e["index"] == default_out:
+                    return int(default_out)
+        return int(entries[0]["index"])
+    except Exception:
+        return None
+
+
+def _output_candidates(device_index: Optional[int]) -> list[int]:
+    """本次播放耳语按顺序尝试的输出设备：用户所选（若有效）→ 智能默认（避开虚拟声卡）→ 其余输出设备。"""
+    if sd is None:
+        return []
+    try:
+        raw = sd.query_devices()
+    except Exception:
+        return []
+    entries = _output_entries(raw)
+    valid = {int(e["index"]) for e in entries}
+    all_outputs = [int(i) for i, d in enumerate(raw) if int(d.get("max_output_channels") or 0) > 0]
+    order: list[int] = []
+    if device_index is not None:
+        try:
+            req = int(device_index)
+        except (TypeError, ValueError):
+            req = None
+        if req is not None and req in all_outputs:
+            order.append(req)
+    preferred = _preferred_output_index(raw)
+    if preferred is not None and preferred not in order:
+        order.append(preferred)
+    for e in entries:
+        if not e["virtual"] and int(e["index"]) not in order:
+            order.append(int(e["index"]))
+    for e in entries:
+        if int(e["index"]) not in order:
+            order.append(int(e["index"]))
+    for idx in all_outputs:
+        if idx not in order:
+            order.append(idx)
+    return order
+
+
 def list_audio_devices() -> dict[str, Any]:
     """返回原生客户端可选的输入/输出设备列表。"""
     result: dict[str, Any] = {
@@ -210,45 +301,24 @@ def list_audio_devices() -> dict[str, Any]:
         return result
     try:
         devices = sd.query_devices()
-        try:
-            default_in, default_out = sd.default.device
-        except Exception:
-            default_in, default_out = None, None
-        try:
-            default_in = int(default_in) if default_in is not None else None
-        except Exception:
-            default_in = None
-        try:
-            default_out = int(default_out) if default_out is not None else None
-        except Exception:
-            default_out = None
         for e in _input_entries(devices):
             result["inputs"].append({
                 "index": int(e["index"]),
                 "name": str(e["name"]),
                 "channels": int(e["channels"]),
                 "samplerate": int(e["samplerate"]),
+                "virtual": bool(e["virtual"]),
             })
         result["default_input"] = _preferred_input_index(devices)
-        seen_out: set[str] = set()
-        for idx, dev in enumerate(devices):
-            name = str(dev.get("name") or f"设备 {idx}")
-            sr = int(round(float(dev.get("default_samplerate") or 48000)))
-            if int(dev.get("max_output_channels") or 0) > 0:
-                key = " ".join(name.split()).lower()
-                if key in seen_out:
-                    continue
-                seen_out.add(key)
-                result["outputs"].append({
-                    "index": idx,
-                    "name": name,
-                    "channels": int(dev.get("max_output_channels") or 0),
-                    "samplerate": sr,
-                })
-                if default_out is not None and int(default_out) == idx:
-                    result["default_output"] = idx
-        if result["default_output"] is None and result["outputs"]:
-            result["default_output"] = result["outputs"][0]["index"]
+        for e in _output_entries(devices):
+            result["outputs"].append({
+                "index": int(e["index"]),
+                "name": str(e["name"]),
+                "channels": int(e["channels"]),
+                "samplerate": int(e["samplerate"]),
+                "virtual": bool(e["virtual"]),
+            })
+        result["default_output"] = _preferred_output_index(devices)
     except Exception as exc:
         result["error"] = f"读取音频设备失败：{exc}"
     return result
@@ -417,16 +487,19 @@ class SoundPlayer(QObject):
         return self._current_id
 
     def set_options(self, volume: Optional[float] = None, pan: Optional[str] = None,
-                    device: Any = None) -> None:
+                    device: Any = _UNSET) -> None:
         if volume is not None:
             self.volume = max(0.0, min(1.0, float(volume)))
         if pan in ("left", "right", "both"):
             self.pan = str(pan)
-        if device is not None:
-            try:
-                self.device = int(device) if int(device) >= 0 else None
-            except (TypeError, ValueError):
+        if device is not _UNSET:
+            if device in (None, "", -1):
                 self.device = None
+            else:
+                try:
+                    self.device = int(device) if int(device) >= 0 else None
+                except (TypeError, ValueError):
+                    self.device = None
 
     def stop(self) -> None:
         with self._lock:
@@ -490,7 +563,21 @@ class SoundPlayer(QObject):
     def _run(self, token: int, sr: int, stereo: np.ndarray, item_id: str,
              stop_event: threading.Event) -> None:
         try:
-            sd.play(stereo, int(sr), device=self.device)
+            candidates = _output_candidates(self.device)
+            if not candidates:
+                candidates = [self.device]  # type: ignore[list-item]
+            last_exc: Optional[Exception] = None
+            played = False
+            for dev in candidates:
+                try:
+                    sd.play(stereo, int(sr), device=dev)
+                    played = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+            if not played:
+                raise last_exc or RuntimeError("没有可用的音频输出设备")
             if token != self._token:
                 sd.stop()
                 return

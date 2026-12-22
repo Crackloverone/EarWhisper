@@ -91,7 +91,7 @@ def test_initial_state_shape():
     assert h["type"] == "session_state"
     assert h["started"] is False
     assert h["config"]["threshold"] >= 1.0
-    assert len(h["cues"]) == 10
+    assert len(h["cues"]) == 7
     assert h["last_whisper"] is None
     assert "models" in h and "asr" in h["models"] and "llm" in h["models"]
 
@@ -317,7 +317,7 @@ def test_auto_jump_clears_old_whisper_in_state_and_whispers_new_cue(harness_fact
         align = await h.wait_type("align", timeout=2.0, where=lambda m: m.get("jump") == "skip")
         assert align is not None
         assert align["cue_index"] == 5
-        assert align["pos"] == 104
+        assert align["pos"] == script.cues[4].char_end
         await asyncio.sleep(0.15)
         state = h.of("session_state")[-1]
         assert state["last_whisper"] is None, "跳稿后旧耳语不能借状态同步复活"
@@ -496,5 +496,91 @@ def test_semantic_fallback_does_not_far_jump_on_similar_content():
             assert s.stats["semantic_jumps"] == 1
         finally:
             s.close()
+
+    run(scene())
+
+
+def test_xiaoai_recite_pause_resume_and_seek_beisong_commands():
+    """背诵模式小爱同学口令：背诵暂停 / 背诵开始 / 从第X段开始背诵 均能准确解析。"""
+    from backend.session import _parse_assistant_action, _strip_wake_prefix
+
+    cases = [
+        ("小爱同学，背诵暂停", {"action": "pause"}),
+        ("小爱同学，暂停背诵", {"action": "pause"}),
+        ("小爱同学，背诵开始", {"action": "resume"}),
+        ("小爱同学，继续背诵", {"action": "resume"}),
+        ("小爱同学，从第三段开始背诵", {"action": "seek", "query": "第三段"}),
+        ("小爱同学，从研究背景那里开始背诵", {"action": "seek", "query": "研究背景"}),
+        ("小爱同学，从头开始背诵", {"action": "restart_all"}),
+    ]
+    for utterance, expected in cases:
+        hit = _strip_wake_prefix(utterance, anywhere=True)
+        assert hit is not None, f"未识别唤醒词: {utterance}"
+        parsed = _parse_assistant_action(hit[1])
+        assert parsed == expected, f"{utterance} -> {parsed!r} != {expected!r}"
+
+
+def test_recite_pre_start_standby_accepts_xiaoai_start_and_seek(harness_factory):
+    """背诵模式未点开始背诵前，进入小爱待机后喊「小爱同学，开始背诵 / 从第二段开始背诵」应立刻开背。"""
+    script = build_script(
+        "第一段：实践是使物质世界分化为自然界与人类社会的历史前提。\n\n"
+        "第二段：自然界是人类社会形成的前提，是构成人类社会客观现实性的自然基础。\n\n"
+        "第三段：人在实践活动中创造了人类社会。",
+        title="马原背诵",
+        scene="自定义",
+    )
+
+    async def scene():
+        # 场景 1：未开讲待机中直接说「小爱同学，开始背诵」
+        h1 = harness_factory(config={"scene_mode": "recite"}, script=script)
+        await h1.session.enter_standby({"scene_mode": "recite"})
+        assert h1.session.started is False
+        assert h1.session.voice_standby is True
+        await h1.session.sim_text("小爱同学，开始背诵")
+        assert h1.session.started is True
+        assert h1.session.paused is False
+        assert h1.session.voice_standby is False
+        h1.session.close()
+
+        # 场景 2：未开讲待机中直接说「小爱同学，从第二段开始背诵」
+        h2 = harness_factory(config={"scene_mode": "recite"}, script=script)
+        await h2.session.enter_standby({"scene_mode": "recite"})
+        await h2.session.sim_text("小爱同学，从第二段开始背诵")
+        assert h2.session.started is True
+        assert script.cue_index_at(h2.session.aligner.pos) == 1
+        h2.session.close()
+
+    run(scene())
+
+
+def test_stop_with_reset_cleans_session_for_scene_switch(harness_factory):
+    async def scene():
+        h = harness_factory(config={"scene_mode": "speech", "threshold": 2.0})
+        s = h.session
+        script = sample_script()
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        assert s.started is True and s.aligner.pos > 0
+        await s.stop(reset=True)
+        assert s.started is False
+        assert s.finished is False
+        assert s.paused is False
+        assert s.voice_standby is False
+        assert s.aligner.pos == 0
+        assert s.stats["asr_chars"] == 0
+        assert s.stats["whisper_count"] == 0
+        last_state = h.of("session_state")[-1]
+        assert last_state["started"] is False and last_state["finished"] is False
+
+        # 演讲中途点击暂停后再切场景（stop(reset=True)）也要彻底复位从头开始，且背诵仍保留 require_script_match=True
+        await s.start()
+        await s.sim_text(cue_norm(script, 0))
+        await s.pause()
+        assert s.started is True and s.paused is True
+        await s.stop(reset=True)
+        await s.set_config({"scene_mode": "recite"})
+        assert s.started is False and s.finished is False and s.paused is False
+        assert s.aligner.pos == 0
+        assert s.config["threshold"] == 2.0
 
     run(scene())

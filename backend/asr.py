@@ -75,6 +75,13 @@ def _tokenize_ascii_word(word: str, plain_ascii: set[str]) -> Optional[list[str]
     return res
 
 
+_WAKE_HOTWORD_BOOST: dict[str, float] = {
+    "小爱同学": 2.6,
+    "爱同学": 2.2,
+    "小艾同学": 2.2,
+}
+
+
 def encode_hotwords(phrases: list[str], tokens_path: str, max_phrases: int = 48) -> str:
     """把原词表编码为 sherpa-onnx create_stream(hotwords=...) 字符串。"""
     all_tokens, plain_ascii = _load_token_vocab(tokens_path)
@@ -113,7 +120,11 @@ def encode_hotwords(phrases: list[str], tokens_path: str, max_phrases: int = 48)
         if not ok or not pieces or len(pieces) > 18:
             continue
         used.add(term.lower())
-        out.append(" ".join(pieces))
+        entry = " ".join(pieces)
+        boost = _WAKE_HOTWORD_BOOST.get(term)
+        if boost is not None:
+            entry = f"{entry} :{boost:.1f}"
+        out.append(entry)
         if len(out) >= max_phrases:
             break
     return " / ".join(out)

@@ -63,8 +63,13 @@ export default function TranscriptWorkbench({ initialSessionId = '', onClose, on
   const refreshSessions = useCallback(async () => {
     try {
       const r = await api.defenseSessions()
-      setSessions(r.sessions || [])
-    } catch (e) { setError(e.message || '会话列表加载失败') }
+      const list = r.sessions || []
+      setSessions(list)
+      return list
+    } catch (e) {
+      setError(e.message || '会话列表加载失败')
+      return []
+    }
   }, [])
 
   const loadTranscript = useCallback(async (sid, rid = '') => {
@@ -87,11 +92,19 @@ export default function TranscriptWorkbench({ initialSessionId = '', onClose, on
   }, [])
 
   useEffect(() => {
-    refreshSessions()
+    let alive = true
+    refreshSessions().then((list) => {
+      if (alive && !initialSessionId && list.length > 0) {
+        const firstId = list[0].session_id
+        setSessionId(firstId)
+        loadTranscript(firstId)
+      }
+    })
     refreshTerms()
     api.offlineCapability().then(setCap).catch(() => setCap({ available: false, message: '能力状态查询失败' }))
     api.correctionStatus().then(setCorrectionStatus).catch(() => setCorrectionStatus(null))
     if (initialSessionId) loadTranscript(initialSessionId)
+    return () => { alive = false }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 进行中的任务轮询

@@ -266,6 +266,7 @@ class ScriptAligner:
         self._lang = getattr(script, "language", "zh") or "zh"
         self._strict_far = self._lang != "zh"
         self._word_strict = self._lang == "en"
+        self.recite_strict: bool = False
         self.pos: int = 0
         self.pending_target: Optional[int] = None
         self.pending_streak: int = 0
@@ -438,6 +439,10 @@ class ScriptAligner:
             "new_matches": new_matches,
         }
 
+    def set_recite_strict(self, enabled: bool) -> None:
+        """背诵模式启用顺序严格跟读：禁止跨多句自动远跳，仅允许当前句与紧邻下一句顺读；跨段跳转由手动点击或小爱指令触发。"""
+        self.recite_strict = bool(enabled)
+
     # ---------- 手动控制 ----------
     def reset(self, pos: int = 0) -> AlignResult:
         self.pos = self._clamp(pos)
@@ -489,29 +494,36 @@ class ScriptAligner:
         ci = max(0, min(len(cues) - 1, self.script.cue_index_at(self.pos) + delta))
         return self.seek_cue(ci)
 
+    def _expand_transcript(self, transcript: str) -> str:
+        """保留词边界的口播展开文本，供英文词级音素兜底按词切分。"""
+        if self._lang == "en":
+            return expand_english_spoken(transcript or "")
+        if self._lang == "mixed":
+            return expand_english_segments(transcript or "")
+        return transcript or ""
+
     def _normalize_transcript(self, transcript: str) -> str:
         """与稿本使用同一套口播词规范化；英文数字/符号（$500、20%、C++）才能和 ASR 对上。"""
-        if self._lang == "en":
-            return normalize_text(expand_english_spoken(transcript or ""))
-        if self._lang == "mixed":
-            return normalize_text(expand_english_segments(transcript or ""))
-        return normalize_text(transcript)
+        return normalize_text(self._expand_transcript(transcript))
 
-    def _local_duplicate_of_far(self, pos: int, matched_script: str, far_start: int) -> bool:
-        """判断远处候选匹配到的稿子片段，是否在当前位置附近也有相近副本。"""
+    def _local_duplicate_of_far(self, pos: int, matched_script: str, far_start: int,
+                                cur_start: Optional[int] = None) -> bool:
+        """判断远处候选匹配到的稿子片段，是否在当前句或当前位置紧邻前文/后文中已有相同或相近副本。"""
         norm = self.script.norm
         snippet = matched_script or ""
-        if len(snippet) < 6:
+        cjk_count = sum(1 for ch in snippet if "\u4e00" <= ch <= "\u9fff")
+        min_len = 4 if cjk_count >= 3 else 6
+        if len(snippet) < min_len:
             return False
+        local_lo = max(0, cur_start if cur_start is not None else pos)
         local_hi = min(len(norm), max(0, far_start), pos + 180)
-        if local_hi <= pos:
+        if local_hi <= local_lo:
             return False
-        local = norm[pos:local_hi]
-        if len(local) < 6:
+        local = norm[local_lo:local_hi]
+        if len(local) < min_len:
             return False
         if snippet in local:
             return True
-        cjk_count = sum(1 for ch in snippet if "\u4e00" <= ch <= "\u9fff")
         english_like = self._word_strict or (self._lang == "mixed" and cjk_count <= max(1, len(snippet) // 8))
         if english_like:
             # 英文不能按 2 元字母组判断“相似段落”：任意两段英文都会共享大量 th/in/er/on
@@ -561,7 +573,8 @@ class ScriptAligner:
         if total == 0 or not script.cues:
             return self.reset(0)
 
-        T_full = self._normalize_transcript(transcript)
+        T_expanded = self._expand_transcript(transcript)
+        T_full = normalize_text(T_expanded)
         if len(T_full) < 2:
             return self._no_change()
 
@@ -571,17 +584,24 @@ class ScriptAligner:
         cur = script.cues[cur_idx]
         finished = pos >= total
 
-        # 搜索窗口：当前位置附近 + 全文关键词锚点区域（支持跨大段跳稿）
+        # 搜索窗口：
+        # - 背诵模式（recite_strict）：只看当前句与紧邻下一句，禁止全文锚点远跳，避免前后重复词句导致跳段；
+        # - 演讲/答辩模式：当前位置附近 + 全文关键词锚点区域（支持跨大段跳稿）。
         win_start = min(max(0, pos - LOCAL_LOOKBACK), cur.char_start)
-        win_end = min(total, max(pos + LOCAL_LOOKAHEAD, cur.char_end + 120))
+        if self.recite_strict:
+            next_cue = script.cues[min(cur_idx + 1, len(script.cues) - 1)]
+            win_end = min(total, max(pos + 64, next_cue.char_end + 16), pos + 140)
+        else:
+            win_end = min(total, max(pos + LOCAL_LOOKAHEAD, cur.char_end + 120))
         if finished:
             win_start = max(0, win_end - 380)
         windows: list[tuple[int, int]] = []
         if win_end > win_start:
             windows.append((win_start, win_end))
-        for lo, hi in self._anchor_windows(T, pos, win_start, win_end):
-            if hi > lo and not any(lo >= a and hi <= b for a, b in windows):
-                windows.append((lo, hi))
+        if not self.recite_strict:
+            for lo, hi in self._anchor_windows(T, pos, win_start, win_end):
+                if hi > lo and not any(lo >= a and hi <= b for a, b in windows):
+                    windows.append((lo, hi))
 
         # 选取若干尾缀长度（短尾缀反应快，长尾缀更稳）
         lens = {4, 7, 10, 14, 18, 23, 28, 36}
@@ -650,6 +670,11 @@ class ScriptAligner:
 
                 if ahead <= 0:
                     continue
+
+                if is_jump and self.recite_strict:
+                    # 背诵模式不允许自动跳过整句/跨大段：最多允许顺读到紧邻下一句，且不能跳过长段内容
+                    if script.cue_index_at(new_pos) > cur_idx + 1 or ahead > 80:
+                        continue
 
                 if is_jump and self.recent_echo_ratio(res.get("aligned_script", ""), pos) >= 0.62:
                     # 稿子后文有同词/同句时，讲者重复刚说过的话不能当成“跳到后文”的证据。
@@ -732,142 +757,153 @@ class ScriptAligner:
                     res["adj"] = score + 10 + int(density * 8)
                     candidates.append(res)
 
+        chosen: Optional[dict] = None
         if not candidates:
             self.pending_target = None
             self.pending_streak = 0
-            return self._no_change()
+            self.pending_signature = ""
+            self.pending_full_len = 0
+            fb = self._phonetic_fallback(T_expanded, self.pos)
+            if fb is None:
+                return self._no_change()
+            chosen = fb
+        else:
+            # 不再无条件让“局部自然前进”压过远处强匹配：按对齐证据（得分/匹配率）统一比较。
+            # 只有强跳候选明显优于局部候选时才跳，避免被当前段落的偶发碰字拖住。
+            natural = [c for c in candidates if c["kind"] in ("forward", "restart")]
+            jumps = [c for c in candidates if c["kind"] == "jump"]
+            natural.sort(key=lambda c: (c["adj"], c["matches"], c["score"]), reverse=True)
+            jumps.sort(key=lambda c: (c["adj"], c["matches"], c["score"]), reverse=True)
 
-        # 不再无条件让“局部自然前进”压过远处强匹配：按对齐证据（得分/匹配率）统一比较。
-        # 只有强跳候选明显优于局部候选时才跳，避免被当前段落的偶发碰字拖住。
-        natural = [c for c in candidates if c["kind"] in ("forward", "restart")]
-        jumps = [c for c in candidates if c["kind"] == "jump"]
-        natural.sort(key=lambda c: (c["adj"], c["matches"], c["score"]), reverse=True)
-        jumps.sort(key=lambda c: (c["adj"], c["matches"], c["score"]), reverse=True)
-
-        chosen: Optional[dict] = None
-        pending_jump = False
-        top_nat = natural[0] if natural else None
-        top_jump = jumps[0] if jumps else None
-        top_fwd = next((c for c in natural if c["kind"] == "forward"), None)
-        take_jump = False
-        far_jump = False
-        if top_jump is not None:
-            far_jump = (
-                top_jump["new_pos"] - pos > 160
-                or script.cue_index_at(top_jump["new_pos"]) > cur_idx + 4
-            )
-            if far_jump:
-                # 稿子里存在前后相似/重复段落时，远处候选可能只因“说法像”而得分更高。
-                # 中文稿：需要证据足够长（≥8 匹配字）、匹配率与密度够高且本地无自然候选；
-                # 英文/双语稿更严格：数字/句子相似度高，必须连续读到较长且唯一的片段，
-                # 并且本地仍能自然对上、或远处片段在当前位置附近有相似副本时绝不自动远跳。
-                if self._strict_far:
-                    min_matches = 24 if self._lang == "en" else 12
-                    min_fuzzy = 0.78 if self._lang == "en" else 0.72
-                    min_density = 0.62 if self._lang == "en" else 0.58
-                    far_ok = (
-                        top_jump["matches"] >= min_matches
-                        and top_jump["fuzzy"] >= min_fuzzy
-                        and top_jump.get("density", 0.0) >= min_density
-                    )
-                    # 本地自然前进仍能对上当前句/下一句时，优先相信本地进度。
-                    # 英文必须要求足够强的整词级连续匹配，不能靠零散字母碰字挡住真正的远跳。
-                    if far_ok and top_fwd is not None:
-                        if self._word_strict:
-                            local_strong = (
-                                top_fwd["matches"] >= EN_FWD_MIN_MATCHES
-                                and top_fwd["fuzzy"] >= EN_FWD_MIN_FUZZY
-                                and top_fwd.get("density", 0.0) >= EN_FWD_MIN_DENSITY
-                                and top_fwd.get("new_matches", 0) >= EN_FWD_MIN_NEW_MATCHES
-                            )
-                        else:
-                            local_strong = top_fwd["matches"] >= 3 and top_fwd["fuzzy"] >= 0.40
-                        if local_strong:
-                            far_ok = False
-                    if far_ok and self._local_duplicate_of_far(pos, top_jump.get("aligned_script", ""), top_jump.get("start", total)):
-                        far_ok = False
-                else:
-                    far_ok = (
-                        top_jump["matches"] >= 8
-                        and top_jump["fuzzy"] >= 0.66
-                        and top_jump.get("density", 0.0) >= 0.55
-                    )
-                if not far_ok:
+            pending_jump = False
+            top_nat = natural[0] if natural else None
+            top_jump = jumps[0] if jumps else None
+            top_fwd = next((c for c in natural if c["kind"] == "forward"), None)
+            take_jump = False
+            far_jump = False
+            if top_jump is not None:
+                jump_cue = script.cue_index_at(top_jump["new_pos"])
+                far_jump = (
+                    top_jump["new_pos"] - pos > 160
+                    or jump_cue > cur_idx + 4
+                )
+                dup_local = jump_cue > cur_idx and self._local_duplicate_of_far(
+                    pos, top_jump.get("aligned_script", ""), top_jump.get("start", total), cur_start=cur.char_start
+                )
+                if dup_local:
                     take_jump = False
-                elif top_fwd is not None and top_fwd["fuzzy"] >= 0.56 and top_fwd["matches"] >= 4:
-                    take_jump = (
-                        top_jump["fuzzy"] >= 0.88
-                        and top_jump["score"] >= top_fwd["score"] + 60
-                        and top_fwd["fuzzy"] <= 0.68
-                    )
+                elif far_jump:
+                    # 稿子里存在前后相似/重复段落时，远处候选可能只因“说法像”而得分更高。
+                    # 中文稿：需要证据足够长（≥8 匹配字）、匹配率与密度够高且本地无自然候选；
+                    # 英文/双语稿更严格：数字/句子相似度高，必须连续读到较长且唯一的片段，
+                    # 并且本地仍能自然对上、或远处片段在当前位置附近有相似副本时绝不自动远跳。
+                    if self._strict_far:
+                        min_matches = 24 if self._lang == "en" else 12
+                        min_fuzzy = 0.78 if self._lang == "en" else 0.72
+                        min_density = 0.62 if self._lang == "en" else 0.58
+                        far_ok = (
+                            top_jump["matches"] >= min_matches
+                            and top_jump["fuzzy"] >= min_fuzzy
+                            and top_jump.get("density", 0.0) >= min_density
+                        )
+                        # 本地自然前进仍能对上当前句/下一句时，优先相信本地进度。
+                        # 英文必须要求足够强的整词级连续匹配，不能靠零散字母碰字挡住真正的远跳。
+                        if far_ok and top_fwd is not None:
+                            if self._word_strict:
+                                local_strong = (
+                                    top_fwd["matches"] >= EN_FWD_MIN_MATCHES
+                                    and top_fwd["fuzzy"] >= EN_FWD_MIN_FUZZY
+                                    and top_fwd.get("density", 0.0) >= EN_FWD_MIN_DENSITY
+                                    and top_fwd.get("new_matches", 0) >= EN_FWD_MIN_NEW_MATCHES
+                                )
+                            else:
+                                local_strong = top_fwd["matches"] >= 3 and top_fwd["fuzzy"] >= 0.40
+                            if local_strong:
+                                far_ok = False
+                        if far_ok and self._local_duplicate_of_far(pos, top_jump.get("aligned_script", ""), top_jump.get("start", total)):
+                            far_ok = False
+                    else:
+                        far_ok = (
+                            top_jump["matches"] >= 8
+                            and top_jump["fuzzy"] >= 0.66
+                            and top_jump.get("density", 0.0) >= 0.55
+                        )
+                    if not far_ok:
+                        take_jump = False
+                    elif top_fwd is not None and top_fwd["fuzzy"] >= 0.56 and top_fwd["matches"] >= 4:
+                        take_jump = (
+                            top_jump["fuzzy"] >= 0.88
+                            and top_jump["score"] >= top_fwd["score"] + 60
+                            and top_fwd["fuzzy"] <= 0.68
+                        )
+                    elif top_nat is None:
+                        take_jump = True
+                    else:
+                        compare = top_fwd or top_nat
+                        take_jump = (
+                            top_jump["fuzzy"] >= compare["fuzzy"] + 0.08
+                            and top_jump["adj"] > compare["adj"] + 12
+                        )
                 elif top_nat is None:
                     take_jump = True
-                else:
-                    compare = top_fwd or top_nat
-                    take_jump = (
-                        top_jump["fuzzy"] >= compare["fuzzy"] + 0.08
-                        and top_jump["adj"] > compare["adj"] + 12
-                    )
-            elif top_nat is None:
-                take_jump = True
-            elif top_jump["adj"] > top_nat["adj"] + 8:
-                take_jump = True
-        if take_jump:
-            # 英文/双语稿的远距离跳转：即使单次证据很强，也至少两次“包含新语音内容”的
-            # 连续更新都指向同一目标才确认；同一段 partial 重复刷屏不算第二次证据，
-            # 避免读到相似句时一眨眼就把中间整段默认成已读。
-            need_confirm = far_jump and self._strict_far
-            if top_jump.get("instant") and not need_confirm:
-                chosen = top_jump
-            else:
-                target = top_jump["new_pos"]
-                same_target = self.pending_target is not None and abs(target - self.pending_target) <= 20
-                if self._strict_far:
-                    sig = T_full[-40:]
-                    same_sig = sig == self.pending_signature
-                    grew = len(T_full) > self.pending_full_len + 8
-                    overlaps = bool(self.pending_signature and self.pending_signature[-16:] in sig)
-                    continued = bool(
-                        same_target
-                        and self.pending_signature
-                        and not same_sig
-                        and len(T_full) >= min(self.pending_full_len, 260)
-                        and (overlaps or grew)
-                    )
-                    if same_target and continued:
-                        self.pending_streak += 1
-                        self.pending_signature = sig
-                        self.pending_full_len = len(T_full)
-                    elif not same_target:
-                        self.pending_target = target
-                        self.pending_streak = 1
-                        self.pending_signature = sig
-                        self.pending_full_len = len(T_full)
-                    # 同一目标但内容没有继续增长：保持原状态等待下一次新语音，不加确认计数
-                else:
-                    if same_target:
-                        self.pending_streak += 1
-                    else:
-                        self.pending_target = target
-                        self.pending_streak = 1
-                if self.pending_streak >= 2:
+                elif top_jump["adj"] > top_nat["adj"] + 8:
+                    take_jump = True
+            if take_jump:
+                # 英文/双语稿的远距离跳转：即使单次证据很强，也至少两次“包含新语音内容”的
+                # 连续更新都指向同一目标才确认；同一段 partial 重复刷屏不算第二次证据，
+                # 避免读到相似句时一眨眼就把中间整段默认成已读。
+                need_confirm = far_jump and self._strict_far
+                if top_jump.get("instant") and not need_confirm:
                     chosen = top_jump
                 else:
-                    pending_jump = True
-                    self.pending_target = target
-                    return self._no_change(pending_jump=True, target=target)
-        else:
-            chosen = top_nat
+                    target = top_jump["new_pos"]
+                    same_target = self.pending_target is not None and abs(target - self.pending_target) <= 20
+                    if self._strict_far:
+                        sig = T_full[-40:]
+                        same_sig = sig == self.pending_signature
+                        grew = len(T_full) > self.pending_full_len + 8
+                        overlaps = bool(self.pending_signature and self.pending_signature[-16:] in sig)
+                        continued = bool(
+                            same_target
+                            and self.pending_signature
+                            and not same_sig
+                            and len(T_full) >= min(self.pending_full_len, 260)
+                            and (overlaps or grew)
+                        )
+                        if same_target and continued:
+                            self.pending_streak += 1
+                            self.pending_signature = sig
+                            self.pending_full_len = len(T_full)
+                        elif not same_target:
+                            self.pending_target = target
+                            self.pending_streak = 1
+                            self.pending_signature = sig
+                            self.pending_full_len = len(T_full)
+                        # 同一目标但内容没有继续增长：保持原状态等待下一次新语音，不加确认计数
+                    else:
+                        if same_target:
+                            self.pending_streak += 1
+                        else:
+                            self.pending_target = target
+                            self.pending_streak = 1
+                    if self.pending_streak >= 2:
+                        chosen = top_jump
+                    else:
+                        pending_jump = True
+                        self.pending_target = target
+                        return self._no_change(pending_jump=True, target=target)
+            else:
+                chosen = top_nat
 
-        self.pending_target = None
-        self.pending_streak = 0
-        self.pending_signature = ""
-        self.pending_full_len = 0
-        if chosen is None:
-            # 英文/双语稿：字面/锚点都没找到推进时，用词级音素相似做保守的局部兜底
-            fb = self._phonetic_fallback(T_full, self.pos)
-            if fb is not None:
-                chosen = fb
+            self.pending_target = None
+            self.pending_streak = 0
+            self.pending_signature = ""
+            self.pending_full_len = 0
+            if chosen is None:
+                # 英文/双语稿：字面/锚点都没找到推进时，用词级音素相似做保守的局部兜底
+                fb = self._phonetic_fallback(T_expanded, self.pos)
+                if fb is not None:
+                    chosen = fb
         if chosen is None:
             return self._no_change()
 

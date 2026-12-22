@@ -82,25 +82,39 @@ export class AudioCapture {
       }
     }
     const all = await navigator.mediaDevices.enumerateDevices()
-    const inputs = all
-      .filter((d) => d.kind === 'audioinput')
+    const rawInputs = all.filter((d) => d.kind === 'audioinput')
+    const rawOutputs = all.filter((d) => d.kind === 'audiooutput')
+    const seenIn = new Set()
+    const inputs = rawInputs
+      .filter((d) => {
+        if (!d.deviceId || d.deviceId === 'default') return false
+        if (seenIn.has(d.deviceId)) return false
+        seenIn.add(d.deviceId)
+        return true
+      })
       .map((d, idx) => ({
         deviceId: d.deviceId,
-        label: d.label || (d.deviceId === 'default' ? '系统默认麦克风' : `麦克风 ${idx + 1}`),
+        label: d.label || `本地麦克风 ${idx + 1}`,
         hasLabel: !!d.label,
       }))
-    const outputs = all
-      .filter((d) => d.kind === 'audiooutput')
+    const seenOut = new Set()
+    const outputs = rawOutputs
+      .filter((d) => {
+        if (!d.deviceId || d.deviceId === 'default') return false
+        if (seenOut.has(d.deviceId)) return false
+        seenOut.add(d.deviceId)
+        return true
+      })
       .map((d, idx) => ({
         deviceId: d.deviceId,
-        label: d.label || (d.deviceId === 'default' ? '系统默认耳机/扬声器' : `输出设备 ${idx + 1}`),
+        label: d.label || `本地输出设备 ${idx + 1}`,
         hasLabel: !!d.label,
       }))
     const canSetSinkId =
       typeof HTMLMediaElement !== 'undefined' &&
       (typeof HTMLMediaElement.prototype.setSinkId === 'function' ||
         (typeof AudioContext !== 'undefined' && typeof AudioContext.prototype.setSinkId === 'function'))
-    const hasLabels = inputs.some((d) => d.hasLabel) || outputs.some((d) => d.hasLabel)
+    const hasLabels = rawInputs.some((d) => !!d.label) || rawOutputs.some((d) => !!d.label)
     return { inputs, outputs, canSetSinkId, hasLabels }
   }
 

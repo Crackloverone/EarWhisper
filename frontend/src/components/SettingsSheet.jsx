@@ -28,7 +28,7 @@ const PANS = [
 
 const HINT_MODE_LIST = [
   { id: 'resume_stop', label: '随讲停止', short: '随讲停止', desc: '随讲停止：重新开口后立刻停止当前提示（当前方案）', slider: null },
-  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '固定提示字数：你已经重新开口，也会把这一小段读完', sliderTitle: '固定提示字数', sliderHint: '每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词。字数可拖动滑块或直接输入（1–60）。即使你重新开口，也会先把这一段读完再停。' },
+  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '固定提示字数：你已经重新开口，也会把这一小段读完', slider: true, sliderTitle: '固定提示字数', sliderHint: '每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词。字数可拖动滑块或直接输入（1–60）。即使你重新开口，也会先把这一段读完再停。' },
 ]
 const HINT_MODE_IDS = HINT_MODE_LIST.map((m) => m.id)
 
@@ -52,7 +52,7 @@ function Switch({ checked, onChange, disabled }) {
 }
 
 export default function SettingsSheet({
-  config, updateConfig, uiPrefs, updateUiPrefs, health, speakerState,
+  config, updateConfig, onSwitchScene, uiPrefs, updateUiPrefs, health, speakerState,
   sessionStarted, onRefreshLlm, onRefreshHealth, onResetSpeaker, onRememberSpeaker,
   perfStats, notify, onClose,
 }) {
@@ -216,9 +216,12 @@ export default function SettingsSheet({
   const threshold = Number(config.threshold) || 2
   const sceneMode = ['speech', 'defense', 'recite'].includes(config.scene_mode) ? config.scene_mode : 'speech'
   const changeSceneMode = (mode) => {
+    if (onSwitchScene) {
+      onSwitchScene(mode)
+      return
+    }
     const patch = { scene_mode: mode }
     if (mode === 'recite') {
-      if (threshold > 1.6) patch.threshold = 1.5
       if (Number(config.repeat_limit) === 2) patch.repeat_limit = 3
     }
     updateConfig(patch)
@@ -557,7 +560,7 @@ export default function SettingsSheet({
 
             <div className="sheet-device-box">
               <div className="sheet-device-head">
-                <b>麦克风与耳机路由</b>
+                <b>本地麦克风与耳机设备</b>
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost sheet-mini-btn"
@@ -565,9 +568,14 @@ export default function SettingsSheet({
                   disabled={loadingDevices}
                 >
                   {loadingDevices ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                  {devices.hasLabels ? '刷新设备' : '读取设备名'}
+                  {devices.hasLabels ? '刷新设备列表' : '授权读取本地麦克风'}
                 </button>
               </div>
+              <p className="sheet-hint" style={{ margin: '0 0 8px' }}>
+                {devices.hasLabels
+                  ? `已检测到 ${devices.inputs.length} 个本地麦克风；切换后即时生效（正在收音时自动无缝热切换），普通演讲、背诵和答辩模式共用此选择。`
+                  : '浏览器首次需点击右上角「授权读取本地麦克风」后才能列出本机全部麦克风名称并自由指定。'}
+              </p>
               <label className="sheet-select-field">
                 <span><Mic size={12} /> 收音麦克风</span>
                 <select
@@ -575,6 +583,9 @@ export default function SettingsSheet({
                   onChange={(e) => updateUiPrefs({ micDeviceId: e.target.value })}
                 >
                   <option value="">跟随系统默认麦克风</option>
+                  {uiPrefs.micDeviceId && !devices.inputs.some((d) => d.deviceId === uiPrefs.micDeviceId) ? (
+                    <option value={uiPrefs.micDeviceId}>已选麦克风（点右上角刷新查看名称）</option>
+                  ) : null}
                   {devices.inputs.map((d) => (
                     <option key={d.deviceId} value={d.deviceId}>{d.label}</option>
                   ))}
@@ -590,6 +601,9 @@ export default function SettingsSheet({
                   <option value="">
                     {devices.canSetSinkId ? '跟随系统默认输出' : '当前浏览器不支持切换输出设备'}
                   </option>
+                  {uiPrefs.outputDeviceId && !devices.outputs.some((d) => d.deviceId === uiPrefs.outputDeviceId) ? (
+                    <option value={uiPrefs.outputDeviceId}>已选输出设备（点右上角刷新查看名称）</option>
+                  ) : null}
                   {devices.outputs.map((d) => (
                     <option key={d.deviceId} value={d.deviceId}>{d.label}</option>
                   ))}

@@ -49,6 +49,7 @@ class ScriptUpdateBody(BaseModel):
     title: Optional[str] = Field(default=None, max_length=120)
     text: Optional[str] = Field(default=None, max_length=20000)
     scene: Optional[str] = Field(default=None, max_length=20)
+    cue_segments: Optional[list[str]] = Field(default=None, max_length=500)
 
 
 class PrewarmBody(BaseModel):
@@ -389,8 +390,12 @@ async def update_script(script_id: str, body: ScriptUpdateBody):
     scene = body.scene.strip() if body.scene is not None else existing.scene
     if not raw:
         raise HTTPException(status_code=400, detail="稿子内容不能为空")
-    script = build_script(raw, title=title or "未命名稿件", scene=scene or "自定义",
-                          source=existing.source, script_id=script_id)
+    try:
+        script = build_script(raw, title=title or "未命名稿件", scene=scene or "自定义",
+                              source=existing.source, script_id=script_id,
+                              cue_segments=body.cue_segments)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not script.cues:
         raise HTTPException(status_code=400, detail="没有识别到可朗读的正文")
     script.created_at = existing.created_at
@@ -446,13 +451,38 @@ async def tts_preview(voice: Optional[str] = None, speed: int = 0):
     return {"ok": True, "audio_url": app.state.tts.url_for(text, v, max(-1, min(1, int(speed)))), "text": text}
 
 
+_COUNTDOWN_ZH_DIR = Path(__file__).resolve().parent / "assets" / "countdown_zh"
+_COUNTDOWN_ZH_MAP = {
+    "零": "0", "0": "0", "一": "1", "1": "1", "二": "2", "2": "2",
+    "三": "3", "3": "3", "四": "4", "4": "4", "五": "5", "5": "5",
+    "六": "6", "6": "6", "七": "7", "7": "7", "八": "8", "8": "8",
+    "九": "9", "9": "9", "十": "10", "10": "10", "开始": "start",
+}
+_COUNTDOWN_ZH_ALLOWED = frozenset(_COUNTDOWN_ZH_MAP.values())
+
+
+@app.get("/api/countdown/zh/{name}.wav")
+async def get_countdown_zh_audio(name: str):
+    """内置标准普通话倒计时音频（0-10 与“开始”），免 VITS 单字失真且零合成延迟。"""
+    if name not in _COUNTDOWN_ZH_ALLOWED:
+        raise HTTPException(status_code=404, detail="倒计时音频不存在")
+    path = _COUNTDOWN_ZH_DIR / f"{name}.wav"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="倒计时音频未就绪")
+    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/api/tts/say")
 async def tts_say(text: str = "", voice: Optional[str] = None, speed: int = 0, priority: int = 0):
-    """通用短句合成（倒计时数字播报等），复用本地 TTS 缓存；倒计时当前拍可传低数值高优先级。"""
+    """通用短句合成（倒计时数字播报等），复用本地 TTS 缓存；中文倒计时优先走内置标准普通话音频。"""
     clean = " ".join(str(text or "").split())[:80]
     if not clean:
         raise HTTPException(status_code=400, detail="text 不能为空")
     v = voice if voice in VOICE_PROFILES else settings.default_voice
+    if v != "en_lessac" and clean in _COUNTDOWN_ZH_MAP:
+        cd_key = _COUNTDOWN_ZH_MAP[clean]
+        if (_COUNTDOWN_ZH_DIR / f"{cd_key}.wav").exists():
+            return {"ok": True, "audio_url": f"/api/countdown/zh/{cd_key}.wav", "text": clean}
     spd = max(-1, min(1, int(speed)))
     prio = max(-5, min(3, int(priority)))
     path = await app.state.tts.ensure_async(clean, v, spd, priority=prio)
@@ -882,9 +912,12 @@ async def _handle_defense_session(script, ctx: dict, data: dict, send_json) -> N
             await send_json({"type": "defense_state", "ended": False, "error": "无进行中的答辩会话"})
             return
         sess = ctx.get("session")
+        reset_sess = bool(data.get("reset"))
         if sess is not None:
             try:
-                if not getattr(sess, "finished", False) and not getattr(sess, "paused", False):
+                if reset_sess:
+                    await sess.stop(reset=True)
+                elif not getattr(sess, "finished", False) and not getattr(sess, "paused", False):
                     await sess.pause()
             except Exception:
                 pass
@@ -1007,7 +1040,12 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
                 await _handle_defense_session(script, defense_ctx, data, send_json)
                 continue
             if defense_ctx.get("active") and data.get("type") in ("start", "feed", "pause", "resume", "stop", "config"):
-                # 答辩录音期间忽略提词器实时控制，避免误启动另一套识别链路
+                # 答辩汇报阶段仍允许实时调整提词参数（如耳语触发秒数/音色/语速），但不允许通过 config 篡改 scene_mode
+                if data.get("type") == "config" and defense_ctx.get("phase") == "presentation":
+                    raw_cfg = data.get("config") if isinstance(data.get("config"), dict) else data
+                    safe_cfg = {k: v for k, v in raw_cfg.items() if k != "scene_mode"}
+                    if safe_cfg:
+                        await session.set_config(safe_cfg)
                 continue
             await _dispatch_ws_message(session, data, send_json)
     except WebSocketDisconnect:
@@ -1378,6 +1416,12 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
             session._merge_config(data["config"])
         await session.start()
         return
+    if mtype == "standby":
+        if data.get("on", True):
+            await session.enter_standby(data.get("config") if isinstance(data.get("config"), dict) else None)
+        else:
+            await session.exit_standby()
+        return
     if mtype == "pause":
         await session.pause()
         return
@@ -1385,7 +1429,7 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
         await session.resume()
         return
     if mtype == "stop":
-        await session.stop()
+        await session.stop(reset=bool(data.get("reset")))
         return
     if mtype == "config":
         await session.set_config(data.get("config") if isinstance(data.get("config"), dict) else data)

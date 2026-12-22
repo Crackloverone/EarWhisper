@@ -52,12 +52,15 @@ RECITE_FULL_UNITS = 999    # 最后一次提醒：补齐当前句剩余全文
 WAKE_WORD = "小爱同学"
 WAKE_ALIASES = (
     "小爱同学", "小艾同学", "小爱同雪", "小艾同雪",
-    "小爱童鞋", "小艾童鞋", "小哎同学", "小哎同雪", "小爱",
+    "小爱童鞋", "小艾童鞋", "小哎同学", "小哎同雪",
+    "爱同学", "艾同学", "哎同学", "菜同学", "赖同学",
+    "小爱",
 )
 # 背诵模式解码期热词：让流式模型优先正确识别唤醒词和常用指令，减少“小爱同学曾/提示意”这类截断误识
 WAKE_DECODER_TERMS = (
-    "小爱同学", "小艾同学", "开始背诵", "继续", "暂停", "提示一下", "重新开始", "下一句", "上一句",
+    "小爱同学", "爱同学", "小艾同学", "开始背诵", "背诵开始", "背诵暂停", "暂停背诵", "继续", "暂停", "提示一下", "重新开始", "下一句", "上一句",
 )
+_TONGXUE_CACHE: dict[str, bool] = {}
 _AI4_CHAR_CACHE: dict[str, bool] = {}
 _PINYIN_SEQ_CACHE: dict[str, tuple[str, ...]] = {}
 _WAKE_PREFIX_FILLERS = set("嗯啊呃额哎唉欸诶喂你好那个这那好请")
@@ -69,8 +72,12 @@ _WAKE_ARMED_WINDOW = 8.0
 _ASSISTANT_EXACT_ACTIONS: list[tuple[str, tuple[str, ...]]] = [
     ("restart_all", ("重新开始", "从头开始", "从头再来", "从头来", "重头开始", "回到开头", "从开头开始", "从现在开始")),
     ("restart_cue", ("重来", "重讲", "重说", "再来一遍", "再讲一遍", "重来一遍", "重来这句", "重讲这句", "重新讲这句")),
-    ("pause", ("暂停", "先停一下", "停一下", "停下", "停止", "停", "别说了")),
-    ("resume", ("开始背诵", "开始背", "开始讲", "开始演讲", "开始提词", "开始", "开讲", "继续", "接着讲", "继续讲", "继续提词", "接着来", "继续背")),
+    ("pause", (
+        "暂停", "背诵暂停", "暂停背诵", "暂停背", "暂停演讲", "暂停提词",
+        "停止背诵", "背诵停止", "停止背", "停止演讲", "停止提词", "结束背诵", "背诵结束",
+        "先停一下", "停一下", "停下", "停止", "停", "别说了", "别背了", "不背了",
+    )),
+    ("resume", ("开始背诵", "背诵开始", "开始背", "开始讲", "开始演讲", "开始提词", "开始", "开讲", "继续", "继续背诵", "继续背", "恢复背诵", "恢复演讲", "恢复提词", "接着讲", "继续讲", "继续提词", "接着来")),
     ("prev", ("上一句", "上一段", "前一句", "回到上一句")),
     ("skip", ("跳过", "下一句", "下一段", "下一部分", "下一个", "跳到下一段", "往后跳", "跳过这句", "跳过这段")),
     ("hint", ("提示一下", "提示", "提醒我一下", "提醒我", "再提示一遍", "再提示一下", "给点提示", "给我点提示", "帮我提示", "该说什么", "接下来是什么")),
@@ -104,7 +111,7 @@ def _parse_cn_number(text: str) -> Optional[int]:
 
 
 def _is_ai4_char(ch: str) -> bool:
-    """判断单字拼音是否满足「(声母 +) ai、第四声」，例如 爱/艾/赖/菜/蔡/太/代。"""
+    """判断单字常用读音是否满足「(声母 +) ai、第四声」，例如 爱/艾/赖/菜/蔡/太/代/在。"""
     if ch in _AI4_CHAR_CACHE:
         return _AI4_CHAR_CACHE[ch]
     ok = False
@@ -119,6 +126,22 @@ def _is_ai4_char(ch: str) -> bool:
     except Exception:
         ok = False
     _AI4_CHAR_CACHE[ch] = ok
+    return ok
+
+
+def _is_tongxue_pair(pair: str) -> bool:
+    """判断两字是否为「同学 / 同雪 / 童鞋 / 童学 / 通学」等 t óng x ué 同音组合。"""
+    if len(pair) != 2:
+        return False
+    if pair in ("同学", "同雪", "童鞋", "童学", "通学", "铜学", "同血", "彤学"):
+        return True
+    cached = _TONGXUE_CACHE.get(pair)
+    if cached is not None:
+        return cached
+    ok = _pinyin_sequence(pair) == ("tong", "xue")
+    if len(_TONGXUE_CACHE) > 1024:
+        _TONGXUE_CACHE.clear()
+    _TONGXUE_CACHE[pair] = ok
     return ok
 
 
@@ -150,28 +173,31 @@ def _is_wake_head_char(ch: str) -> bool:
 
 
 def _fuzzy_wake_at(norm: str, idx: int) -> str:
-    """匹配「小 + 任意读 (X+ai) 第四声的字 + 同学/同雪/童鞋」的误识别唤醒词。
-    兼容首字同音误识（晓/笑/肖…）、“我爱同学”这类小爱误识，以及流式 ASR 末尾截断（小爱同 / 小爱）。"""
+    """匹配唤醒词变体：
+    1) 「小/晓/笑/肖… + 任意 (X+ai) 第四声 + 同学/同雪/童鞋…」（兼容流式截断 小爱同/小爱）；
+    2) 「我爱同学」这类离线/合成音误识；
+    3) 首字被麦吞掉或误识时的 3 字「(X+ai) 第四声 + tóng xué」，如 爱同学 / 菜同学 / 赖同学 / 蔡同学 / 太同学 / 爱同雪。"""
     if idx < 0 or idx + 1 >= len(norm):
         return ""
     first = norm[idx]
     ch1 = norm[idx + 1]
     if first == "我":
         # 离线/合成音常把“小爱同学”识别成“我爱同学”；只认完整四字，避免“我爱…”误唤醒
-        if ch1 != "爱" or norm[idx + 2:idx + 4] not in ("同学", "同雪", "童鞋"):
+        if ch1 != "爱" or not _is_tongxue_pair(norm[idx + 2:idx + 4]):
             return ""
         return norm[idx:idx + 4]
-    if first != "小" and not _is_wake_head_char(first):
-            return ""
-    if not _is_ai4_char(ch1):
-        return ""
-    tail = norm[idx + 2:]
-    for suffix in ("同学", "同雪", "童鞋"):
-        if tail.startswith(suffix):
-            return norm[idx:idx + 4]
-    if tail.startswith("同"):
+    if first == "小" or _is_wake_head_char(first):
+        if _is_ai4_char(ch1):
+            tail = norm[idx + 2:]
+            if len(tail) >= 2 and _is_tongxue_pair(tail[:2]):
+                return norm[idx:idx + 4]
+            if tail.startswith("同"):
+                return norm[idx:idx + 3]
+            return norm[idx:idx + 2]
+    # 3 字兜底：蓝牙/降噪吞掉首字「小」或首字拉偏时，识别到「爱同学 / 菜同学 / 赖同学…」也立即触发
+    if idx + 3 <= len(norm) and _is_ai4_char(first) and _is_tongxue_pair(norm[idx + 1:idx + 3]):
         return norm[idx:idx + 3]
-    return norm[idx:idx + 2]
+    return ""
 
 
 def _strip_wake_prefix(text: str, anywhere: bool = False) -> Optional[tuple[str, str]]:
@@ -200,7 +226,7 @@ def _strip_wake_prefix(text: str, anywhere: bool = False) -> Optional[tuple[str,
                     raw_hits.append((pos, alias))
                 start = pos + 1
         for idx, ch in enumerate(norm):
-            if not _is_wake_head_char(ch):
+            if not (_is_wake_head_char(ch) or _is_ai4_char(ch)):
                 continue
             hit = _fuzzy_wake_at(norm, idx)
             if hit and prefix_ok(norm[:idx]):
@@ -211,20 +237,26 @@ def _strip_wake_prefix(text: str, anywhere: bool = False) -> Optional[tuple[str,
             if pos >= 0 and prefix_ok(norm[:pos]):
                 raw_hits.append((pos, alias))
         for idx in range(0, min(5, max(0, len(norm) - 2) + 1)):
-            if not _is_wake_head_char(norm[idx]):
+            ch = norm[idx]
+            if not (_is_wake_head_char(ch) or _is_ai4_char(ch)):
                 continue
             hit = _fuzzy_wake_at(norm, idx)
             if hit and prefix_ok(norm[:idx]):
                 raw_hits.append((idx, hit))
 
-    best: Optional[tuple[int, str, str]] = None
-    for pos, hit in raw_hits:
-        # 最长唤醒词优先；同长度取靠后的出现位置（通常才是刚说出的唤醒词）
-        if best is None or (len(hit), pos) >= (len(best[1]), best[0]):
-            best = (pos, hit, norm[pos + len(hit):])
-    if best is None:
+    if not raw_hits:
         return None
-    return best[1], best[2]
+    # 同一唤醒词跨度内（相同结束位置）保留最长的（如「小爱同学」优于同位置的「爱同学」）；
+    # 不同位置的多次唤醒按结束位置靠后优先（最新喊出的那次优先）
+    by_end: dict[int, tuple[int, str]] = {}
+    for pos, hit in raw_hits:
+        end = pos + len(hit)
+        prev = by_end.get(end)
+        if prev is None or len(hit) > len(prev[1]):
+            by_end[end] = (pos, hit)
+    best_end = max(by_end.keys())
+    best_pos, best_hit = by_end[best_end]
+    return best_hit, norm[best_end:]
 
 
 def _fuzzy_action_by_pinyin(core: str) -> Optional[str]:
@@ -270,8 +302,8 @@ def _parse_assistant_action(rest: str) -> Optional[dict]:
                 return {"action": action}
     # “从 XXX 开始 / 从 XXX 讲起 / 从 XXX 那里开始 / 跳到 XXX / 回到 XXX”
     patterns = (
-        r"^(?:从|由)(.+)(?:开始讲起|开始讲|开始说|开始背|开始背起|开始|讲起|说起|背起)$",
-        r"^(?:从)(.+?)(?:那里|那儿|这里|这儿)(?:开始|讲起|说起|背起)?$",
+        r"^(?:从|由)(.+?)(?:开始背诵|开始被送|开始背送|开始讲起|开始背起|开始讲|开始说|开始背|开始|讲起|说起|背起|背诵|被送)$",
+        r"^(?:从)(.+?)(?:那里|那儿|这里|这儿)(?:开始背诵|开始被送|开始背|开始讲|开始|讲起|说起|背起)?$",
         r"^(?:跳转到|跳到|转到|回到|定位到|翻到|去)(.+?)(?:那里|那儿|这里|这儿)?$",
         # 流式 ASR 有时会吞掉末尾“开始”：小爱同学，从第五段 → 直接按序号定位
         r"^(?:从|由)(第[0-9零一二两三四五六七八九十百]+个?(?:句|段|部分|节|条|页|章))$",
@@ -583,11 +615,7 @@ class CoachSession:
             self.speaker_gate.set_language(self.script_language)
         if config:
             self._merge_config(config)
-            if ("scene_mode" in (config or {}) and config.get("scene_mode") == "recite"
-                    and "threshold" not in (config or {}) and self.config["threshold"] > 1.6):
-                self.config["threshold"] = RECITE_DEFAULT_THRESHOLD
-            elif self.config.get("scene_mode") == "recite" and "threshold" not in (config or {}) and self.config["threshold"] > 1.6:
-                self.config["threshold"] = RECITE_DEFAULT_THRESHOLD
+        self.aligner.set_recite_strict(self._scene_mode() == "recite")
         self._last_lookahead_key: Optional[tuple] = None
         self._decoder_hotwords_cache: Optional[str] = None
         self._last_wake_probe: str = ""
@@ -733,16 +761,13 @@ class CoachSession:
                 pass
         if "scene_mode" in data and data["scene_mode"] in SCENE_MODES:
             cfg["scene_mode"] = data["scene_mode"]
-            # 切到背诵模式且没有同时指定阈值时，默认用更敏感的 1.5s，尽早接住忘词
-            if data["scene_mode"] == "recite" and "threshold" not in data and cfg["threshold"] > 1.6:
-                cfg["threshold"] = RECITE_DEFAULT_THRESHOLD
+            if hasattr(self, "aligner") and hasattr(self.aligner, "set_recite_strict"):
+                self.aligner.set_recite_strict(cfg["scene_mode"] == "recite")
             if data["scene_mode"] == "recite" and "repeat_limit" not in data and int(cfg.get("repeat_limit") or 0) == 2:
                 cfg["repeat_limit"] = 3
             if self.speaker_gate is not None:
-                # 背诵模式开口即自动收集声纹，无需等待稿件对齐到第 4 个字
-                self.speaker_gate.set_require_script_match(
-                    cfg["scene_mode"] != "recite" and bool(settings.speaker_require_script_match)
-                )
+                # 所有场景（含背诵）统一要求稿件对齐后再自动锁定声纹（已预录声纹档案不受影响），避免倒计时/杂音污染声纹
+                self.speaker_gate.set_require_script_match(bool(settings.speaker_require_script_match))
 
     def _scene_mode(self) -> str:
         mode = str(self.config.get("scene_mode") or "speech")
@@ -930,19 +955,20 @@ class CoachSession:
         self.whispered_in_excursion = False
         self.trigger_count = 0
         self.aligner.reset(0)
+        if hasattr(self.aligner, "set_recite_strict"):
+            self.aligner.set_recite_strict(self._scene_mode() == "recite")
         self.align_committed = ""
         if self.speaker_gate is not None:
             self.speaker_gate.set_enabled(bool(self.config.get("speaker_enabled", True)))
             self.speaker_gate.set_threshold(float(self.config.get("speaker_threshold", settings.speaker_threshold)))
             self.speaker_gate.set_language(self.script_language)
-            self.speaker_gate.set_require_script_match(
-                self._scene_mode() != "recite" and bool(settings.speaker_require_script_match)
-            )
+            self.speaker_gate.set_require_script_match(bool(settings.speaker_require_script_match))
             self.speaker_gate.reset()
         self._speaker_snapshot = self._take_speaker_snapshot()
         self._semantic_generation += 1
         self._semantic_busy = False
         self._last_lookahead_key = None
+        self._decoder_hotwords_cache = None
         self._speech_rate_ema = None
         self._last_rate_at = None
         self._reset_audio_pipeline()
@@ -981,6 +1007,7 @@ class CoachSession:
         self._cancel_pending(emit=False)
         self.partial = ""
         self.align_committed = ""
+        self._decoder_hotwords_cache = None
         self._reset_audio_pipeline(keep_pos=True)
         self._add_event(
             "pause",
@@ -1006,12 +1033,101 @@ class CoachSession:
         self.cue_whisper_count = 0
         self.whispered_in_excursion = False
         self.whisper_generation += 1
+        self._decoder_hotwords_cache = None
         self._reset_audio_pipeline(keep_pos=True)
         self._schedule_lookahead(force=True)
         self._add_event("resume_session", "继续提词", "已恢复监听")
         await self.send_state()
 
-    async def stop(self) -> None:
+    def _is_standby_listening(self) -> bool:
+        """是否处于语音待机监听（背诵暂停待机，或背诵模式开讲前等待“小爱同学，开始背诵”）。"""
+        return bool(self.voice_standby and (self.paused or not self.started or self.finished))
+
+    async def enter_standby(self, config: Optional[dict] = None) -> None:
+        """进入背诵模式语音待机：未点“开始背诵”前也监听「小爱同学」唤醒指令。"""
+        if self.closed:
+            return
+        if config:
+            self._merge_config(config)
+        if self._scene_mode() != "recite":
+            return
+        if self.started and not self.paused and not self.finished:
+            return
+        self.voice_standby = True
+        self.partial = ""
+        self._last_asr_change_at = 0.0
+        self._decoder_hotwords_cache = None
+        self._reset_audio_pipeline(keep_pos=True)
+        await self.send_state()
+
+    async def exit_standby(self) -> None:
+        """退出未开讲前的语音待机。"""
+        if self.closed:
+            return
+        if self.voice_standby and (not self.started or self.finished):
+            self.voice_standby = False
+            self.partial = ""
+            self._decoder_hotwords_cache = None
+            self._reset_audio_pipeline(keep_pos=True)
+            await self.send_state()
+
+    def _reset_stats(self) -> None:
+        cpu = self.stats.get("cpu_percent")
+        self.stats = {
+            "whisper_count": 0,
+            "resume_count": 0,
+            "asr_chars": 0,
+            "jump_count": 0,
+            "restart_count": 0,
+            "response_ms": [],
+            "lead_ms": [],
+            "resume_ms": [],
+            "total_stalled_seconds": 0.0,
+            "asr_ms": [],
+            "hotword_fixes": 0,
+            "semantic_jumps": 0,
+            "speaker_rejected": 0,
+            "align_ms": [],
+            "e2e_ms": [],
+            "play_ms": [],
+            "alt_decodes": 0,
+            "phonetic_matches": 0,
+            "speaker_borderline": 0,
+            "cpu_percent": cpu,
+        }
+
+    async def stop(self, reset: bool = False) -> None:
+        if reset:
+            was_active = bool(self.started and not self.finished)
+            self.started = False
+            self.finished = False
+            self.paused = False
+            self.voice_standby = False
+            self.holding = False
+            self.hold_started_at = None
+            self.started_at = None
+            self.ended_at = None
+            self.last_whisper = None
+            self.last_whisper_time = None
+            self.last_whisper_cue = None
+            self.cue_whisper_count = 0
+            self.whispered_in_excursion = False
+            self.trigger_count = 0
+            self.wake_armed_until = 0.0
+            self.partial = ""
+            self.align_committed = ""
+            self.heard = []
+            self._reset_stats()
+            self._cancel_pending(emit=False)
+            self.aligner.reset(0)
+            if hasattr(self.aligner, "set_recite_strict"):
+                self.aligner.set_recite_strict(self._scene_mode() == "recite")
+            self._decoder_hotwords_cache = None
+            self._reset_audio_pipeline(keep_pos=False)
+            if was_active:
+                self._add_event("finish", "切换场景 · 自动结束", "检测到切换到其他场景，已自动结束当前会话")
+            await self.send_state()
+            return
         if not self.started or self.finished:
             return
         now = self._now()
@@ -1092,6 +1208,7 @@ class CoachSession:
         self._last_rate_at = None
         self.partial = ""
         self.align_committed = ""
+        self._decoder_hotwords_cache = None
         self._reset_audio_pipeline(keep_pos=True)
         if self.started:
             self.last_progress_at = now
@@ -1132,28 +1249,38 @@ class CoachSession:
 
     # ------------------------------------------------------------------ 音频管线
     def _decoder_hotwords(self) -> str:
-        """把稿本热词原词表编码成解码期 hotwords 字符串（会话内缓存一次）。"""
+        """把稿本热词原词表编码成解码期 hotwords 字符串（会话内缓存一次）。
+
+        - 背诵待机（未开背/暂停待机）：只注入唤醒词与语音指令热词，避免稿件正文词抢占 beam；
+        - 背诵进行中：仅保留「小爱同学」1 个唤醒词，把其余 47 个热词位全部留给稿本正文，防止短指令词拉偏识别；
+        - 演讲/答辩：全部热词位留给稿本正文。
+        """
         if self._decoder_hotwords_cache is not None:
             return self._decoder_hotwords_cache
         encoded = ""
         try:
             if getattr(settings, "asr_hotwords_decode", True) and callable(getattr(self.engine, "encode_hotwords", None)):
-                base_phrases = list(self.hotwords.decoder_terms(56)) if self.hotwords is not None else []
                 phrases: list[str] = []
                 seen: set[str] = set()
-                if self._scene_mode() == "recite":
-                    # 背诵模式给唤醒词与常用指令留出优先偏置位，降低流式 ASR 把指令吞字的概率
+                budget = 48
+                if self._is_standby_listening():
                     for term in WAKE_DECODER_TERMS:
                         if term not in seen:
                             seen.add(term)
                             phrases.append(term)
-                budget = 56
-                for term in base_phrases:
-                    if len(phrases) >= budget:
-                        break
-                    if term not in seen:
-                        seen.add(term)
-                        phrases.append(term)
+                else:
+                    base_phrases = list(self.hotwords.decoder_terms(budget)) if self.hotwords is not None else []
+                    if self._scene_mode() == "recite":
+                        for wake_term in (WAKE_WORD, "爱同学"):
+                            if wake_term not in seen:
+                                seen.add(wake_term)
+                                phrases.append(wake_term)
+                    for term in base_phrases:
+                        if len(phrases) >= budget:
+                            break
+                        if term not in seen:
+                            seen.add(term)
+                            phrases.append(term)
                 encoded = self.engine.encode_hotwords(phrases[:budget], self.asr_lang) or ""
         except Exception:
             encoded = ""
@@ -1355,7 +1482,7 @@ class CoachSession:
         gate_event = None
         similarity = None
         chunks: list[np.ndarray] = []
-        standby_listening = bool(self.paused and self.voice_standby)
+        standby_listening = self._is_standby_listening()
         if self.speaker_gate is not None and not standby_listening:
             g = self.speaker_gate.feed(samples, voiced)
             action = g.get("action")
@@ -1397,8 +1524,8 @@ class CoachSession:
         }
 
     async def feed_audio(self, pcm: bytes) -> None:
-        standby_listening = bool(self.paused and self.voice_standby)
-        if self.closed or not self.started or self.finished or (self.paused and not self.voice_standby):
+        standby_listening = self._is_standby_listening()
+        if self.closed or (not standby_listening and (not self.started or self.finished or self.paused)):
             return
         if not pcm:
             return
@@ -1627,7 +1754,9 @@ class CoachSession:
     async def _offline_refined_text(self, streaming_text: str) -> str:
         """端点离线 Paraformer 重解当前句，返回原始二次识别文本（不做稿本筛选，唤醒指令优先使用）。"""
         text = (streaming_text or "").strip()
-        if not settings.asr_second_pass or not text:
+        if not settings.asr_second_pass:
+            return ""
+        if not text and not (self._is_standby_listening() and self._utt_audio_len >= 6400):
             return ""
         info = getattr(self.engine, "info", None)
         if not (info is not None and getattr(info, "final_ready", False)):
@@ -1735,9 +1864,12 @@ class CoachSession:
         raw_text = (text or "").strip()
         alt_raw = (alt_text or "").strip()
         prev_partial = self.partial
-        if self.paused and self.voice_standby:
-            # 待机时流式仍可能吞字：端点用离线二次识别结果再查一次唤醒/指令
+        if self._is_standby_listening():
+            # 待机时流式仍可能吞字：更新 partial 与刷新时间，端点或静音超时用离线二次识别查唤醒/指令
             stream_text = raw_text or prev_partial
+            if raw_text and raw_text != prev_partial:
+                self.partial = raw_text
+                self._last_asr_change_at = now
             if endpoint:
                 refined = await self._offline_refined_text(stream_text)
                 for candidate in (refined, stream_text, alt_raw):
@@ -1798,11 +1930,12 @@ class CoachSession:
 
     async def sim_text(self, text: str, final: bool = True) -> None:
         """演示/测试用：直接注入一段“识别结果”，不经过麦克风。"""
-        if self.closed or not self.started or self.finished:
+        standby_listening = self._is_standby_listening()
+        if self.closed or (not standby_listening and (not self.started or self.finished)):
             return
-        if self.paused:
-            # 语音待机时只接受唤醒指令（例如「小爱同学，继续」），普通文本忽略
-            if not self.voice_standby:
+        if self.paused or standby_listening:
+            # 语音待机时只接受唤醒指令（例如「小爱同学，开始背诵 / 继续」），普通文本忽略
+            if not standby_listening:
                 return
             text = (text or "").strip()
             if not text:
@@ -1921,11 +2054,27 @@ class CoachSession:
         if self.paused and self.voice_standby and action in ("seek", "restart_all", "restart_cue", "skip", "prev", "hint"):
             await self.resume()
 
+        pre_start_standby = bool(self.voice_standby and (not self.started or self.finished))
+
         async def _emit_command(action_name: str, ev: dict, ack: Optional[str] = None, **extra) -> None:
             now_cmd = self._now()
-            # 语音唤醒/指令执行后 1 秒保护期：期间不计算卡顿，避免指令延迟撞上耳语触发
-            if wake:
-                self.command_grace_until = max(self.command_grace_until, now_cmd + VOICE_COMMAND_GRACE)
+            # 背诵模式与小爱同学对话/执行指令后：取消旧耳语并给予足够覆盖小爱播报时长的静默保护期，避免小爱语音与耳返互相打架
+            if wake and action_name != "hint":
+                self._cancel_pending(emit=True)
+                self.last_whisper = None
+                self.last_whisper_time = None
+                self.last_whisper_cue = None
+                self.cue_whisper_count = 0
+                self.whispered_in_excursion = False
+                if action_name == "wake":
+                    grace_sec = max(VOICE_COMMAND_GRACE, _WAKE_ARMED_WINDOW)
+                elif ack:
+                    grace_sec = max(4.0, len(ack) / 3.5 + 2.5)
+                else:
+                    grace_sec = max(VOICE_COMMAND_GRACE, 2.5)
+                self.command_grace_until = max(self.command_grace_until, now_cmd + grace_sec)
+                self.last_progress_at = now_cmd
+                self.excursion_start = now_cmd
             payload = {
                 "type": "command",
                 "command": legacy_cmd or action_name,
@@ -1946,10 +2095,15 @@ class CoachSession:
         if action == "wake":
             self.wake_armed_until = self._now() + _WAKE_ARMED_WINDOW
             ev = self._add_event("command", f"{prefix}已唤醒", f"识别到「{text}」，等待后续指令")
-            await _emit_command("wake", ev, "我在，请说从哪里开始")
+            ack = "我在，请说开始背诵或从哪里开始" if pre_start_standby else "我在，请说从哪里开始"
+            await _emit_command("wake", ev, ack)
             return
 
         if action == "pause":
+            if pre_start_standby:
+                ev = self._add_event("command", f"{prefix}待机中", f"识别到「{text}」，当前尚未开始背诵")
+                await _emit_command("pause", ev, "还没开始背诵，说开始背诵就能开背", standby=True)
+                return
             ev = self._add_event("command", f"{prefix}暂停" if wake else "语音指令：停",
                                  f"识别到「{text}」，已暂停提醒" + ("，仍保持语音待机监听" if self._scene_mode() == "recite" else ""))
             standby = bool(wake) or self._scene_mode() == "recite"
@@ -1959,13 +2113,19 @@ class CoachSession:
             self.hold_started_at = None
             self.partial = ""
             self.align_committed = ""
-            self._cancel_pending(emit=False)
+            self._cancel_pending(emit=True)
+            self._decoder_hotwords_cache = None
             self._reset_audio_pipeline(keep_pos=True)
             await _emit_command("pause", ev, "好的，已暂停，随时叫我开始背诵" if standby else "好的，已暂停", standby=standby)
             await self.send_state()
             return
 
         if action == "resume":
+            if pre_start_standby:
+                await self.start()
+                ev = self._add_event("command", f"{prefix}开始背诵", f"识别到「{text}」，已自动开始背诵")
+                await _emit_command("resume", ev, "好的，开始背诵")
+                return
             was_paused = bool(self.paused)
             if was_paused:
                 await self.resume()
@@ -1983,6 +2143,8 @@ class CoachSession:
                                      f"没有找到「{query}」对应的内容，请换一种说法")
                 await _emit_command("seek_failed", ev, "没有找到这一句，请再说一次", query=query)
                 return
+            if pre_start_standby:
+                await self.start()
             idx = int(target["cue_index"])
             snippet = (self.script.cues[idx].text or "").strip()
             if len(snippet) > 26:
@@ -2020,7 +2182,10 @@ class CoachSession:
             return
 
         if action == "restart_all":
-            await self.restart_from_start(kind="restart_all")
+            if pre_start_standby:
+                await self.start()
+            else:
+                await self.restart_from_start(kind="restart_all")
             ev = self._add_event("command", f"{prefix}重新开始", f"识别到「{text}」，已回到第 1 句")
             await _emit_command("restart_all", ev, "好的，重新开始", cue_index=0)
             return
@@ -2138,8 +2303,13 @@ class CoachSession:
         # 语义兜底只负责“原地改口后往前后跟 1 句左右”，不做远距离瞬移：
         # 远跳必须靠字面/关键词锚点或手动跳过，避免把 20% 处与 70% 处相似的句子误判为跳稿。
         is_zh = self.script_language == "zh"
-        max_steps = 6 if is_zh else 3
-        max_chars = 240 if is_zh else 280
+        if self._scene_mode() == "recite":
+            # 背诵模式语义兜底最多只允许顺移到紧邻下一句，杜绝因后文主题相似而跨段远跳
+            max_steps = 1
+            max_chars = 120
+        else:
+            max_steps = 6 if is_zh else 3
+            max_chars = 240 if is_zh else 280
         for step in range(1, max_steps + 1):
             idx = old_cue + step
             if idx >= len(self.script.cues):
@@ -2188,6 +2358,11 @@ class CoachSession:
         prev_progress_at = self.last_progress_at
         had_pending = self.whisper_pending
         had_whisper = self.whispered_in_excursion
+        # 一旦用户开口推进正文，立即结束小爱对话保护期与等待窗口，恢复正常卡顿守护
+        if self.command_grace_until > now:
+            self.command_grace_until = 0.0
+        if self.wake_armed_until > now:
+            self.wake_armed_until = 0.0
 
         # 手动停顿期间再次开口 → 自动解除 hold
         auto_unhold = self.holding
@@ -2780,20 +2955,52 @@ class CoachSession:
         final_text = self.partial.strip()
         await self._finalize_utterance(final_text)
 
+    async def _finalize_standby_if_quiet(self, now: float) -> None:
+        """语音待机中说话停顿超过静音窗口时主动用离线 Paraformer 收句，避免苦等流式端点。
+        若已识别出完整唤醒词（小爱同学 / 爱同学 / 菜同学 / 赖同学），缩短静音等待窗口以更快应答。"""
+        if not self._is_standby_listening():
+            return
+        stream_text = self.partial.strip()
+        if self._utt_audio_len < 6400 and not stream_text:
+            return
+        bare_wake_ready = False
+        if stream_text:
+            stripped = _strip_wake_prefix(stream_text, anywhere=True)
+            if stripped and len(stripped[0]) >= 3 and not stripped[1]:
+                bare_wake_ready = True
+        vad_wait = 0.30 if bare_wake_ready else 0.55
+        asr_wait = 0.25 if bare_wake_ready else 0.45
+        if (now - self.last_vad_activity) < vad_wait:
+            return
+        if self._last_asr_change_at > 0.0 and (now - self._last_asr_change_at) < asr_wait:
+            return
+        refined = await self._offline_refined_text(stream_text)
+        for candidate in (refined, stream_text):
+            if candidate and await self._try_voice_assistant(candidate, allow_bare=True, now=now, anywhere=True):
+                self.partial = ""
+                self._reset_utt_buffers(reset_stream=True)
+                return
+        self.partial = ""
+        self._reset_utt_buffers(reset_stream=True)
+
     async def _tick(self) -> None:
         now = self._now()
-        if self.started and not self.paused and not self.finished:
+        if self._is_standby_listening():
+            await self._finalize_standby_if_quiet(now)
+        elif self.started and not self.paused and not self.finished:
             await self._finalize_if_quiet(now)
         vad_active = self._vad_active(now) if (self.started and not self.paused and not self.finished) else False
         if self.started and not self.paused and not self.finished:
-            grace_until = float(getattr(self, "command_grace_until", 0.0) or 0.0)
+            cmd_grace = float(getattr(self, "command_grace_until", 0.0) or 0.0)
+            wake_window = float(getattr(self, "wake_armed_until", 0.0) or 0.0)
+            grace_until = max(cmd_grace, wake_window)
             grace_active = now < grace_until
             if grace_until and not grace_active and self.last_progress_at < grace_until:
                 # 保护期结束：把卡顿计时起点顺延到保护期终点，再开始累计
                 self.last_progress_at = grace_until
                 self.excursion_start = max(self.excursion_start, grace_until)
             anchor_progress_t = max(self.last_progress_at, grace_until) if grace_until else self.last_progress_at
-            no_prog = max(0.0, now - anchor_progress_t)
+            no_prog = 0.0 if grace_active else max(0.0, now - anchor_progress_t)
             quiet_for = now - max(self.last_substantive_voice_at, grace_until if grace_until else -1e9)
             threshold = float(self.config["threshold"])
             can_trigger = (

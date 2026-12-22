@@ -59,10 +59,10 @@ def test_resolve_seek_target_ordinal_paragraph_and_content():
     defense = sample_script()
     assert resolve_seek_target(defense, "第二段")["cue_index"] == 2  # 段落序号 → 该段首句
     assert resolve_seek_target(defense, "第二句")["cue_index"] == 1
-    assert resolve_seek_target(defense, "第9句")["cue_index"] == 8
+    assert resolve_seek_target(defense, "第6句")["cue_index"] == 5
     assert resolve_seek_target(defense, "第1段")["cue_index"] == 0
     content = resolve_seek_target(defense, "研究背景")
-    assert content is not None and content["cue_index"] == 9 and content["method"] == "content"
+    assert content is not None and content["cue_index"] == 6 and content["method"] == "content"
     assert resolve_seek_target(defense, "深度学习")["cue_index"] == 1
     assert resolve_seek_target(defense, "完全不存在的内容") is None
 
@@ -154,7 +154,8 @@ def test_recite_scene_switch_defaults_and_state_fields(harness_factory):
 
         await s.set_config({"scene_mode": "recite"})
         assert s._scene_mode() == "recite"
-        assert s.config["threshold"] == RECITE_DEFAULT_THRESHOLD
+        # 切到背诵模式不再强制把用户阈值降到 1.5s，保持原设定（如 2.0s）
+        assert s.config["threshold"] == 2.0
         assert s.config["repeat_limit"] == 3
         state = await h.wait_type("session_state", timeout=1.0)
         assert state is not None and state["scene_mode"] == "recite"
@@ -191,8 +192,8 @@ def test_voice_assistant_restart_seek_hint_skip(harness_factory):
         # 小爱同学，从第三段开始（按段落序号定位）
         await s.sim_text("小爱同学，从第三段开始")
         cmd = await h.wait_type("command", timeout=1.5, where=lambda m: m.get("action") == "seek" and m.get("query") == "第三段")
-        assert cmd is not None and cmd["cue_index"] == 4
-        assert s.aligner.pos == script.cues[4].char_start
+        assert cmd is not None and cmd["cue_index"] == 3
+        assert s.aligner.pos == script.cues[3].char_start
         ack = await h.wait_type("assistant", timeout=1.0, where=lambda m: m.get("action") == "seek")
         assert ack is not None and "第3段" in ack["text"]
 
@@ -360,12 +361,24 @@ def test_wake_raw_check_runs_before_hotword_and_hotwords_bias_wake_terms(harness
                 captured["phrases"] = list(phrases)
                 return "hw"
 
-        h = harness_factory(config={"scene_mode": "recite", "threshold": 1.5, "repeat_limit": 1})
+        h = harness_factory(config={"scene_mode": "recite", "threshold": 2.0, "repeat_limit": 1})
         s = h.session
         s.engine = _HotwordEngine()
+        # 1) 正在背诵（非待机）：只放「小爱同学」1 个唤醒词，其余全部留给稿本热词，避免短指令词拉偏正文识别
         s._decoder_hotwords_cache = None
         encoded = s._decoder_hotwords()
-        assert encoded == "hw" and "小爱同学" in captured.get("phrases", [])
+        assert encoded == "hw" and captured.get("phrases", [])[0] == "小爱同学"
+        assert "继续" not in captured.get("phrases", [])
+        assert "暂停" not in captured.get("phrases", [])
+        # 2) 待机监听（未开背/暂停待机）：只放唤醒词与语音指令，不塞稿本正文词
+        s.voice_standby = True
+        s._decoder_hotwords_cache = None
+        encoded_standby = s._decoder_hotwords()
+        assert encoded_standby == "hw"
+        assert "小爱同学" in captured.get("phrases", [])
+        assert "开始背诵" in captured.get("phrases", [])
+        assert "继续" in captured.get("phrases", [])
+        s.voice_standby = False
         # 在 start() 前换回轻量替身，避免假引擎影响启动
         from conftest import DummyEngine
 
@@ -542,3 +555,39 @@ def test_wake_variants_trailing_particles_bare_wake_and_content_seek(harness_fac
         assert w is not None and w["text"]
 
     run(scene())
+
+
+def test_wake_ai4_tongxue_three_char_variants_and_hotword_boost(tmp_path):
+    """缺首字「小」时，爱同学 / 菜同学 / 赖同学 / 蔡同学 / 爱同雪 / 赖通学 等 ài tóng xué 也要立即触发，且正常正文不误触发。"""
+    from backend.asr import encode_hotwords
+
+    # 1) 独立唤醒（allow_bare=True）
+    for bare in ("爱同学", "菜同学", "赖同学", "蔡同学", "太同学", "艾同学", "爱同雪", "菜童鞋", "赖通学"):
+        c = detect_wake_command(bare, allow_bare=True, anywhere=True)
+        assert c is not None and c["action"] == "wake", f"failed bare wake: {bare}"
+
+    # 2) 连带指令（流式实时 anywhere=True，含实测截图里的「停止被送 / 停止背诵」与连续重试）
+    for text, expected_action in (
+        ("爱同学，开始背诵", "resume"),
+        ("菜同学暂停", "pause"),
+        ("爱同学停止背诵", "pause"),
+        ("只要一碗饭一杯水就可以了小爱同学停止被送", "pause"),
+        ("小爱同学没听清爱同学停止背诵", "pause"),
+        ("赖同学，从第三段开始", "seek"),
+        ("背了一半菜童鞋提示一下", "hint"),
+        ("嗯赖通学重新开始", "restart_all"),
+    ):
+        c = detect_wake_command(text, allow_bare=False, anywhere=True)
+        assert c is not None and c["action"] == expected_action, f"failed cmd: {text}"
+
+    # 3) 正常正文不能误触发
+    for normal in ("亲爱的同学们大家好", "各位同学请看这里", "在同学面前表现很好"):
+        assert detect_wake_command(normal, allow_bare=True, anywhere=True) is None, f"false wake: {normal}"
+
+    # 4) 解码期唤醒热词带高权 boost
+    tok = tmp_path / "tokens.txt"
+    tok.write_text("\n".join(f"{ch} {i}" for i, ch in enumerate("小爱同学正文章", 1)), encoding="utf-8")
+    encoded = encode_hotwords(["小爱同学", "爱同学", "文章"], str(tok))
+    assert "小 爱 同 学 :2.6" in encoded
+    assert "爱 同 学 :2.2" in encoded
+    assert "文 章" in encoded and "文 章 :" not in encoded

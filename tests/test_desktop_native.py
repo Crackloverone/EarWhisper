@@ -261,6 +261,47 @@ def test_window_shortcuts_include_defense_toggle(qapp, tmp_path: Path):
         window.close()
 
 
+def test_scene_switch_auto_ends_active_speech_and_defense(qapp, tmp_path: Path):
+    """在任意场景进行中切换到另一场景时，自动结束原场景并干净切入新场景。"""
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    window.mic = mock.MagicMock()
+    window.player = mock.MagicMock()
+    window.ws = mock.MagicMock()
+    window.ws.send_json.return_value = True
+    window.connected = True
+    try:
+        # 1) 演讲进行中切到背诵 -> 自动发送 stop(reset=True) 并停麦
+        window.config["scene_mode"] = "speech"
+        window.session.update({"started": True, "finished": False, "paused": False})
+        window.switch_scene()
+        assert window.config["scene_mode"] == "recite"
+        assert window.session["started"] is False
+        assert window.session["finished"] is False
+        sent = [c[0][0] for c in window.ws.send_json.call_args_list]
+        assert any(m.get("type") == "stop" and m.get("reset") is True for m in sent)
+        assert window.mic.stop.called
+
+        # 2) 答辩录制进行中切到演讲 -> 自动发送 defense_session(end, reset=True) 并停麦
+        window.ws.send_json.reset_mock()
+        window.mic.stop.reset_mock()
+        window.config["scene_mode"] = "defense"
+        window._defense_attached = True
+        window._defense_phase = "presentation"
+        window.session.update({"started": True, "finished": False, "paused": False})
+        window.switch_defense_scene()
+        assert window.config["scene_mode"] == "speech"
+        assert window._defense_attached is False
+        assert window.session["started"] is False
+        sent2 = [c[0][0] for c in window.ws.send_json.call_args_list]
+        assert any(
+            m.get("type") == "defense_session" and m.get("action") == "end" and m.get("reset") is True
+            for m in sent2
+        )
+        assert window.mic.stop.called
+    finally:
+        window.close()
+
+
 def test_defense_recording_keeps_mic_on_finish_and_media_key(qapp, tmp_path: Path):
     """答辩汇报结束进入提问/点评时不能关麦；耳机键也不能中断答辩录音。"""
     window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
@@ -378,3 +419,151 @@ def test_audio_prefers_physical_mic_over_virtual_default_and_falls_back(qapp, mo
     assert mic.start(999) is True
     assert mic.device_index == 2 and mic.used_fallback is True
     mic.stop()
+
+
+def test_audio_output_avoids_virtual_default_and_appcommand_actions(qapp, monkeypatch):
+    """默认输出指向 GVAUDIO 虚拟声卡时自动跳过并选物理输出；WM_APPCOMMAND 覆盖 PLAY/PAUSE/STOP。"""
+    from types import SimpleNamespace
+    from desktop import audio as audio_mod
+    from desktop.media_keys import (
+        APPCOMMAND_MEDIA_PAUSE,
+        APPCOMMAND_MEDIA_PLAY,
+        APPCOMMAND_MEDIA_PLAY_PAUSE,
+        APPCOMMAND_MEDIA_STOP,
+        action_for_appcommand,
+    )
+
+    assert action_for_appcommand(APPCOMMAND_MEDIA_PLAY_PAUSE) == "toggle"
+    assert action_for_appcommand(APPCOMMAND_MEDIA_PLAY) == "play"
+    assert action_for_appcommand(APPCOMMAND_MEDIA_PAUSE) == "pause"
+    assert action_for_appcommand(APPCOMMAND_MEDIA_STOP) == "pause"
+
+    raw = [
+        {"name": "Microsoft 声音映射器 - Output", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 48000.0},
+        {"name": "扬声器 (GVAUDIO)", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 48000.0},
+        {"name": "耳机 (Realtek(R) Audio)", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 48000.0},
+    ]
+
+    class _FakeSD:
+        default = SimpleNamespace(device=(0, 1))
+
+        def query_devices(self, device=None, kind=None):
+            return raw if device is None else raw[int(device)]
+
+    monkeypatch.setattr(audio_mod, "sd", _FakeSD())
+    info = audio_mod.list_audio_devices()
+    assert [e["index"] for e in info["outputs"]] == [1, 2]
+    assert info["default_output"] == 2  # 自动避开 GVAUDIO 虚拟声卡
+    assert audio_mod._output_candidates(None)[0] == 2
+
+    player = audio_mod.SoundPlayer()
+    player.set_options(device=2)
+    assert player.device == 2
+    player.set_options(device=None)
+    assert player.device is None
+
+
+def test_desktop_echo_guard_and_realtime_settings(qapp, tmp_path: Path):
+    """耳返播报及尾音期间发送静音帧避免自触发打断；设置中修改背诵遮稿/声纹/设备/模式立即生效。"""
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    window.mic = mock.MagicMock()
+    window.mic.running = False
+    window.ws = mock.MagicMock()
+    window.ws.send_json.return_value = True
+    window.connected = True
+    window.session.update({"started": True, "finished": False, "paused": False})
+    pcm = b"\x20\x10" * 320
+    try:
+        # 1) 播报期间与 300ms 尾音期内，送往 ASR 的必须是静音帧，避免把耳返识别为本人讲话
+        window.player._playing = True
+        window._on_mic_chunk(pcm)
+        sent = window.ws.send_audio.call_args[0][0]
+        assert sent == b"\x00" * len(pcm)
+
+        window.player._playing = False
+        window._on_player_finished("w1")
+        window.ws.send_audio.reset_mock()
+        window._on_mic_chunk(pcm)
+        assert window.ws.send_audio.call_args[0][0] == b"\x00" * len(pcm)
+
+        # 尾音保护期过后（或关闭 echo_guard），立即恢复真实收音
+        window._echo_guard_until = 0.0
+        window.ws.send_audio.reset_mock()
+        window._on_mic_chunk(pcm)
+        assert window.ws.send_audio.call_args[0][0] == pcm
+
+        # 2) 设置中修改 recite_veil 即使之前手动点过「显示稿件」也要实时生效
+        window.config["scene_mode"] = "recite"
+        window._veil_visible = False
+        window._veil_custom = True
+        window.ui_prefs["recite_veil"] = False
+        window._apply_ui_patch({"recite_veil": True})
+        assert window._veil_custom is False
+        assert window._veil_visible is True
+        assert window.stage_stack.currentIndex() == 1
+        assert window.veil_toggle_btn.text() == "显示稿件"
+
+        # 3) 修改 output_device 不应无故重启麦克风，且立即更新 player.device
+        window.mic.running = True
+        window.mic.stop.reset_mock()
+        window._apply_ui_patch({"output_device": 3})
+        assert window.player.device == 3
+        window.mic.stop.assert_not_called()
+
+        # 4) 修改 threshold / hint_mode / speaker_enabled 立即同步到 WS 与界面
+        window.ws.send_json.reset_mock()
+        window._apply_config_patch({"threshold": 2.4, "hint_mode": "fixed", "hint_chars": 12, "speaker_enabled": False})
+        assert window.config["threshold"] == 2.4
+        assert window.config["hint_mode"] == "fixed"
+        assert window.config["hint_chars"] == 12
+        assert window.config["speaker_enabled"] is False
+        cfg_sent = window.ws.send_json.call_args[0][0]
+        assert cfg_sent["type"] == "config"
+        assert cfg_sent["config"]["threshold"] == 2.4
+        assert cfg_sent["config"]["hint_mode"] == "fixed"
+        assert cfg_sent["config"]["speaker_enabled"] is False
+    finally:
+        window.close()
+
+
+def test_desktop_empty_default_and_independent_scene_scripts(qapp, tmp_path: Path):
+    """进入桌面端默认无稿件；演讲 / 背诵 / 答辩三个场景各自保存独立稿件，切换互不覆盖。"""
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    window.ws = mock.MagicMock()
+    window.ws.send_json.return_value = True
+    s_speech = {"id": "sc-speech", "title": "英文演讲稿", "scene": "演讲", "source": "sample", "language": "en", "total_chars": 10, "cues": [{"index": 0, "paragraph": 0, "text": "Hello world.", "norm": "helloworld", "char_start": 0, "char_end": 10}]}
+    s_recite = {"id": "sc-recite", "title": "马原背诵稿", "scene": "背诵", "source": "custom", "language": "zh", "total_chars": 8, "cues": [{"index": 0, "paragraph": 0, "text": "实践是检验真理。", "norm": "实践是检验真理", "char_start": 0, "char_end": 7}]}
+    s_defense = {"id": "sc-defense", "title": "答辩汇报稿", "scene": "答辩", "source": "sample", "language": "zh", "total_chars": 8, "cues": [{"index": 0, "paragraph": 0, "text": "各位老师好。", "norm": "各位老师好", "char_start": 0, "char_end": 5}]}
+    try:
+        # 1) 默认无稿件
+        assert window.script is None
+        window._clear_loaded_script(save_to_scene=False, disconnect_ws=False)
+        assert window.script is None
+        assert window.script_combo.currentData() == ""
+
+        # 2) 演讲模式选入 s_speech
+        window.config["scene_mode"] = "speech"
+        window._apply_loaded_script(s_speech)
+        assert window.script["id"] == "sc-speech"
+
+        # 3) 切到背诵模式：默认还是空的，再选入 s_recite
+        window._apply_config_patch({"scene_mode": "recite"})
+        assert window.script is None
+        window._apply_loaded_script(s_recite)
+        assert window.script["id"] == "sc-recite"
+
+        # 4) 切到答辩模式：默认还是空的，再选入 s_defense
+        window._apply_config_patch({"scene_mode": "defense"})
+        assert window.script is None
+        window._apply_loaded_script(s_defense)
+        assert window.script["id"] == "sc-defense"
+
+        # 5) 三个场景来回切换，各自独立恢复对应稿件
+        window._apply_config_patch({"scene_mode": "speech"})
+        assert window.script["id"] == "sc-speech"
+        window._apply_config_patch({"scene_mode": "recite"})
+        assert window.script["id"] == "sc-recite"
+        window._apply_config_patch({"scene_mode": "defense"})
+        assert window.script["id"] == "sc-defense"
+    finally:
+        window.close()

@@ -48,6 +48,7 @@ DEFAULT_UI: dict[str, Any] = {
     "demo_mode": False,
     "recite_veil": True,
     "start_countdown": 3,
+    "echo_guard": True,
     "whisper_volume": 0.85,
     "whisper_pan": "both",
     "mic_device": None,
@@ -273,6 +274,11 @@ class MainWindow(QMainWindow):
         self.samples: list[dict[str, Any]] = []
         self.scripts: list[dict[str, Any]] = []
         self.script: Optional[dict[str, Any]] = None
+        self._scene_scripts: dict[str, Optional[dict[str, Any]]] = {
+            "speech": None,
+            "recite": None,
+            "defense": None,
+        }
         self.cues: list[dict[str, Any]] = []
         self.cue_items: list[CueItem] = []
 
@@ -291,6 +297,8 @@ class MainWindow(QMainWindow):
         self._veil_custom = False
         self._requesting_mic = False
         self._auto_summary_shown = False
+        self._scene_switch_guard_until = 0.0
+        self._echo_guard_until = 0.0
         self._summary_open = False
         self._summarizing = False
         self._tasks: list[AsyncTask] = []
@@ -715,6 +723,18 @@ class MainWindow(QMainWindow):
         self.veil_toggle_btn.clicked.connect(self.toggle_veil)
         self.veil_toggle_btn.setVisible(False)
         right_row.addWidget(self.veil_toggle_btn, 0, Qt.AlignVCenter)
+
+        self.defense_workbench_btn = _button("答辩工作台 · 记录", "chip")
+        self.defense_workbench_btn.setToolTip("打开答辩工作台，查看历史答辩录音、离线转写、复盘与纪要")
+        self.defense_workbench_btn.clicked.connect(self._open_defense_workbench_records)
+        self.defense_workbench_btn.setVisible(False)
+        right_row.addWidget(self.defense_workbench_btn, 0, Qt.AlignVCenter)
+
+        self.pick_script_btn = _button("选择稿件", "soft")
+        self.pick_script_btn.setToolTip("从「我的稿本」或「系统示例稿」中为当前场景选择一篇稿件（Ctrl+O）")
+        self.pick_script_btn.clicked.connect(self._focus_script_combo)
+        self.pick_script_btn.setVisible(True)
+        right_row.addWidget(self.pick_script_btn, 0, Qt.AlignVCenter)
 
         self.progress_label = QLabel("第 1 / 1 句 · 0%")
         self.progress_label.setObjectName("StageCount")
@@ -1377,17 +1397,9 @@ class MainWindow(QMainWindow):
             self.health = dict(data.get("health") or self.health)
             self.samples = list(data.get("samples") or [])
             self.scripts = list(data.get("scripts") or [])
-            self._sync_header_scripts()
             self._refresh_health_derived()
-            candidates = [m["id"] for m in self._all_script_metas()]
-            target = self.ui_prefs.get("last_script_id") or ""
-            if target not in candidates:
-                target = candidates[0] if candidates else ""
-            if target:
-                self._select_script(target, force=True)
-            else:
-                self.show_toast("没有可用稿本，请点击「新建」创建一份讲稿。", "info")
-                self.primary_btn.setEnabled(False)
+            # 启动进入提词台默认无稿子，由用户在提词台顶部下拉框按场景分别选择「我的稿子」或「系统示例稿」
+            self._clear_loaded_script(save_to_scene=False, disconnect_ws=False)
 
         def _fail(message: str) -> None:
             self._bootstrap_tries += 1
@@ -1429,38 +1441,43 @@ class MainWindow(QMainWindow):
         return {}
 
     def _sync_header_scripts(self) -> None:
-        current_id = str((self.script or {}).get("id") or self.ui_prefs.get("last_script_id") or "")
+        current_id = str((self.script or {}).get("id") or "")
         self.script_combo.blockSignals(True)
         self.script_combo.clear()
-        samples = [m for m in self._all_script_metas() if m.get("source") == "sample"]
+        self.script_combo.addItem("— 请选择稿件（未选稿） —", "")
         customs = [m for m in self._all_script_metas() if m.get("source") != "sample"]
-        for meta in samples:
-            self.script_combo.addItem(f"示例 · {meta['title']}", meta["id"])
-        if samples and customs:
+        samples = [m for m in self._all_script_metas() if m.get("source") == "sample"]
+        if customs:
             self.script_combo.insertSeparator(self.script_combo.count())
-        for meta in customs:
-            self.script_combo.addItem(f"我的 · {meta['title']}", meta["id"])
-        if current_id:
-            idx = self.script_combo.findData(current_id)
-            if idx >= 0:
-                self.script_combo.setCurrentIndex(idx)
+            for meta in customs:
+                self.script_combo.addItem(f"我的 · {meta['title']}", meta["id"])
+        if samples:
+            self.script_combo.insertSeparator(self.script_combo.count())
+            for meta in samples:
+                self.script_combo.addItem(f"示例 · {meta['title']}", meta["id"])
+        idx = self.script_combo.findData(current_id) if current_id else 0
+        self.script_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.script_combo.blockSignals(False)
         self._update_script_buttons()
 
     def _update_script_buttons(self) -> None:
         script = self.script or {}
         active = self._session_active()
-        is_custom = bool(script.get("id")) and script.get("source") != "sample"
-        self.edit_btn.setEnabled(bool(script.get("id")) and not active)
+        has_script = bool(script.get("id"))
+        is_custom = has_script and script.get("source") != "sample"
+        self.edit_btn.setEnabled(has_script and not active)
         self.delete_btn.setEnabled(is_custom and not active)
         self.new_btn.setEnabled(not active and not self._requesting_mic)
         self.script_combo.setEnabled(not active)
+        if hasattr(self, "pick_script_btn"):
+            self.pick_script_btn.setVisible(not has_script)
 
     def _on_script_combo_changed(self, index: int) -> None:
         if index < 0:
             return
         script_id = str(self.script_combo.itemData(index) or "")
-        if not script_id or (self.script and script_id == str(self.script.get("id"))):
+        cur_id = str((self.script or {}).get("id") or "")
+        if script_id == cur_id:
             return
         if self._session_active():
             answer = QMessageBox.question(
@@ -1471,7 +1488,61 @@ class MainWindow(QMainWindow):
                 self._sync_header_scripts()
                 return
             self._abort_current_session()
+        if not script_id:
+            self._clear_loaded_script(save_to_scene=True)
+            return
         self._select_script(script_id)
+
+    def _clear_loaded_script(self, save_to_scene: bool = False, disconnect_ws: bool = True) -> None:
+        """把当前场景切回「未选稿」状态（不预载稿本，三个场景稿本相互独立）。"""
+        if self._countdown_left > 0:
+            self._cancel_countdown(silent=True)
+        self.mic.stop()
+        self._set_mic_level(0.0)
+        self.player.stop()
+        self._whisper_generation += 1
+        self._assistant_generation += 1
+        if disconnect_ws:
+            try:
+                self.ws.stop()
+            except Exception:
+                pass
+        self.connected = False
+        self._ws_script_id = ""
+        self.script = None
+        self.cues = []
+        if save_to_scene:
+            mode = self.config.get("scene_mode") or "speech"
+            self._scene_scripts[mode] = None
+        self.session = self._empty_session({})
+        self.tick = {
+            "status": "idle", "stall_seconds": 0.0, "vad": False, "elapsed_seconds": 0.0,
+            "hold_seconds": 0.0, "whisper_pending": False, "ready_for_prompt": False, "perf": {},
+        }
+        self.resume_info = None
+        self._last_assistant = None
+        self._last_cue_index = -1
+        self._current_cue_scrolled = -1
+        self._events_sig = ()
+        mode_name = {"speech": "演讲", "recite": "背诵", "defense": "答辩"}.get(self.config.get("scene_mode") or "speech", "演讲")
+        self.script_title_label.setText(f"未选择稿件（{mode_name}模式）")
+        self.top_script_title.setText("未选择稿件")
+        self.top_script_title.setToolTip("请在上方下拉框选择「我的稿本」或「系统示例稿」")
+        self.top_meta_label.setText("各场景稿件独立")
+        self.cue_summary.setText("尚未选择稿件")
+        self._set_conn_state("connected", "待选稿件")
+        self._build_cue_items()
+        self._sync_header_scripts()
+        self._apply_scene_visuals()
+        self._render_stage()
+        self._render_whisper()
+        self._render_events()
+        self._render_assistant()
+        self._render_metrics()
+        self._render_heard()
+        self._update_progress()
+        self._update_controls()
+        self._set_status_from_state()
 
     def _select_script(self, script_id: str, force: bool = False) -> None:
         if not script_id:
@@ -1501,10 +1572,13 @@ class MainWindow(QMainWindow):
 
         self._run(lambda: self.api.get_script(script_id), _ok, _fail)
 
-    def _apply_loaded_script(self, script: dict[str, Any]) -> None:
+    def _apply_loaded_script(self, script: dict[str, Any], save_to_scene: bool = True) -> None:
         self.script = dict(script or {})
         self.cues = list(self.script.get("cues") or [])
         script_id = str(self.script.get("id") or "")
+        if save_to_scene:
+            mode = self.config.get("scene_mode") or "speech"
+            self._scene_scripts[mode] = dict(self.script)
         self.ui_prefs["last_script_id"] = script_id
         self._save_settings()
         self.health["script_language"] = self.script.get("language") or "zh"
@@ -1521,6 +1595,7 @@ class MainWindow(QMainWindow):
         self._events_sig = ()
         self._ws_script_id = script_id
         self._auto_summary_shown = False
+        self._scene_switch_guard_until = 0.0
         self._whisper_generation += 1
         self._assistant_generation += 1
         self.player.stop()
@@ -1558,7 +1633,12 @@ class MainWindow(QMainWindow):
         self.cue_items = []
         language = str((self.script or {}).get("language") or "zh")
         if not self.cues:
-            self.cue_empty_label = _hint("这份稿本没有识别到可朗读的正文，请编辑稿本检查内容。", "Muted")
+            empty_msg = (
+                "当前场景尚未选择稿件。\n请在顶部下拉框选择「我的稿子」或「系统示例稿」（Ctrl+O），三个场景的稿件相互独立。"
+                if self.script is None
+                else "这份稿本没有识别到可朗读的正文，请编辑稿本检查内容。"
+            )
+            self.cue_empty_label = _hint(empty_msg, "Muted")
             self.cue_empty_label.setAlignment(Qt.AlignCenter)
             self.cue_empty_label.setWordWrap(True)
             self.cue_layout.addWidget(self.cue_empty_label)
@@ -1671,6 +1751,8 @@ class MainWindow(QMainWindow):
         if self._pending_start:
             self._pending_start = False
             QTimer.singleShot(80, self.start_session)
+        else:
+            QTimer.singleShot(120, self._sync_recite_standby)
 
     def _on_ws_disconnected(self, reason: str) -> None:
         self.connected = False
@@ -1775,6 +1857,23 @@ class MainWindow(QMainWindow):
 
     def _apply_state(self, s: dict[str, Any]) -> None:
         prev_finished = bool(self.session.get("finished"))
+        if time.monotonic() < getattr(self, "_scene_switch_guard_until", 0.0) and s.get("finished"):
+            # 刚切换场景复位后收到滞后的旧 finished 状态包时，保持新场景初始待命状态
+            s = dict(s)
+            s["started"] = False
+            s["finished"] = False
+            s["paused"] = False
+            s["voice_standby"] = False
+            s["holding"] = False
+            s["heard"] = ""
+            s["partial"] = ""
+            s["last_whisper"] = None
+            s["whisper_pending"] = False
+            s["align"] = {
+                "pos": 0, "cue_index": 0, "cue_offset": 0,
+                "cue_progress": 0.0, "overall_progress": 0.0,
+                "total_chars": int((self.script or {}).get("total_chars") or 0),
+            }
         prev_started = bool(self.session.get("started"))
         self.session["started"] = bool(s.get("started"))
         self.session["paused"] = bool(s.get("paused"))
@@ -1825,6 +1924,7 @@ class MainWindow(QMainWindow):
             self._maybe_show_summary()
         elif s.get("started") and not prev_started:
             self._auto_summary_shown = False
+        self._scene_switch_guard_until = 0.0
 
     def _apply_tick(self, msg: dict[str, Any]) -> None:
         self.tick = {
@@ -2011,6 +2111,12 @@ class MainWindow(QMainWindow):
         label = CMD_LABELS.get(action, action)
         self.assistant_last.setText(f"最近指令：{wake_prefix}{str(msg.get('text') or label)} → {label}")
         self._set_pill(self.assistant_badge, "已响应", "ok")
+        if wake and action != "hint":
+            self.player.stop()
+            self._whisper_generation += 1
+            self.resume_info = None
+            self.session["last_whisper"] = None
+            self.session["whisper_pending"] = False
         if action in ("pause", "stop"):
             standby = bool(msg.get("standby", wake or self.config.get("scene_mode") == "recite"))
             self.session["paused"] = True
@@ -2194,6 +2300,9 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(eventType, message)
 
     def primary_action(self) -> None:
+        if self.script is None:
+            self._focus_script_combo()
+            return
         s = self.session
         mode = self.config.get("scene_mode") or "speech"
         if mode == "defense" and self._defense_attached and not self._defense_dialog:
@@ -2258,6 +2367,8 @@ class MainWindow(QMainWindow):
         self._whisper_generation += 1
         self.resume_info = None
         self._auto_summary_shown = False
+        self._scene_switch_guard_until = 0.0
+        self._echo_guard_until = 0.0
         self._summary_open = False
         self._set_pill(self.status_pill, "正在开启…", "warm")
         self.primary_btn.setEnabled(False)
@@ -2312,15 +2423,20 @@ class MainWindow(QMainWindow):
         self._set_status_from_state()
 
     # ------------------------------------------------------------------ 首次开讲倒计时
+    def _countdown_voice_id(self) -> str:
+        # 中文倒计时固定使用小雅（Piper 中文），避免单字/极短双字在 MeloTTS 下失真走调
+        return "en_lessac" if str(self.config.get("voice") or "xiaoya") == "en_lessac" else "xiaoya"
+
     def _countdown_voice_text(self, n: int) -> str:
-        if str(self.config.get("voice") or "xiaoya") == "en_lessac":
+        if self._countdown_voice_id() == "en_lessac":
             return str(n)
-        return ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"][n] if 0 <= n <= 10 else str(n)
+        cn = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
+        return cn[n] if 0 <= n <= 10 else str(n)
 
     def _speak_countdown(self, text: str, gen: Optional[int] = None, seq: Optional[int] = None) -> None:
         if self._closing or not self.connected or not text:
             return
-        voice = str(self.config.get("voice") or "xiaoya")
+        voice = self._countdown_voice_id()
         speed = int(self.config.get("speed") or 0)
 
         def _work() -> Optional[bytes]:
@@ -2362,6 +2478,9 @@ class MainWindow(QMainWindow):
             self._prewarm_countdown_cues(*args)
 
     def _begin_countdown(self, seconds: int, action: Callable[[], None]) -> None:
+        if self.session.get("voice_standby") and not self.session.get("started"):
+            self.session["voice_standby"] = False
+            self.ws.send_json({"type": "standby", "on": False})
         self._countdown_total = int(seconds)
         self._countdown_left = int(seconds)
         self._countdown_action = action
@@ -2377,7 +2496,7 @@ class MainWindow(QMainWindow):
         self._update_controls()
         self._set_status_from_state()
         self._countdown_timer.start()
-        voice = str(self.config.get("voice") or "xiaoya")
+        voice = self._countdown_voice_id()
         speed = int(self.config.get("speed") or 0)
         # 先播当前数字（高优先级），140ms 后再低优先级预热其余数字
         self._speak_countdown(self._countdown_voice_text(int(seconds)), gen, seq)
@@ -2440,6 +2559,13 @@ class MainWindow(QMainWindow):
             self.stage_stack.setCurrentIndex(1 if self._veil_visible else 0)
         else:
             self.stage_stack.setCurrentIndex(0)
+
+    def _open_defense_workbench_records(self) -> None:
+        """从答辩提词台一键进入答辩工作台查看历史记录与复盘纪要。"""
+        if self._defense_recording_active():
+            self.show_toast("当前正在答辩汇报录音，请先点「结束汇报」进入答辩环节后再查看记录。", "info")
+            return
+        self._open_defense_dialog(attached=False)
 
     def _open_defense_dialog(self, attached: bool = False, initial_state: Optional[dict[str, Any]] = None) -> None:
         if self.script is None:
@@ -2648,6 +2774,8 @@ class MainWindow(QMainWindow):
         self._whisper_generation += 1
         self.resume_info = None
         self._auto_summary_shown = False
+        self._scene_switch_guard_until = 0.0
+        self._echo_guard_until = 0.0
         self._summary_open = False
         if not self.ui_prefs.get("demo_mode"):
             if not self.mic.running:
@@ -2773,18 +2901,36 @@ class MainWindow(QMainWindow):
     def _on_mic_chunk(self, pcm: bytes) -> None:
         if self._closing or not self.connected:
             return
+        echo_active = bool(
+            self.ui_prefs.get("echo_guard", True)
+            and (self.player.playing or time.monotonic() < self._echo_guard_until or self._countdown_left > 0)
+        )
         if self._defense_attached or (self._defense_dialog is not None and self._defense_dialog.is_recording):
+            # 答辩汇报阶段播耳返时同样屏蔽回声自触发；提问/点评阶段不播耳返，全量保留原音
+            if echo_active and self._defense_attached and self._defense_phase == "presentation":
+                self.ws.send_audio(b"\x00" * len(pcm))
+                return
             self.ws.send_audio(pcm)
             return
         if self.ui_prefs.get("demo_mode"):
+            return
+        if self.session.get("voice_standby") and (not self.session.get("started") or self.session.get("finished") or self.session.get("paused")):
+            self.ws.send_audio(b"\x00" * len(pcm) if echo_active else pcm)
             return
         if not self.session.get("started") or self.session.get("finished"):
             return
         if self.session.get("paused") and not self.session.get("voice_standby"):
             return
+        if echo_active:
+            # 桌面端无浏览器 AEC：耳返/小爱/倒计时播报期间发送静音帧，避免把耳返自身识别为本人讲话而刚念两字就打断
+            self.ws.send_audio(b"\x00" * len(pcm))
+            return
         self.ws.send_audio(pcm)
 
     def _on_mic_level(self, level: float) -> None:
+        if self.ui_prefs.get("echo_guard", True) and (self.player.playing or time.monotonic() < self._echo_guard_until):
+            self._set_mic_level(0.0)
+            return
         self._set_mic_level(level)
 
     def _set_mic_level(self, level: float) -> None:
@@ -2798,6 +2944,7 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def _on_player_started(self, item_id: str) -> None:
+        self._echo_guard_until = max(self._echo_guard_until, time.monotonic() + 0.35)
         w = self.session.get("last_whisper") or {}
         if item_id and w.get("id") == item_id:
             rec_id, recv_at = self._whisper_recv
@@ -2809,6 +2956,8 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def _on_player_finished(self, item_id: str) -> None:
+        # 播完后保留 300ms 尾音保护，吸收扬声器/耳机残余回声与音频输出缓冲排空
+        self._echo_guard_until = max(self._echo_guard_until, time.monotonic() + 0.30)
         self._render_whisper()
         self._update_controls()
 
@@ -2866,14 +3015,102 @@ class MainWindow(QMainWindow):
         self.show_toast("已静音耳语，按 M 恢复" if self._muted else "已恢复耳语音量", "info")
 
     # ------------------------------------------------------------------ 配置/场景/阈值
+    def _sync_recite_standby(self) -> None:
+        """背诵模式未开讲时自动开启小爱语音待机，支持直接喊「小爱同学，开始背诵」开背。"""
+        if self._closing or not self.connected or self.script is None:
+            return
+        if self._defense_attached or self._countdown_left > 0:
+            return
+        is_recite = (self.config.get("scene_mode") or "speech") == "recite"
+        is_idle = (not self.session.get("started")) or bool(self.session.get("finished"))
+        if is_recite and is_idle and not self.ui_prefs.get("demo_mode"):
+            if not self.mic.running:
+                if not self._start_mic_capture():
+                    return
+            if not self.session.get("voice_standby"):
+                self.session["voice_standby"] = True
+                self.ws.send_json({"type": "standby", "on": True, "config": self._pick_server_config()})
+                self._set_mic_hint()
+                self._set_status_from_state()
+        elif not is_recite and is_idle and self.session.get("voice_standby"):
+            self.session["voice_standby"] = False
+            self.ws.send_json({"type": "standby", "on": False})
+            if self.mic.running:
+                self.mic.stop()
+                self._set_mic_level(0.0)
+            self._set_mic_hint()
+            self._set_status_from_state()
+
+    def _auto_end_active_scene_for_switch(self, prev_scene: str) -> str:
+        """在当前场景正在进行或倒计时时切换到另一个场景，自动干净结束原场景。"""
+        ended_kind = ""
+        if self._countdown_left > 0:
+            self._cancel_countdown(silent=True)
+            ended_kind = "countdown"
+        if self._defense_recording_active():
+            self.mic.stop()
+            self._set_mic_level(0.0)
+            self.player.stop()
+            self._whisper_generation += 1
+            if self.connected:
+                self.ws.send_json({"type": "defense_session", "action": "end", "reset": True})
+            dlg = self._defense_dialog
+            self._defense_dialog = None
+            self._defense_attached = False
+            self._defense_sid = ""
+            self._defense_phase = "presentation"
+            self._defense_started_at = 0.0
+            self._defense_presenter = None
+            if dlg is not None:
+                try:
+                    dlg.reject()
+                except Exception:
+                    pass
+            self._scene_switch_guard_until = time.monotonic() + 1.5
+            fresh = self._empty_session(self.script or {})
+            fresh["speaker"] = self.session.get("speaker") or {}
+            fresh["events"] = list(self.session.get("events") or [])
+            self.session = fresh
+            self.tick = {
+                "status": "idle", "stall_seconds": 0.0, "vad": False,
+                "elapsed_seconds": 0.0, "hold_seconds": 0.0,
+                "whisper_pending": False, "ready_for_prompt": False, "perf": {},
+            }
+            self.resume_info = None
+            return "defense"
+        if self._session_active() or self.session.get("started") or self.session.get("voice_standby"):
+            was_running = self._session_active()
+            self._scene_switch_guard_until = time.monotonic() + 1.5
+            self.mic.stop()
+            self._set_mic_level(0.0)
+            self.player.stop()
+            self._whisper_generation += 1
+            if self.connected:
+                if was_running or self.session.get("started"):
+                    self.ws.send_json({"type": "stop", "reset": True})
+                elif self.session.get("voice_standby"):
+                    self.ws.send_json({"type": "standby", "on": False})
+            fresh = self._empty_session(self.script or {})
+            fresh["speaker"] = self.session.get("speaker") or {}
+            fresh["events"] = list(self.session.get("events") or [])
+            self.session = fresh
+            self.tick = {
+                "status": "idle", "stall_seconds": 0.0, "vad": False,
+                "elapsed_seconds": 0.0, "hold_seconds": 0.0,
+                "whisper_pending": False, "ready_for_prompt": False, "perf": {},
+            }
+            self.resume_info = None
+            if was_running:
+                return prev_scene or "speech"
+        return ended_kind
+
     def _apply_config_patch(self, patch: dict[str, Any]) -> None:
         if not patch:
             return
-        prev_scene = self.config.get("scene_mode")
-        if patch.get("scene_mode") == "defense" and self._session_active():
-            patch = dict(patch)
-            patch["scene_mode"] = prev_scene
-            self.show_toast("正在提词时不能切换到答辩模式，请先结束本次会话。", "info")
+        prev_scene = self.config.get("scene_mode") or "speech"
+        next_scene = patch.get("scene_mode") if patch.get("scene_mode") in SCENE_MODE_IDS else prev_scene
+        if next_scene != prev_scene:
+            self._auto_end_active_scene_for_switch(prev_scene)
         prev_voice = self.config.get("voice")
         prev_speed = self.config.get("speed")
         self.config.update(patch)
@@ -2896,17 +3133,42 @@ class MainWindow(QMainWindow):
             self.player.stop()
             self._whisper_generation += 1
         if self.config.get("scene_mode") != prev_scene:
+            self._scene_scripts[prev_scene] = self.script
+            next_mode = self.config.get("scene_mode") or "speech"
             self._veil_custom = False
             if self._countdown_left > 0:
                 self._cancel_countdown(silent=True)
-            self._apply_scene_visuals()
-            if self._session_active():
+            next_script = self._scene_scripts.get(next_mode)
+            cur_id = str((self.script or {}).get("id") or "")
+            next_id = str((next_script or {}).get("id") or "")
+            if next_script is None:
+                if self.script is not None:
+                    self._clear_loaded_script(save_to_scene=False)
+                else:
+                    mode_name = {"speech": "演讲", "recite": "背诵", "defense": "答辩"}.get(next_mode, "演讲")
+                    self.script_title_label.setText(f"未选择稿件（{mode_name}模式）")
+                    self._apply_scene_visuals()
+                    self._render_stage(scroll=True)
+            elif next_id != cur_id:
+                self._apply_loaded_script(next_script, save_to_scene=False)
+            else:
+                self._apply_scene_visuals()
+                self._sync_recite_standby()
                 self._render_stage(scroll=True)
+                self._render_heard()
+                self._update_progress()
         if self.config.get("voice") != prev_voice or self.config.get("speed") != prev_speed:
             self._render_whisper()
+            if self.script and self.script.get("id"):
+                sid = str(self.script["id"])
+                v = str(self.config.get("voice") or "xiaoya")
+                spd = int(self.config.get("speed") or 0)
+                self._run(lambda: self.api.prewarm_tts(sid, v, spd), lambda _r: None, lambda _m: None)
+        self._render_speaker_chip()
         self._refresh_health_derived()
         self._update_controls()
         self._update_dock_gauge()
+        self._render_stage_hint()
         self._render_whisper()
         self._render_metrics()
         self._set_status_from_state()
@@ -2942,26 +3204,39 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self._apply_player_options()
 
+        if "auto_whisper" in patch and not bool(self.ui_prefs.get("auto_whisper", True)):
+            self.player.stop()
+            self._whisper_generation += 1
         if "recite_veil" in patch and bool(patch.get("recite_veil")) != prev_veil:
-            if self.config.get("scene_mode") == "recite" and not self._veil_custom:
+            # 在设置中显式修改「背诵时遮住稿件」时应立即生效（覆盖之前单次临时点「显示稿件」的状态）
+            self._veil_custom = False
+            if self.config.get("scene_mode") == "recite":
                 self._veil_visible = bool(patch.get("recite_veil"))
         if "demo_mode" in patch and bool(patch.get("demo_mode")) != prev_demo:
             if patch.get("demo_mode"):
                 self.mic.stop()
                 self._set_mic_level(0.0)
-                if self._session_active():
+                if self.session.get("voice_standby"):
                     self.session["voice_standby"] = False
+                    if self.connected:
+                        self.ws.send_json({"type": "standby", "on": False})
                 self.show_toast("已切到演示模式：点「开始提词」不需要麦克风", "ok")
             else:
                 self.show_toast("已关闭演示模式，将使用真实麦克风", "info")
                 if self._session_active() and not self.session.get("paused") and not self.mic.running:
                     self._start_mic_capture()
-        if self.ui_prefs.get("mic_device") != prev_mic or self.ui_prefs.get("output_device") != prev_out:
+                else:
+                    self._sync_recite_standby()
+        if self.ui_prefs.get("mic_device") != prev_mic:
             if self.mic.running and not self.ui_prefs.get("demo_mode"):
-                was_running = True
                 self.mic.stop()
-                if was_running:
-                    self._start_mic_capture()
+                if self._start_mic_capture():
+                    self.show_toast(f"已切换收音麦克风：{self.mic.device_name or '系统默认'}", "ok")
+            self._set_mic_hint()
+        if self.ui_prefs.get("output_device") != prev_out:
+            self.player.stop()
+            self._apply_player_options()
+            self.show_toast("已切换耳语输出设备，下次播报立即生效", "ok")
         self._render_heard()
         self._apply_scene_visuals()
         self._render_stage()
@@ -2971,44 +3246,50 @@ class MainWindow(QMainWindow):
         self._set_status_from_state()
 
     def switch_scene(self) -> None:
-        if self._defense_attached and not self._defense_dialog:
-            self.show_toast("答辩录制进行中，请先结束答辩再切换场景。", "info")
-            return
         current = self.config.get("scene_mode") or "speech"
-        if current == "defense" or (current == "recite" and self._session_active()):
+        if current == "defense":
             mode = "speech"
         elif current == "speech":
             mode = "recite"
         else:
             mode = "defense"
-        if self._session_active() and mode != current:
-            self.show_toast("正在提词时不能切换场景，请先结束本次会话。", "info")
+        if mode == current:
             return
+        ended = self._auto_end_active_scene_for_switch(current)
         patch: dict[str, Any] = {"scene_mode": mode}
         if mode == "recite":
-            if float(self.config.get("threshold") or 2.0) > 1.6:
-                patch["threshold"] = 1.5
             if int(self.config.get("repeat_limit") or 2) == 2:
                 patch["repeat_limit"] = 3
         self._apply_config_patch(patch)
         label = {"recite": "背诵助记", "defense": "答辩模式", "speech": "演讲提词"}[mode]
-        self.show_toast(f"已切换到{label}", "ok")
+        if ended == "defense":
+            self.show_toast(f"已自动结束当前答辩录制并保存，切换到{label}", "info")
+        elif ended in ("speech", "recite"):
+            prev_label = "背诵" if ended == "recite" else "演讲"
+            self.show_toast(f"已自动结束当前{prev_label}，切换到{label}", "info")
+        elif ended == "countdown":
+            self.show_toast(f"已取消倒计时，切换到{label}", "info")
+        else:
+            self.show_toast(f"已切换到{label}", "ok")
 
     def switch_defense_scene(self) -> None:
-        """D 键：进入 / 退出答辩模式（与 Web 端一致）。"""
-        if self._defense_attached and not self._defense_dialog:
-            self.show_toast("答辩录制进行中，请先结束答辩再切换场景。", "info")
-            return
+        """D 键：进入 / 退出答辩模式（与 Web 端一致；进行中误切会自动结束原场景）。"""
         current = self.config.get("scene_mode") or "speech"
         mode = "speech" if current == "defense" else "defense"
         if mode == current:
             return
-        if self._session_active():
-            self.show_toast("正在提词时不能切换场景，请先结束本次会话。", "info")
-            return
+        ended = self._auto_end_active_scene_for_switch(current)
         self._apply_config_patch({"scene_mode": mode})
         label = "答辩模式" if mode == "defense" else "演讲提词"
-        self.show_toast(f"已切换到{label}", "ok")
+        if ended == "defense":
+            self.show_toast(f"已自动结束当前答辩录制并保存，切换到{label}", "info")
+        elif ended in ("speech", "recite"):
+            prev_label = "背诵" if ended == "recite" else "演讲"
+            self.show_toast(f"已自动结束当前{prev_label}，切换到{label}", "info")
+        elif ended == "countdown":
+            self.show_toast(f"已取消倒计时，切换到{label}", "info")
+        else:
+            self.show_toast(f"已切换到{label}", "ok")
 
     def adjust_threshold(self, delta: float) -> None:
         current = float(self.config.get("threshold") or 2.0)
@@ -3044,6 +3325,8 @@ class MainWindow(QMainWindow):
                 )
             )
         self.veil_toggle_btn.setVisible(recite)
+        if hasattr(self, "defense_workbench_btn"):
+            self.defense_workbench_btn.setVisible(defense)
         if hasattr(self, "countdown_page") and self._countdown_left > 0:
             self.stage_stack.setCurrentWidget(self.countdown_page)
         elif not recite:
@@ -3086,6 +3369,16 @@ class MainWindow(QMainWindow):
         dialog.notify.connect(self.show_toast)
         dialog.speakerProfileChanged.connect(self._refresh_health_after_profile)
         dialog.exec_()
+        # 关闭设置弹窗后兜底再同步一次服务端配置与本地持久化，确保所有刚改完的参数 100% 生效
+        self._save_settings()
+        self._apply_player_options()
+        if self.connected:
+            self.ws.send_json({"type": "config", "config": self._pick_server_config()})
+        self._apply_scene_visuals()
+        self._render_speaker_chip()
+        self._render_stage()
+        self._render_whisper()
+        self._update_controls()
 
     def _handle_settings_ws_action(self, payload: dict[str, Any]) -> None:
         if not self.connected:
@@ -3440,8 +3733,8 @@ class MainWindow(QMainWindow):
             primary_text = f"准备开讲 · {self._countdown_left} 秒"
             primary_enabled = False
         elif not loaded:
-            primary_text = "开始答辩（空格）" if defense else ("开始背诵（空格）" if recite else "开始提词（空格）")
-            primary_enabled = False
+            primary_text = "选择稿件开始"
+            primary_enabled = True
         elif not started or finished:
             if finished:
                 if defense:
@@ -3546,6 +3839,8 @@ class MainWindow(QMainWindow):
         s = self.session
         if self.ui_prefs.get("demo_mode"):
             self.mic_hint.setText("演示模式 · 不读取麦克风，使用下方「演示注入」模拟讲述")
+        elif s.get("voice_standby") and (not s.get("started") or s.get("finished")):
+            self.mic_hint.setText("小爱待机监听中 · 直接说「小爱同学，开始背诵」或「从第二段开始背」")
         elif self.mic.running:
             self.mic_hint.setText(
                 f"正在采集 · {self.mic.device_name or '系统默认麦克风'} · 16kHz 单声道 · 每 40ms 上传一块"

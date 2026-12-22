@@ -38,7 +38,10 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 VK_MEDIA_STOP = 0xB2
 VK_MEDIA_PLAY = 0xB0
 VK_MEDIA_PAUSE = 0xB1
+APPCOMMAND_MEDIA_STOP = 13
 APPCOMMAND_MEDIA_PLAY_PAUSE = 14
+APPCOMMAND_MEDIA_PLAY = 46
+APPCOMMAND_MEDIA_PAUSE = 47
 FAPPCOMMAND_MASK = 0x1000
 MOD_NOREPEAT = 0x4000
 
@@ -102,6 +105,10 @@ def action_for_appcommand(command: int) -> Optional[str]:
     """把 WM_APPCOMMAND 应用命令映射为媒体动作。"""
     if command == APPCOMMAND_MEDIA_PLAY_PAUSE:
         return "toggle"
+    if command == APPCOMMAND_MEDIA_PLAY:
+        return "play"
+    if command in (APPCOMMAND_MEDIA_PAUSE, APPCOMMAND_MEDIA_STOP):
+        return "pause"
     return None
 
 

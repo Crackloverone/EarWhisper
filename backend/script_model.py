@@ -13,7 +13,8 @@ from .lang import detect_script_language, expand_english_segments, expand_englis
 
 SENTENCE_END = "。！？!?…"
 SOFT_BREAK = "，,；;：:"
-MAX_CUE_NORM = 36
+# 中文优先按完整句末标点（。！？）切句，不在逗号/分号/冒号处拆碎；仅对超长无句号文本做安全兜底
+MAX_CUE_NORM = 240
 MAX_CUE_NORM_EN = 96
 _ABBREV = {"mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "no", "fig", "eq",
            "e.g", "i.e", "eg", "ie", "al", "approx", "vol", "pp"}
@@ -68,16 +69,19 @@ SAMPLE_SCRIPTS = [
         ),
     },
     {
-        "id": "sample-report",
-        "title": "项目汇报 · 结项陈述",
-        "scene": "汇报",
+        "id": "sample-en-speech",
+        "title": "英文演讲 · I Love You, China",
+        "scene": "演讲",
         "accent": "ink",
         "text": (
-            "各位领导、各位同事，下午好。下面由我汇报「耳语提词」项目的结项情况。\n\n"
-            "这个项目要解决的痛点很具体：用户在演讲或汇报时突然忘词，而现有的提词工具都必须占用视觉注意力。\n\n"
-            "我们的方案可以概括成三个关键词：实时听、模糊对齐、卡顿才提。系统通过麦克风持续收音，把识别出的文字与稿件做模糊匹配；只有当用户停顿超过阈值，才会触发一句简短提示。\n\n"
-            "目前，系统已经完成端到端演示，语音识别、对齐、提示音合成都可以在本地离线运行。下一步，我们会继续优化不同口音下的识别准确率，以及多人环境里的抗噪能力。\n\n"
-            "我的汇报到这里，谢谢大家。"
+            "Good morning, ladies and gentlemen. I'm very glad to make a speech here. "
+            "Today my topic is \"I love you, China.\"\n\n"
+            "Since the day I was born, I began to have a proud name—Chinese. "
+            "Since the day I began to talk, the most beautiful sentence I've ever learnt "
+            "has been \"I love you, China!\"\n\n"
+            "I love you, China, and I'm so proud of being a Chinese. "
+            "I'm proud that I've got the beautiful yellow skin, black eyes and black hair. "
+            "I'm also proud that I speak the most beautiful language in the world—Chinese."
         ),
     },
     {
@@ -90,6 +94,36 @@ SAMPLE_SCRIPTS = [
             "乃重修岳阳楼，增其旧制，刻唐贤今人诗赋于其上。属予作文以记之。\n\n"
             "予观夫巴陵胜状，在洞庭一湖。衔远山，吞长江，浩浩汤汤，横无际涯；朝晖夕阴，气象万千。\n\n"
             "此则岳阳楼之大观也，前人之述备矣。"
+        ),
+    },
+    {
+        "id": "sample-grok-fitness",
+        "title": "答辩 · Grok Fitness 项目汇报",
+        "scene": "答辩",
+        "accent": "orange",
+        "text": (
+            "各位老师好，我是许展骏，今天向大家汇报我的项目 Grok Fitness，运动姿态实时检测与智能健身助手。\n\n"
+            "首先看项目现状。它已经不是概念原型，而是一条从摄像头到训练记录完全跑通的本地系统。全链路 56 步自动化回归全部通过，包含前端 27 个页面、152 条接口、28 张数据表，内置 10 个实时检测器和 22 个动作，真实摄像头实测可以稳定跑在 26 帧每秒。\n\n"
+            "系统前端分为三个核心入口：首页承载训练入口与真实概览，动作库按肌群展示动作要领和关节角标准，视频分析则复用同一套检测器跑离线视频，没摄像头也能完整演示。\n\n"
+            "整体采用五层解耦架构：Vue 3 表现层、FastAPI 接口层、MediaPipe 与状态机组成的检测层、序列分类与 AI 教练能力层，以及本地 SQLite 数据层。所有算法逻辑下沉在检测层，换界面不影响判定结论。\n\n"
+            "在交互流程上，系统把预览站位和正式计时拆开，只有髋膝踝全部入画、点开始才计次。训练中屏幕分成计数栏、底部单条纠错、右侧五维评分卡和实时关节角曲线，做到一眼看清错在哪。同时系统区分学生、教师和管理员三类角色，内置动作采用软停用机制，保证内容可改但不改坏。AI 能力方面，本地部署了 Ollama 的 qwen2.5 与 bge-m3 检索 36 个知识库分块，实现训练点评、知识问答和语音纠错，全程断网可用。\n\n"
+            "下面重点讲核心算法。从一帧画面到一次计数要过六道关：抽帧、33 点 3D 骨架、关节角计算、可见度门控、状态机计数和评分纠错。计数采用 95 度进入、155 度退出的滞回阈值加连续 3 帧确认，并叠加髋部下降信号，把晃腿假动作挡在外面。评分拆成姿态、轨迹、节奏、对称和稳定五个维度，并改为 70 到 100 度的区间满分制，避免蹲得更深反被扣分。纠错按严重度排队，同一帧只给最该改的一条。此外，我们还用 296 维滑窗特征训练了五分类 MLP 做交叉校验，按受试者留出集准确率 86.1%，五折交叉验证 91.9%，置信度不足时宁可弃权绝不乱猜。\n\n"
+            "目前系统核心模块已基本收口。下一步将重点推进高清摄像头与手机端适配、采集多人多视角动作数据提升泛化精度，并完成云服务器部署。\n\n"
+            "以上就是我的全部汇报，感谢各位老师的聆听，请各位老师批评指正。"
+        ),
+    },
+    {
+        "id": "sample-ideal-speech",
+        "title": "演讲 · 理想与信念",
+        "scene": "演讲",
+        "accent": "rose",
+        "text": (
+            "尊敬的领导、老师，亲爱的同学们：大家好。\n\n"
+            "从某种意义上说，人不是活在物质世界里，而是活在精神世界里，活在理想与信念之中。对于人的生命而言，要存活，只要一碗饭，一杯水就可以了；但是要想活得精彩，就要有精神，就要有远大的理想和坚定的信念。\n\n"
+            "理想信念使贫困的人变成富翁，使黑暗中的人看见光明，使绝境中的人看到希望，使梦想变成现实。\n\n"
+            "“这个世界上，没有人能够使你倒下。如果你自己的信念还站立着的话。”是的，即使在最困难的时候，也不要熄灭心中信念的火把。\n\n"
+            "同学们，不管你现在的成绩怎么样，不管你现在的基础怎么样，只要坚定信念，超越自我，你就有了努力的方向，你就有了奋斗的目标，你就有了生活的动力，你就有了成功的希望！\n\n"
+            "谢谢大家！"
         ),
     },
 ]
@@ -180,7 +214,7 @@ def _split_sentences(paragraph: str) -> list[str]:
         buf.append(ch)
         if _is_sentence_end(paragraph, i):
             # 连续标点（如 ？！、……、...）并入当前句
-            while i + 1 < n and (paragraph[i + 1] in SENTENCE_END + ".”’」』）)" or paragraph[i + 1] == "."):
+            while i + 1 < n and (paragraph[i + 1] in SENTENCE_END + ".”’\"'」』）)" or paragraph[i + 1] == "."):
                 i += 1
                 buf.append(paragraph[i])
             parts.append("".join(buf).strip())

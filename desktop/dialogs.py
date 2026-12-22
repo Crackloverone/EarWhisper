@@ -274,7 +274,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_prompt_tab(), "提词与场景")
         self.tabs.addTab(self._build_voice_tab(), "耳语与音色")
         self.tabs.addTab(self._build_speaker_tab(), "声纹与模型")
-        self.tabs.addTab(self._build_device_tab(), "设备与演示")
+        self.tabs.addTab(self._build_device_tab(), "麦克风与设备")
 
         footer = QHBoxLayout()
         footer.addWidget(_hint("所有改动即时保存并同步到当前会话。快捷键：空格 开始/暂停 · B 切换场景 · [ ] 调阈值", "SmallMuted"))
@@ -611,6 +611,9 @@ class SettingsDialog(QDialog):
         refresh_btn.clicked.connect(self._load_devices)
         refresh_row.addWidget(refresh_btn)
         g.addLayout(refresh_row)
+        self.echo_guard_cb = QCheckBox("耳返播报期间防回声自触发（推荐开启：避免耳返刚播两字被麦克风拾入打断）")
+        self.echo_guard_cb.toggled.connect(lambda v: self._emit_ui({"echo_guard": bool(v)}))
+        g.addWidget(self.echo_guard_cb)
         layout.addWidget(group)
 
         group = QGroupBox("演示与本地数据")
@@ -710,10 +713,13 @@ class SettingsDialog(QDialog):
         lidx = self.llm_combo.findData(str(c.get("llm_mode") or "auto"))
         self.llm_combo.setCurrentIndex(lidx if lidx >= 0 else 0)
         self.demo_mode_cb.setChecked(bool(u.get("demo_mode", False)))
+        if hasattr(self, "echo_guard_cb"):
+            self.echo_guard_cb.setChecked(bool(u.get("echo_guard", True)))
         self._updating = False
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._load_devices()
         self._sync_controls()
         self._update_scene_desc()
         self._update_hint_controls()
@@ -746,8 +752,6 @@ class SettingsDialog(QDialog):
             mode = "speech"
         patch: dict[str, Any] = {"scene_mode": mode}
         if mode == "recite":
-            if float(self.config.get("threshold") or 2.0) > 1.6:
-                patch["threshold"] = 1.5
             if int(self.config.get("repeat_limit") or 2) == 2:
                 patch["repeat_limit"] = 3
         self.config.update(patch)
@@ -761,7 +765,7 @@ class SettingsDialog(QDialog):
         if self.scene_defense.isChecked():
             self.scene_desc.setText("答辩模式：一键开始全程录音，结束时自动离线转写、声纹区分学生与评委，并结合答辩稿生成结构化答辩纪要。")
         elif self.scene_recite.isChecked():
-            self.scene_desc.setText("遮稿背诵：卡顿时按「3 字 → 8 字 → 完整句子」递进提示，第三次提醒补齐当前句；建议阈值 1.5 秒。")
+            self.scene_desc.setText("遮稿背诵：卡顿时按「3 字 → 8 字 → 完整句子」递进提示，第三次提醒补齐当前句；沿用当前卡顿触发阈值。")
         else:
             self.scene_desc.setText("看稿跟读：实时对齐稿件，停顿超过阈值时轻声提示下一句，重新开口后自动收起耳语。")
 
@@ -877,6 +881,7 @@ class SettingsDialog(QDialog):
         th = round(value / 100.0, 2)
         self.speaker_threshold_value.setText(f"{th:.2f}")
         self._emit_config({"speaker_threshold": th})
+        self._update_speaker_ui()
 
     def _on_llm_changed(self, index: int) -> None:
         if self._updating or index < 0:
@@ -1071,24 +1076,34 @@ class SettingsDialog(QDialog):
         self._update_speaker_ui()
 
     def _load_devices(self) -> None:
-        self.device_status.setText("正在读取音频设备…")
+        self.device_status.setText("正在读取本地音频设备…")
         data = list_audio_devices()
         self._devices = data
+        inputs = data.get("inputs") or []
+        outputs = data.get("outputs") or []
+        def_in_id = data.get("default_input")
+        def_out_id = data.get("default_output")
+        def_in = next((d for d in inputs if d.get("index") == def_in_id), None)
+        def_out = next((d for d in outputs if d.get("index") == def_out_id), None)
         if data.get("error"):
             self.device_status.setText(str(data["error"]))
         else:
             self.device_status.setText(
-                f"检测到 {len(data.get('inputs') or [])} 个输入设备、{len(data.get('outputs') or [])} 个输出设备；选择「系统默认」即可跟随系统切换。"
+                f"检测到 {len(inputs)} 个本地麦克风、{len(outputs)} 个输出设备；「智能默认」会自动避开 GVAUDIO 等虚拟声卡，也可手动指定具体设备。"
             )
         self._updating = True
         self.mic_combo.clear()
-        self.mic_combo.addItem("系统默认麦克风", None)
-        for dev in data.get("inputs") or []:
-            self.mic_combo.addItem(f"{dev['name']}  ({dev['samplerate']} Hz)", int(dev["index"]))
+        def_in_label = f"智能默认麦克风（当前：{def_in['name']}）" if def_in else "智能默认麦克风"
+        self.mic_combo.addItem(def_in_label, None)
+        for dev in inputs:
+            tag = " [虚拟]" if dev.get("virtual") else ""
+            self.mic_combo.addItem(f"{dev['name']}{tag}  ({dev['samplerate']} Hz)", int(dev["index"]))
         self.output_combo.clear()
-        self.output_combo.addItem("系统默认输出设备", None)
-        for dev in data.get("outputs") or []:
-            self.output_combo.addItem(f"{dev['name']}  ({dev['samplerate']} Hz)", int(dev["index"]))
+        def_out_label = f"智能默认输出设备（当前：{def_out['name']}）" if def_out else "智能默认输出设备"
+        self.output_combo.addItem(def_out_label, None)
+        for dev in outputs:
+            tag = " [虚拟]" if dev.get("virtual") else ""
+            self.output_combo.addItem(f"{dev['name']}{tag}  ({dev['samplerate']} Hz)", int(dev["index"]))
         mic_value = self.ui_prefs.get("mic_device")
         mic_idx = self.mic_combo.findData(int(mic_value)) if isinstance(mic_value, int) or (isinstance(mic_value, str) and mic_value.isdigit()) else 0
         self.mic_combo.setCurrentIndex(mic_idx if mic_idx >= 0 else 0)
