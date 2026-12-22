@@ -36,6 +36,8 @@ WM_HOTKEY = 0x0312
 WM_APPCOMMAND = 0x0319
 VK_MEDIA_PLAY_PAUSE = 0xB3
 VK_MEDIA_STOP = 0xB2
+VK_MEDIA_PLAY = 0xB0
+VK_MEDIA_PAUSE = 0xB1
 APPCOMMAND_MEDIA_PLAY_PAUSE = 14
 FAPPCOMMAND_MASK = 0x1000
 MOD_NOREPEAT = 0x4000
@@ -44,6 +46,8 @@ MOD_NOREPEAT = 0x4000
 HOTKEY_DEFS = {
     0xE4A1: ("toggle", VK_MEDIA_PLAY_PAUSE),
     0xE4A2: ("pause", VK_MEDIA_STOP),
+    0xE4A3: ("play", VK_MEDIA_PLAY),
+    0xE4A4: ("pause", VK_MEDIA_PAUSE),
 }
 
 # Windows 低级钩子回调保持全局引用，防止被 Python 回收
@@ -87,8 +91,10 @@ def action_for_vk(vk_code: int) -> Optional[str]:
     """把 Windows 虚拟键映射为媒体动作。"""
     if vk_code == VK_MEDIA_PLAY_PAUSE:
         return "toggle"
-    if vk_code == VK_MEDIA_STOP:
+    if vk_code in (VK_MEDIA_STOP, VK_MEDIA_PAUSE):
         return "pause"
+    if vk_code == VK_MEDIA_PLAY:
+        return "play"
     return None
 
 

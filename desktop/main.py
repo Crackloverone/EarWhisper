@@ -526,6 +526,17 @@ def run_desktop(port_override: int = 0, debug: bool = False, smoke_shot: str = "
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--offline-worker" in raw_argv:
+        # 冻结后的打包版没有磁盘上的 offline_worker.py：复用当前 exe 作为离线转写子进程入口
+        worker_args = [a for a in raw_argv if a != "--offline-worker"]
+        old_argv = sys.argv
+        sys.argv = [(old_argv[0] if old_argv else "EarWhisper-GUI"), *worker_args]
+        try:
+            from backend.offline_worker import main as offline_worker_main
+            return int(offline_worker_main())
+        finally:
+            sys.argv = old_argv
     parser = argparse.ArgumentParser(description="耳语提词 EarWhisper 原生桌面客户端")
     parser.add_argument("--port", type=int, default=0, help="指定本地端口（默认读取 EAR_GUI_PORT / EAR_PORT，回退 8000）")
     parser.add_argument("--debug", action="store_true", help="输出更详细的本地服务日志")

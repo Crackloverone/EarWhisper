@@ -131,7 +131,9 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
                     "python": sys.executable, "models_root": str(self.models_root),
                     "model_revision": self.model_revision, "config_digest": self.config_digest,
                     "models": models}
-        py_ok = Path(self.worker_python).exists()
+        frozen = bool(getattr(sys, "frozen", False))
+        # 打包版由 exe 自身以 --offline-worker 运行，无需外部 Python。
+        py_ok = True if frozen else Path(self.worker_python).exists()
         required = ("paraformer", "vad", "campplus")
         required_ok = all(models[k]["exists"] for k in required)
         missing = [k for k in ("paraformer", "vad", "campplus") if not models[k]["exists"]]
@@ -139,7 +141,7 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
         code = "ok" if available else ("worker_python_missing" if not py_ok else "model_unavailable")
         msg = "离线转写模型就绪（本地 sherpa-onnx）" if available else f"离线转写不可用：缺少 {', '.join(missing) or 'worker Python'}"
         return {"available": available, "code": code, "fake_adapter": False, "message": msg,
-                "python": self.worker_python, "models_root": str(self.models_root),
+                "python": sys.executable if frozen else self.worker_python, "models_root": str(self.models_root),
                 "model_revision": self.model_revision, "config_digest": self.config_digest,
                 "models": models}
 
@@ -426,11 +428,16 @@ class OfflineManager(OfflineEditMixin, OfflineCorrectionMixin, OfflineReviewMixi
         if self.fake_mode:
             env["EARWHISPER_OFFLINE_TEST_FAKE"] = "1"
             python_exe, worker_script = sys.executable, OFFLINE_FAKE_WORKER
+            worker_base = [python_exe, "-u", str(worker_script)]
+        elif getattr(sys, "frozen", False):
+            # 打包版桌面端没有独立的 python.exe / 磁盘上的 worker.py：由 exe 自己以 worker 模式运行
+            worker_base = [sys.executable, "--offline-worker"]
         else:
             python_exe, worker_script = self.worker_python, OFFLINE_WORKER
-        cmd = [python_exe, "-u", str(worker_script), "--wav", str(info["wav_path"]),
-               "--config", str(cfg_path), "--output", str(out_path),
-               "--control", str(ctrl_path), "--progress", str(prog_path)]
+            worker_base = [python_exe, "-u", str(worker_script)]
+        cmd = worker_base + ["--wav", str(info["wav_path"]),
+                             "--config", str(cfg_path), "--output", str(out_path),
+                             "--control", str(ctrl_path), "--progress", str(prog_path)]
         t0 = time.time()
         creationflags = 0x08000000 if os.name == "nt" else 0
         logf = open(log_path, "wb")

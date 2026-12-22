@@ -1303,6 +1303,7 @@ class MainWindow(QMainWindow):
         sc("Right", lambda: self._send_control("next", require_active=True))
         sc("H", self.toggle_hold)
         sc("B", self.switch_scene)
+        sc("D", self.switch_defense_scene)
         sc("[", lambda: self.adjust_threshold(-0.1))
         sc("]", lambda: self.adjust_threshold(0.1))
         sc("P", self.replay_whisper)
@@ -1803,9 +1804,11 @@ class MainWindow(QMainWindow):
         self.session["scene_mode"] = s.get("scene_mode") or self.session.get("scene_mode") or self.config.get("scene_mode")
         self.session["language"] = s.get("language") or self.session.get("language") or "zh"
         if s.get("finished") and s.get("started"):
-            self.mic.stop()
+            # 答辩汇报结束会切到提问/点评，但录音必须继续；只有普通提词结束才关麦
+            if not self._defense_recording_active():
+                self.mic.stop()
+                self._set_mic_level(0.0)
             self.player.stop()
-            self._set_mic_level(0.0)
             if not self.resume_info:
                 self.session["last_whisper"] = None
         self._render_stage()
@@ -1865,8 +1868,9 @@ class MainWindow(QMainWindow):
             self.session["last_whisper"] = None
         if msg.get("finished"):
             self.session["finished"] = True
-            self.mic.stop()
-            self._set_mic_level(0.0)
+            if not self._defense_recording_active():
+                self.mic.stop()
+                self._set_mic_level(0.0)
             if not keep_fixed:
                 self.player.stop()
         if msg.get("stats"):
@@ -2119,12 +2123,23 @@ class MainWindow(QMainWindow):
     def _session_active(self) -> bool:
         return bool(self.session.get("started") and not self.session.get("finished"))
 
+    def _defense_recording_active(self) -> bool:
+        """答辩录音是否正在进行（含汇报结束后的提问/点评阶段）。"""
+        return bool(
+            self._defense_attached
+            or (self._defense_dialog is not None and self._defense_dialog.is_recording)
+        )
+
     def _space_action(self) -> None:
         self.primary_action()
 
     def _on_media_key(self, action: str) -> None:
         """耳机播放 / 暂停媒体键：仅会话进行中响应，会话结束后交还系统。"""
         if self._closing or not self.connected or not self._session_active():
+            return
+        if self._defense_recording_active():
+            if action in ("toggle", "pause"):
+                self.show_toast("答辩录音进行中，耳机键不会中断录音", "info")
             return
         now = time.monotonic()
         if now - self._last_media_key_at < 0.28:
@@ -2577,6 +2592,11 @@ class MainWindow(QMainWindow):
         self._set_status_from_state()
 
     def finish_session(self) -> None:
+        if self._defense_recording_active():
+            # 答辩汇报阶段按 Ctrl+Enter 与空格一致：进入答辩环节而不是结束录音
+            if self._defense_phase == "presentation" and self._defense_dialog is None:
+                self._finish_defense_presentation()
+            return
         if not self._session_active() and not self.session.get("started"):
             self.show_toast("当前没有正在进行的提词会话。", "info")
             return
@@ -2972,6 +2992,22 @@ class MainWindow(QMainWindow):
                 patch["repeat_limit"] = 3
         self._apply_config_patch(patch)
         label = {"recite": "背诵助记", "defense": "答辩模式", "speech": "演讲提词"}[mode]
+        self.show_toast(f"已切换到{label}", "ok")
+
+    def switch_defense_scene(self) -> None:
+        """D 键：进入 / 退出答辩模式（与 Web 端一致）。"""
+        if self._defense_attached and not self._defense_dialog:
+            self.show_toast("答辩录制进行中，请先结束答辩再切换场景。", "info")
+            return
+        current = self.config.get("scene_mode") or "speech"
+        mode = "speech" if current == "defense" else "defense"
+        if mode == current:
+            return
+        if self._session_active():
+            self.show_toast("正在提词时不能切换场景，请先结束本次会话。", "info")
+            return
+        self._apply_config_patch({"scene_mode": mode})
+        label = "答辩模式" if mode == "defense" else "演讲提词"
         self.show_toast(f"已切换到{label}", "ok")
 
     def adjust_threshold(self, delta: float) -> None:

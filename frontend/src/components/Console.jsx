@@ -1247,12 +1247,13 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
         return
       }
       if (mod || e.altKey) return
+      if (e.repeat) return
       const curMode = normalizeSceneMode(configRef.current.scene_mode)
       if (curMode === 'defense') {
+        const d = defenseRef.current
         if (key === ' ' || e.code === 'Space') {
           e.preventDefault()
           if (requesting) return
-          const d = defenseRef.current
           if (d.ended || d.phase !== 'presentation') return
           if (!startedRef.current || finishedRef.current) {
             if (!d.startAt) startSession()
@@ -1261,37 +1262,37 @@ export default function Console({ script, onHome, onBackToLibrary, notify, onScr
           }
           return
         }
-        if (key === 'd' || key === 'D') { switchSceneMode('speech'); return }
-        if (key === 'b' || key === 'B') { switchSceneMode('speech'); return }
+        if (key === 'd' || key === 'D' || key === 'b' || key === 'B') { switchSceneMode('speech'); return }
         if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
         if (key === 'f' || key === 'F') { toggleFullscreen(); return }
-        return
+        // 汇报阶段沿用演讲/背诵模式的提词快捷键；进入提问/点评后不再响应单字母控制键
+        const presenting = d.startAt > 0 && !d.ended && d.phase === 'presentation'
+        if (!presenting) return
+      } else {
+        if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
+        if (key === ' ' || e.code === 'Space') {
+          e.preventDefault()
+          if (requesting) return
+          if (!startedRef.current || finishedRef.current) startSession()
+          else if (pausedRef.current) resumeSession()
+          else pauseSession()
+          return
+        }
+        if (key === 'f' || key === 'F') { toggleFullscreen(); return }
+        if (key === 'm' || key === 'M') { toggleMute(); return }
+        if (key === 'b' || key === 'B') {
+          const cur = normalizeSceneMode(configRef.current.scene_mode)
+          switchSceneMode(cur === 'speech' ? 'recite' : 'speech')
+          return
+        }
+        if (key === 'd' || key === 'D') {
+          switchSceneMode(normalizeSceneMode(configRef.current.scene_mode) === 'defense' ? 'speech' : 'defense')
+          return
+        }
       }
-
-      if (key === '?') { e.preventDefault(); setShortcutsOpen(true); return }
-      if (key === ' ' || e.code === 'Space') {
-        e.preventDefault()
-        if (requesting) return
-        if (!startedRef.current || finishedRef.current) startSession()
-        else if (pausedRef.current) resumeSession()
-        else pauseSession()
-        return
-      }
-      if (e.repeat) return
-      if (key === 'f' || key === 'F') { toggleFullscreen(); return }
-      if (key === 'm' || key === 'M') { toggleMute(); return }
-      if (key === 'b' || key === 'B') {
-        const cur = normalizeSceneMode(configRef.current.scene_mode)
-        switchSceneMode(cur === 'speech' ? 'recite' : 'speech')
-        return
-      }
-      if (key === 'd' || key === 'D') {
-        switchSceneMode(normalizeSceneMode(configRef.current.scene_mode) === 'defense' ? 'speech' : 'defense')
-        return
-      }
-      if (normalizeSceneMode(configRef.current.scene_mode) === 'defense') return
       if (key === '[') { adjustThreshold(-0.1); return }
       if (key === ']') { adjustThreshold(0.1); return }
+      if (key === 'm' || key === 'M') { toggleMute(); return }
 
       const active = startedRef.current && !pausedRef.current && !finishedRef.current
       if (key === 'h' || key === 'H') {
@@ -1788,7 +1789,7 @@ const SHORTCUT_GROUPS = [
       { keys: ['R'], label: '回到当前句开头重讲' },
       { keys: ['←', '→'], label: '上一句 / 下一句' },
       { keys: ['H'], label: '我自己停一下（暂停耳语，再按恢复）' },
-      { keys: ['B'], label: '切换 演讲提词 / 答辩 / 背诵 三模式' },
+      { keys: ['B'], label: '切换 演讲提词 / 背诵助记' },
       { keys: ['D'], label: '进入 / 退出答辩模式' },
       { keys: ['Ctrl/⌘', 'Enter'], label: '结束本次提词并查看总结' },
     ],

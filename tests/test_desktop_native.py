@@ -117,6 +117,8 @@ def test_main_window_constructs_native_widgets(qapp, tmp_path: Path):
 def test_media_key_mapping():
     assert media_keys.action_for_vk(0xB3) == "toggle"
     assert media_keys.action_for_vk(0xB2) == "pause"
+    assert media_keys.action_for_vk(0xB0) == "play"
+    assert media_keys.action_for_vk(0xB1) == "pause"
     assert media_keys.action_for_vk(0x20) is None
     assert media_keys.action_for_appcommand(14) == "toggle"
     assert media_keys.action_for_appcommand(11) is None
@@ -240,6 +242,62 @@ def test_window_media_key_pauses_and_resumes(qapp, tmp_path: Path):
         window._last_media_key_at = 0.0
         window._on_media_key("pause")
         assert calls == ["pause", "resume"]
+    finally:
+        window.close()
+
+
+def test_window_shortcuts_include_defense_toggle(qapp, tmp_path: Path):
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    try:
+        sequences = {s.key().toString() for s in window._shortcuts}
+        assert "D" in sequences
+        assert "B" in sequences
+        window.config["scene_mode"] = "speech"
+        window.switch_defense_scene()
+        assert window.config["scene_mode"] == "defense"
+        window.switch_defense_scene()
+        assert window.config["scene_mode"] == "speech"
+    finally:
+        window.close()
+
+
+def test_defense_recording_keeps_mic_on_finish_and_media_key(qapp, tmp_path: Path):
+    """答辩汇报结束进入提问/点评时不能关麦；耳机键也不能中断答辩录音。"""
+    window = MainWindow(port=9, layout={"data_dir": str(tmp_path)}, health={})
+    window.mic = mock.MagicMock()
+    window.player = mock.MagicMock()
+    window.ws = mock.MagicMock()
+    window.ws.send_json.return_value = True
+    window._maybe_show_summary = lambda *a, **k: None
+    window.connected = True
+    window.config["scene_mode"] = "defense"
+    window._defense_attached = True
+    window._defense_phase = "presentation"
+    window.session.update({"started": True, "finished": False, "paused": False})
+    pause_calls = []
+    window.pause_session = lambda: pause_calls.append("pause")
+    try:
+        # 脚本结束的 align / session_state 不得停止答辩录音麦克风
+        window._apply_align({"finished": True})
+        assert window.session["finished"] is True
+        window.mic.stop.assert_not_called()
+        window._apply_state({"started": True, "finished": True, "scene_mode": "defense"})
+        window.mic.stop.assert_not_called()
+        # 答辩汇报阶段 Ctrl+Enter 与空格一致：进入答辩环节，而不是 stop
+        window.session["finished"] = False
+        window.finish_session()
+        payload = window.ws.send_json.call_args[0][0]
+        assert payload["type"] == "defense_session"
+        assert payload["action"] == "phase" and payload["phase"] == "qa"
+        window.mic.stop.assert_not_called()
+        # 答辩录音期间耳机键不得暂停录音
+        window._last_media_key_at = 0.0
+        window._on_media_key("toggle")
+        assert pause_calls == []
+        # 非答辩场景结束时仍应正常关麦
+        window._defense_attached = False
+        window._apply_align({"finished": True})
+        assert window.mic.stop.called
     finally:
         window.close()
 

@@ -103,6 +103,7 @@ $PyInstallerArgs = @(
     "--hidden-import", "uvicorn.lifespan.on",
     "--hidden-import", "uvicorn.lifespan.off",
     "--hidden-import", "backend.app",
+    "--hidden-import", "backend.offline_worker",
     "--exclude-module", "torch",
     "--exclude-module", "torchvision",
     "--exclude-module", "torchaudio",
@@ -145,6 +146,19 @@ $Exe = Join-Path $ExeDir "EarWhisper-GUI.exe"
 if (-not (Test-Path -LiteralPath $Exe)) {
     Write-Host "未生成预期的 exe：$Exe" -ForegroundColor Red
     exit 1
+}
+
+# PyQt5 自带的旧版 VC 运行时（14.26）会遮蔽 bundle 根目录的新版运行时，
+# 导致 onnxruntime 1.23 在打包版离线转写子进程中初始化失败（DLL initialization routine failed）。
+# 删除 Qt 目录下的旧副本，统一使用根目录收集到的新版 VC 运行时或系统运行时。
+$QtBin = Join-Path $ExeDir "_internal\PyQt5\Qt5\bin"
+if (Test-Path -LiteralPath $QtBin) {
+    foreach ($vcDll in @("MSVCP140.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll", "CONCRT140.dll")) {
+        $qtOld = Join-Path $QtBin $vcDll
+        if (Test-Path -LiteralPath $qtOld) {
+            Remove-Item -LiteralPath $qtOld -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 $Guide = @"
