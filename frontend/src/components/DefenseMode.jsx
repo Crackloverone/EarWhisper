@@ -530,7 +530,7 @@ export default function DefenseMode({
               <span className="qa-assist-icon"><MessageSquareText size={17} /></span>
               <div>
                 <h3>{effPhase === 'ended' ? '本场问答记录' : '答辩问答助听'}</h3>
-                <p>实时捕捉评委问题 → 提炼关键词与回答骨架 → 耳返低音量提示；主讲人开口回答会自动跳过</p>
+                <p>实时捕捉评委问题 → 提炼具体回答关键点与详细回答 → 耳返直接播报要点；主讲人开口回答会自动跳过</p>
               </div>
             </div>
             <span className="qa-count-chip">{effQaCards.length} 个问题</span>
@@ -574,7 +574,7 @@ export default function DefenseMode({
                     ) : null}
                     {pts.length ? (
                       <div className="qa-points">
-                        <span className="qa-block-label">回答骨架</span>
+                        <span className="qa-block-label">回答关键点</span>
                         <ol>{pts.map((p, i) => <li key={`${p}-${i}`}>{p}</li>)}</ol>
                       </div>
                     ) : null}
@@ -592,6 +592,12 @@ export default function DefenseMode({
                         <p>稿本未检索到直接依据：建议坦诚说明研究边界，不要编造数据。</p>
                       )}
                     </div>
+                    {card.detailed_answer ? (
+                      <div className="qa-detail">
+                        <span className="qa-block-label">详细回答</span>
+                        <p>{card.detailed_answer}</p>
+                      </div>
+                    ) : null}
                     {card.spoken ? (
                       <div className="qa-spoken">
                         <div className="qa-spoken-text">

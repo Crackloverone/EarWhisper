@@ -499,6 +499,8 @@
 .qa-evidence li b { color: #285c3c; font-weight: 800; margin-right: 4px; }
 .qa-evidence p { margin: 0; font-size: 12.2px; line-height: 1.55; color: #845a12; }
 .qa-evidence.is-empty { border-left-color: rgba(207, 145, 27, 0.55); }
+.qa-detail { border-left: 3px solid rgba(207, 65, 27, 0.45); padding: 2px 0 2px 10px; }
+.qa-detail p { margin: 0; font-size: 13px; line-height: 1.65; color: var(--ink); }
 .qa-spoken {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
   border-radius: 11px; background: #1f1c18; color: #fff3e0; padding: 9px 11px;

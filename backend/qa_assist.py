@@ -482,32 +482,139 @@ def find_script_evidence(question: str, keywords: list[str], script,
             "score": round(float(score), 3),
         })
     results.sort(key=lambda r: (-r["score"], r["cue_index"]))
+    if results:
+        top_score = float(results[0]["score"])
+        results = [r for r in results if float(r["score"]) >= max(0.28, top_score * 0.92)]
     return results[:max(1, top_k)]
+
+
+_LEADING_CONNECTORS = ("所以", "因此", "而", "但", "不过", "同时", "并且", "而且", "另外", "首先", "其次", "最后")
+_CONTINUATION_PREFIXES = ("它", "这", "该", "其", "因此", "所以", "而", "但", "不过", "只有", "才", "同时", "并且", "而且", "另外")
+_EN_CONTINUATION_PREFIXES = ("it ", "this ", "that ", "which ", "so ", "and ", "but ", "therefore ", "then ")
+
+
+def _split_clauses(text: str) -> list[str]:
+    parts = re.split(r"[，,；;。！？!?\.]+", str(text or "").strip())
+    return [p.strip(" \t\r\n：:") for p in parts if len(p.strip(" \t\r\n：:")) >= 2]
+
+
+def _strip_leading_connector(text: str) -> str:
+    t = str(text or "").strip()
+    for conn in _LEADING_CONNECTORS:
+        if t.startswith(conn) and len(t) > len(conn) + 2:
+            return t[len(conn):].lstrip("，, ")
+    return t
+
+
+def _script_cue_map(script) -> tuple[list[tuple[int, str]], dict[int, int]]:
+    """返回按顺序排列的 (cue_index, text) 与 cue_index→位置 的映射。"""
+    ordered: list[tuple[int, str]] = []
+    pos_by_idx: dict[int, int] = {}
+    for pos, cue in enumerate(list(getattr(script, "cues", None) or [])):
+        try:
+            idx = int(getattr(cue, "index", pos))
+        except Exception:
+            idx = pos
+        text = str(getattr(cue, "text", "") or "").strip()
+        pos_by_idx[idx] = len(ordered)
+        ordered.append((idx, text))
+    return ordered, pos_by_idx
+
+
+def _cue_answer_parts(question: str, keywords: list[str], evidence: list[dict[str, Any]],
+                      script, english: bool = False):
+    """从稿本依据提炼具体关键点与详细回答；只摘录稿本原句，不编造。"""
+    if not evidence:
+        return [], ""
+    ordered, pos_by_idx = _script_cue_map(script)
+    if not ordered:
+        return [], ""
+
+    # 1) 详细回答：把命中依据与其顺承句拼成完整可照读段落（合并跨 cue 的断句）
+    chunks: list[tuple[int, str]] = []
+    used: set[int] = set()
+    for ev in evidence[:2]:
+        try:
+            idx = int(ev.get("cue_index"))
+        except Exception:
+            continue
+        pos = pos_by_idx.get(idx)
+        if pos is None or idx in used:
+            continue
+        part_cues = [ordered[pos][1]]
+        used.add(idx)
+        cur_pos = pos
+        while cur_pos + 1 < len(ordered) and len(part_cues) < 4:
+            cur_text = part_cues[-1]
+            nxt_idx, nxt_text = ordered[cur_pos + 1]
+            if not nxt_text:
+                break
+            if english:
+                cont = cur_text.rstrip().endswith((",", ";", ":")) or nxt_text.lower().startswith(_EN_CONTINUATION_PREFIXES)
+            else:
+                cont = (bool(cur_text) and cur_text[-1] in "，,、：:；;") or any(
+                    nxt_text.startswith(p) for p in _CONTINUATION_PREFIXES
+                )
+            if not cont:
+                break
+            part_cues.append(nxt_text)
+            used.add(nxt_idx)
+            cur_pos += 1
+        merged = " ".join(part_cues) if english else "".join(part_cues)
+        if not english:
+            merged = _strip_leading_connector(merged)
+        else:
+            merged = re.sub(r"^(So|Therefore|And|But|Thus|Hence)[,\s]+", "", merged, flags=re.IGNORECASE)
+        chunks.append((pos, merged))
+    chunks.sort(key=lambda item: item[0])
+    detail = (" " if english else "").join(text for _, text in chunks if text).strip()
+    if len(detail) > 260:
+        detail = detail[:257].rstrip() + "…"
+
+    # 2) 关键点：从详细回答中拆成可直接说出口的短句（最多 4 条）
+    clauses: list[str] = []
+    for _, chunk_text in chunks:
+        for clause in _split_clauses(chunk_text):
+            piece = clause if english else _strip_leading_connector(clause)
+            if piece and piece not in clauses:
+                clauses.append(piece)
+    if len(clauses) > 4:
+        kw_norms = [normalize_text(k) for k in (keywords or []) if normalize_text(k)]
+        scored: list[tuple[float, int]] = []
+        for i, piece in enumerate(clauses):
+            pnorm = normalize_text(piece)
+            score = sum(2.0 for kn in kw_norms if kn and kn in pnorm)
+            score += 1.2 if re.search(r"\d", piece) else 0.0
+            score += 0.6 if i == 0 or i == len(clauses) - 1 else 0.0
+            score += min(len(piece), 24) / 100.0
+            scored.append((score, i))
+        keep = sorted(i for _, i in sorted(scored, key=lambda x: (-x[0], x[1]))[:4])
+        clauses = [clauses[i] for i in keep]
+    return clauses, detail
+
+
+def _join_spoken(points: list[str], *, english: bool, limit: int) -> str:
+    sep = "; " if english else "；"
+    usable = [p for p in points if p][:4]
+    for n in range(len(usable), 0, -1):
+        joined = sep.join(usable[:n])
+        if len(joined) <= limit:
+            return joined
+    return (usable[0] if usable else "")[:limit]
 
 
 def _compose_spoken(label: str, keywords: list[str], points: list[str],
                     evidence: list[dict[str, Any]], english: bool = False) -> str:
-    if english:
-        kw = ", ".join(keywords[:3]) or "the core issue"
-        sk = "; ".join(points[:3])
-        if evidence:
-            ev = f"Script cue {evidence[0].get('cue_number', evidence[0]['cue_index'] + 1)} supports this."
-        else:
-            ev = "Not in the script; do not invent facts."
-        text = f"{label}. Keywords: {kw}. Answer: {sk}. {ev}"
-        return text if len(text) <= 150 else text[:147].rstrip() + "…"
-    kw = "、".join(keywords[:3]) or "问题核心"
-    sk = "；".join(points[:3])
-    if evidence:
-        ev = f"可引用稿本第{evidence[0].get('cue_number', evidence[0]['cue_index'] + 1)}段。"
-    else:
-        ev = "稿本未提及，别编造。"
-    text = f"{label}。关键词：{kw}。思路：{sk}。{ev}"
-    if len(text) > 96:
-        kw = "、".join(keywords[:2]) or "问题核心"
-        sk = "；".join(points[:2])
-        text = f"{label}。关键词：{kw}。思路：{sk}。{ev}"
-    return text[:96]
+    """耳返短句：直接播报回答关键点，不再播报题型/“关键词/思路”等空模板。"""
+    if not evidence:
+        return "Not in the script; do not invent facts." if english else "稿本未提及，如实说明，别编造。"
+    body = _join_spoken(points, english=english, limit=150 if english else 84)
+    if not body:
+        return "Not in the script; do not invent facts." if english else "稿本未提及，如实说明，别编造。"
+    text = f"Key points: {body}." if english else f"回答要点：{body}。"
+    if len(text) > (170 if english else 96):
+        text = text[: (167 if english else 93)].rstrip() + "…"
+    return text
 
 
 def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
@@ -524,17 +631,28 @@ def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
             english = bool(is_english_dominant(q))
         except Exception:
             english = False
-    points = cls["skeleton_en"] if english else cls["skeleton"]
     label = cls["label_en"] if english else cls["label"]
-    spoken = _compose_spoken(label, keywords, points, evidence, english=bool(english))
-    pts = list(points)
-    if evidence:
+    key_points, detailed_answer = _cue_answer_parts(q, keywords, evidence, script, english=bool(english))
+    if key_points:
+        pts = key_points
+    elif evidence:
+        pts = [str(evidence[0].get("text") or "").strip()[:60]]
+    elif english:
+        pts = ["Not in the script; state it honestly", "Do not invent facts"]
+    else:
+        pts = ["稿本未提及，如实说明", "不要编造数据或结论"]
+    if not detailed_answer:
         if english:
-            pts.append(f"Use cue {evidence[0].get('cue_number', evidence[0]['cue_index'] + 1)}")
+            detailed_answer = (
+                "The current script does not contain direct evidence for this question. "
+                "State honestly that it is not covered and do not invent data or conclusions."
+            )
         else:
-            pts.append(f"引用稿本第{evidence[0].get('cue_number', evidence[0]['cue_index'] + 1)}段")
-    elif not english:
-        pts.append("稿本未提及，如实说明")
+            detailed_answer = (
+                "当前稿本没有检索到与这个问题直接对应的内容。回答时请如实说明稿本未涉及，"
+                "不要编造实验数据或结论；可以补充“这部分需要结合实际情况说明”。"
+            )
+    spoken = _compose_spoken(label, keywords, pts, evidence, english=bool(english))
     now = time.time() if created_at is None else float(created_at)
     cid = card_id or f"qa_{int(now * 1000)}"
     return {
@@ -545,6 +663,7 @@ def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
         "cues": cls["cues"],
         "keywords": keywords,
         "points": pts,
+        "detailed_answer": detailed_answer,
         "evidence": evidence,
         "spoken": spoken,
         "confidence": cls["confidence"],
@@ -556,11 +675,14 @@ def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
 
 
 _LLM_SYSTEM = (
-    "你是答辩问答助教。请只依据评委问题、答辩稿证据和规则提示卡，把回答要点压缩成更易说出口的短句。"
+    "你是答辩问答助教。请只依据评委问题、答辩稿证据和规则提示卡，生成具体、可直接口述的回答。"
     "严禁编造答辩稿里没有的实验数据、结论或文献；稿本未提及的内容必须明确写“稿本未提及”。"
     "只输出一个 JSON 对象，不要 Markdown："
-    "{\"keywords\":[\"关键词\"],\"points\":[\"要点短句\"],\"spoken\":\"耳返播报短句\"}。"
-    "要求：keywords 2-4 个；points 2-4 条、每条不超过 16 个字；spoken 不超过 70 个字。"
+    "{\"keywords\":[\"关键词\"],\"points\":[\"具体回答关键点\"],\"detailed_answer\":\"详细回答\",\"spoken\":\"耳返播报短句\"}。"
+    "要求：keywords 2-4 个；points 2-4 条，必须是从稿本证据提炼的具体事实（模块、数据、创新点等），"
+    "禁止写“先下定义/讲原理/举例子”这类空泛骨架，每条不超过 24 个字；"
+    "detailed_answer 60-130 字，完整、可直接照读；"
+    "spoken 不超过 70 字，直接播报回答关键点，不播报题型或“关键词/思路”等模板词。"
 )
 
 
@@ -595,6 +717,9 @@ def apply_llm_refinement(card: dict[str, Any], raw: str, *, provider: str = "", 
         updated["keywords"] = _dedupe_keep(keywords, 5)
     if points:
         updated["points"] = points[:4]
+    detailed = str(obj.get("detailed_answer") or "").strip()
+    if detailed:
+        updated["detailed_answer"] = detailed[:400]
     spoken = str(obj.get("spoken") or "").strip()
     if not spoken:
         spoken = _compose_spoken(

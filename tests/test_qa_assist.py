@@ -83,10 +83,14 @@ def test_build_hint_card_rule_fields_and_missing_evidence():
     assert card["type_label"] == "实验与数据"
     assert card["keywords"]
     assert card["points"]
-    assert any("第4段" in p for p in card["points"])
+    assert any("消融实验" in p for p in card["points"])
+    assert any("12%" in p for p in card["points"])
+    assert any("18M" in p for p in card["points"])
     assert card["evidence"][0]["cue_number"] == 4
-    assert "实验与数据" in card["spoken"]
-    assert "第4段" in card["spoken"]
+    assert "回答要点" in card["spoken"]
+    assert "消融实验" in card["spoken"] and "12%" in card["spoken"]
+    assert "思路：" not in card["spoken"] and "关键词：" not in card["spoken"]
+    assert "消融实验" in card["detailed_answer"] and "18M" in card["detailed_answer"]
     assert card["llm_used"] is False
     assert card["audio_url"] is None
 
@@ -96,13 +100,43 @@ def test_build_hint_card_rule_fields_and_missing_evidence():
     assert miss["evidence"] == []
     assert any("稿本未提及" in p for p in miss["points"])
     assert "别编造" in miss["spoken"]
+    assert "稿本" in miss["detailed_answer"]
 
-    # 英文问题：英文骨架与播报
+    # 英文问题：英文关键点、详细回答与播报
     en_text = "The system uses streaming speech recognition and semantic alignment. We compare our model with a baseline and report accuracy and latency."
     en_script = build_script(en_text, title="English defense", scene="答辩")
     en_card = build_hint_card("Why did you use this model instead of the baseline, and what is the latency?", en_script)
     assert en_card["type_label"]
-    assert any("cue" in p.lower() for p in en_card["points"]) or en_card["points"]
+    assert en_card["points"]
+    assert en_card["detailed_answer"]
+    assert "Key points" in en_card["spoken"]
+
+
+def test_hint_card_gives_concrete_answer_and_detail():
+    """用户截图场景：耳返必须直接播报具体答案，卡片给出详细可照读回答。"""
+    from backend.script_model import SAMPLE_SCRIPTS
+
+    data = next(x for x in SAMPLE_SCRIPTS if x["id"] == "sample-defense")
+    script = build_script(data["text"], title=data["title"], scene=data["scene"])
+    terms = extract_script_terms(script)
+    card = build_hint_card("请你介绍一下你的课题和系统包含哪些模块？", script, terms)
+    assert any("智能耳返提词系统" in p for p in card["points"])
+    assert "回答要点" in card["spoken"]
+    assert "智能耳返提词系统" in card["spoken"]
+    assert "思路：" not in card["spoken"] and "关键词：" not in card["spoken"]
+    assert "只用耳朵听的提词系统" in card["detailed_answer"]
+    assert "停顿超过两秒" in card["detailed_answer"]
+    assert "轻轻提醒下一句" in card["detailed_answer"]
+
+    # 多个依据合并时，详细回答也给出完整数据
+    sample = build_script(
+        "系统包含声纹门控、热词偏置和耳返提醒三个模块。"
+        "我们做了消融实验，对比了基线和完整模型，准确率提升了12%，参数量为18M。",
+        title="答辩", scene="答辩",
+    )
+    exp = build_hint_card("你们做了哪些实验，准确率提升了多少，参数量是多少？", sample)
+    assert "消融实验" in exp["spoken"] and "18M" in exp["spoken"]
+    assert "12%" in exp["detailed_answer"]
 
 
 def test_apply_llm_refinement_validates_json():
@@ -223,7 +257,7 @@ def test_qa_assistant_streaming_finalizes_and_emits_card():
         assert card["question_type"] == "innovation"
         assert card["question"] == "这个系统的创新点是什么？"
         assert card["audio_url"] == "/api/audio/fakeqa.wav"
-        assert "创新与贡献" in card["spoken"]
+        assert "双速识别" in card["spoken"]
         assert tts.calls
         # 关闭后不再识别
         await qa.close()
