@@ -766,6 +766,8 @@ def build_hint_card(question: str, script, terms: Optional[list[str]] = None, *,
         "spoken": spoken,
         "confidence": cls["confidence"],
         "llm_used": False,
+        "answer_source": "script" if evidence else "none",
+        "grounded": bool(evidence),
         "audio_url": None,
         "created_at": now,
         "answered": False,
@@ -782,6 +784,23 @@ _LLM_SYSTEM = (
     "detailed_answer 60-130 字，完整、可直接照读；"
     "spoken 不超过 70 字，直接播报回答关键点，不播报题型或“关键词/思路”等模板词。"
 )
+
+
+_LLM_FALLBACK_SYSTEM = (
+    "你是答辩问答助教。选手的答辩稿中没有检索到当前问题的直接依据。"
+    "请用通用专业知识给出谨慎、可直接口述的补充回答，并明确标注这是模型补充、不是稿本原文。"
+    "回答语言必须与评委问题一致。"
+    "严禁编造选手的个人经历、项目实验数据、准确率、参数量、文献或未提供的实现细节；不确定时提示“请结合项目实际补充”。"
+    "只输出一个 JSON 对象，不要 Markdown："
+    "{\"keywords\":[\"关键词\"],\"points\":[\"具体回答关键点\"],\"detailed_answer\":\"详细回答\",\"spoken\":\"耳返播报短句\"}。"
+    "要求：keywords 2-4 个；points 2-4 条，每条不超过 24 个字；detailed_answer 60-150 字；"
+    "spoken 不超过 70 字，口语化，只播报最关键的 2-3 个要点，不播报“关键词/思路”等模板词。"
+)
+
+
+def _question_is_english(question: str) -> bool:
+    q = question or ""
+    return bool(re.search(r"[A-Za-z]{4,}", q) and not re.search(r"[\u4e00-\u9fff]", q))
 
 
 def _extract_json_obj(raw: str) -> Optional[dict]:
@@ -823,11 +842,50 @@ def apply_llm_refinement(card: dict[str, Any], raw: str, *, provider: str = "", 
         spoken = _compose_spoken(
             updated.get("type_label") or "追问", updated.get("keywords") or [],
             updated.get("points") or [], updated.get("evidence") or [],
-            english=bool(re.search(r"[A-Za-z]{4,}", updated.get("question") or "") and
-                         not re.search(r"[\u4e00-\u9fff]", updated.get("question") or "")),
+            english=_question_is_english(str(updated.get("question") or "")),
         )
     updated["spoken"] = spoken[:110]
     updated["llm_used"] = True
+    if provider:
+        updated["llm_provider"] = provider
+    if model:
+        updated["llm_model"] = model
+    return updated
+
+
+def apply_llm_fallback(card: dict[str, Any], raw: str, *, provider: str = "", model: str = "") -> Optional[dict[str, Any]]:
+    """校验并应用“稿本外模型补充”回答；必须明确标注非稿本依据。"""
+    obj = _extract_json_obj(raw)
+    if not obj:
+        return None
+    keywords = [str(x).strip()[:20] for x in (obj.get("keywords") or []) if str(x).strip()]
+    points = [str(x).strip()[:28] for x in (obj.get("points") or []) if str(x).strip()]
+    detailed = str(obj.get("detailed_answer") or "").strip()
+    if not points and not detailed:
+        return None
+    updated = dict(card)
+    if keywords:
+        updated["keywords"] = _dedupe_keep(keywords, 5)
+    if points:
+        updated["points"] = points[:4]
+    english = _question_is_english(str(card.get("question") or ""))
+    detail_prefix = "Model supplement (not from the script): " if english else "模型补充（非稿本依据）："
+    spoken_prefix = "Model supplement: " if english else "模型补充："
+    if not detailed:
+        detailed = ("; " if english else "；").join(points)
+    if not detailed.startswith(detail_prefix):
+        detailed = detail_prefix + detailed
+    updated["detailed_answer"] = detailed[:600]
+    spoken = str(obj.get("spoken") or "").strip()
+    if not spoken:
+        spoken = ("; " if english else "；").join(points[:2])
+    if not spoken.startswith(spoken_prefix):
+        spoken = spoken_prefix + spoken
+    updated["spoken"] = spoken[:120]
+    updated["llm_used"] = True
+    updated["answer_source"] = "llm_fallback"
+    updated["grounded"] = False
+    updated["confidence"] = "low"
     if provider:
         updated["llm_provider"] = provider
     if model:
@@ -842,7 +900,9 @@ class QAAssistant:
                  presenter_embedding=None, voice: str = DEFAULT_VOICE, speed: int = 0,
                  on_event=None, terms: Optional[list[str]] = None,
                  lang: Optional[str] = None, presenter_threshold: float = 0.36,
-                 llm_timeout_s: Optional[float] = None):
+                 llm_timeout_s: Optional[float] = None,
+                 llm_fallback: Optional[bool] = None,
+                 fallback_timeout_s: Optional[float] = None):
         self.engine = engine
         self.script = script
         self.tts = tts
@@ -857,6 +917,10 @@ class QAAssistant:
         self.presenter_threshold = float(presenter_threshold)
         self.llm_timeout_s = float(llm_timeout_s if llm_timeout_s is not None else getattr(
             settings, "qa_assist_llm_timeout_s", 4.0))
+        self.llm_fallback = bool(llm_fallback if llm_fallback is not None else getattr(
+            settings, "qa_assist_llm_fallback", True))
+        self.fallback_timeout_s = float(fallback_timeout_s if fallback_timeout_s is not None else getattr(
+            settings, "qa_assist_fallback_timeout_s", 8.0))
         self.active = False
         self.closed = False
         self._stream = None
@@ -1082,7 +1146,8 @@ class QAAssistant:
         self._order.append(cid)
         await self._emit({"type": "qa_hint", **card})
         if (not cached) and self._llm_available():
-            self._spawn_llm_refine(card)
+            if card.get("evidence") or self.llm_fallback:
+                self._spawn_llm_refine(card)
         return card
 
     def _voice_for(self, text: str) -> str:
@@ -1149,7 +1214,7 @@ class QAAssistant:
         except Exception:
             pass
 
-    def _llm_prompt(self, card: dict[str, Any]) -> str:
+    def _llm_prompt(self, card: dict[str, Any], *, fallback: bool = False) -> str:
         ev_parts: list[str] = []
         cues = list(getattr(self.script, "cues", None) or [])
         for ev in card.get("evidence") or []:
@@ -1158,6 +1223,18 @@ class QAAssistant:
                 txt = getattr(cues[idx], "text", "") or ""
                 ev_parts.append(f"第{idx + 1}段：{txt[:260]}")
         ev_text = "\n".join(ev_parts) if ev_parts else "稿本中未检索到直接依据。"
+        if fallback:
+            title = str(getattr(self.script, "title", "") or "")
+            excerpt = "\n".join(str(getattr(c, "text", "") or "").strip() for c in cues)[:500]
+            return (
+                f"评委问题：{card.get('question', '')}\n"
+                f"规则题型：{card.get('type_label', '')}\n"
+                f"规则关键词：{'、'.join(card.get('keywords') or [])}\n"
+                f"答辩稿标题：{title}\n"
+                f"答辩稿内容片段：\n{excerpt}\n"
+                f"答辩稿依据：{ev_text}\n"
+                "稿本没有该问题的直接答案。请输出模型补充回答 JSON，明确说明这是模型补充而非稿本原文，不要编造项目数据。"
+            )
         return (
             f"评委问题：{card.get('question', '')}\n"
             f"规则题型：{card.get('type_label', '')}\n"
@@ -1168,15 +1245,21 @@ class QAAssistant:
         )
 
     async def _refine_with_llm(self, card: dict[str, Any]) -> None:
+        fallback = bool(self.llm_fallback and not card.get("evidence"))
+        if not card.get("evidence") and not fallback:
+            return
         try:
+            timeout_s = self.fallback_timeout_s if fallback else self.llm_timeout_s
             raw, model, provider = await self.llm.complete(
-                _LLM_SYSTEM, self._llm_prompt(card),
-                timeout_s=self.llm_timeout_s, temperature=0.1, max_tokens=240)
+                _LLM_FALLBACK_SYSTEM if fallback else _LLM_SYSTEM,
+                self._llm_prompt(card, fallback=fallback),
+                timeout_s=timeout_s, temperature=0.1, max_tokens=260 if fallback else 240)
         except Exception:
             return
         if self.closed:
             return
-        updated = apply_llm_refinement(card, raw, provider=provider, model=model)
+        apply_fn = apply_llm_fallback if fallback else apply_llm_refinement
+        updated = apply_fn(card, raw, provider=provider, model=model)
         if updated is None:
             return
         # spoken 有变化时重新合成语音；合成失败则清空旧音频，避免文字与播报不一致

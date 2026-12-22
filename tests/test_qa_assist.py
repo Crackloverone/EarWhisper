@@ -8,6 +8,7 @@ import pytest
 
 from backend.qa_assist import (
     QAAssistant,
+    apply_llm_fallback,
     apply_llm_refinement,
     build_hint_card,
     classify_question,
@@ -190,6 +191,86 @@ def test_hint_card_gives_concrete_answer_and_detail():
     assert "12%" in exp["detailed_answer"]
 
 
+def test_apply_llm_fallback_marks_model_supplement():
+    card = build_hint_card("这个项目的经费预算是多少？", make_script())
+    assert card["evidence"] == []
+    raw = "{\"keywords\":[\"预算\"],\"points\":[\"说明预算口径\",\"按模块优先级分配\"],\"detailed_answer\":\"说明预算口径和分配原则，具体金额以项目实际为准。\",\"spoken\":\"说明预算口径和分配原则。\"}"
+    updated = apply_llm_fallback(card, raw, provider="ollama", model="qwen")
+    assert updated is not None
+    assert updated["answer_source"] == "llm_fallback"
+    assert updated["grounded"] is False
+    assert updated["llm_used"] is True
+    assert updated["detailed_answer"].startswith("模型补充（非稿本依据）：")
+    assert updated["spoken"].startswith("模型补充：")
+    assert apply_llm_fallback(card, "这不是 JSON") is None
+
+
+def test_qa_assistant_llm_fallback_answers_outside_script():
+    async def run():
+        events = []
+
+        async def on_event(ev):
+            events.append(ev)
+
+        llm = FakeQAFallbackLLM()
+        tts = FakeQATTS()
+        q = "请介绍一下这个项目的经费预算是多少，为什么这样分配？"
+        qa = QAAssistant(
+            engine=FakeQAEngine(q), script=make_script(), tts=tts, llm=llm, on_event=on_event,
+            llm_timeout_s=1.5, llm_fallback=True, fallback_timeout_s=6.5,
+        )
+        card = await qa.sim_text(q)
+        assert card is not None and card["evidence"] == []
+        for _ in range(60):
+            if any(e.get("type") == "qa_hint_update" for e in events):
+                break
+            await asyncio.sleep(0.02)
+        updates = [e for e in events if e.get("type") == "qa_hint_update"]
+        assert len(updates) == 1
+        upd = updates[0]
+        assert upd["answer_source"] == "llm_fallback"
+        assert upd["grounded"] is False
+        assert upd["evidence"] == []
+        assert upd["spoken"].startswith("模型补充：")
+        assert "经费预算" in upd["keywords"]
+        assert llm.calls and llm.calls[0][2] == 6.5
+        assert "没有检索到当前问题的直接依据" in llm.calls[0][0]
+        assert "稿本没有该问题的直接答案" in llm.calls[0][1]
+
+        # 缓存命中不重复调用模型
+        n = len(llm.calls)
+        card2 = await qa.sim_text(q)
+        await asyncio.sleep(0.05)
+        assert card2 is not None and card2["answer_source"] == "llm_fallback"
+        assert len(llm.calls) == n
+        await qa.close()
+
+    asyncio.run(run())
+
+
+def test_qa_assistant_llm_fallback_can_be_disabled():
+    async def run():
+        events = []
+
+        async def on_event(ev):
+            events.append(ev)
+
+        llm = FakeQAFallbackLLM()
+        qa = QAAssistant(
+            engine=FakeQAEngine("这个项目的经费预算是多少？"), script=make_script(),
+            llm=llm, on_event=on_event, llm_fallback=False,
+        )
+        card = await qa.sim_text("这个项目的经费预算是多少？")
+        await asyncio.sleep(0.1)
+        assert card is not None and card["evidence"] == []
+        assert "稿本未提及" in card["spoken"]
+        assert not llm.calls
+        assert not [e for e in events if e.get("type") == "qa_hint_update"]
+        await qa.close()
+
+    asyncio.run(run())
+
+
 def test_apply_llm_refinement_validates_json():
     card = build_hint_card("这个系统的创新点是什么？", make_script())
     raw = "```json\n{\"keywords\":[\"创新点\",\"双速识别\"],\"points\":[\"讲双速识别\",\"讲闲时预取\"],\"spoken\":\"创新点，讲双速识别和闲时预取。\"}\n```"
@@ -259,6 +340,24 @@ class FakeQACompleteLLM:
             "{\"keywords\":[\"创新点\",\"双速识别\"],\"points\":[\"讲双速识别\",\"讲闲时预取\"],"
             "\"spoken\":\"创新点，讲双速识别和闲时预取。\"}",
             "fake-model",
+            "ollama",
+        )
+
+    def status(self):
+        return {"available": True}
+
+
+class FakeQAFallbackLLM:
+    def __init__(self):
+        self.calls = []
+
+    async def complete(self, system_prompt, user_prompt, *, timeout_s=60.0, temperature=0.1, max_tokens=1400):
+        self.calls.append((system_prompt, user_prompt, timeout_s))
+        return (
+            "{\"keywords\":[\"经费预算\",\"分配原则\"],\"points\":[\"说明预算口径\",\"按模块优先级分配\",\"预留联调与测试余量\"],"
+            "\"detailed_answer\":\"这类问题答辩稿没有直接数据，应说明预算口径，并按核心模块、联调和测试的优先级分配，具体金额请以项目实际预算为准。\","
+            "\"spoken\":\"经费预算稿本未写，说明口径和分配原则，不要报具体金额。\"}",
+            "fake-fallback",
             "ollama",
         )
 

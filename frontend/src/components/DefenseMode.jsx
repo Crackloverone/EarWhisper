@@ -530,7 +530,7 @@ export default function DefenseMode({
               <span className="qa-assist-icon"><MessageSquareText size={17} /></span>
               <div>
                 <h3>{effPhase === 'ended' ? '本场问答记录' : '答辩问答助听'}</h3>
-                <p>实时捕捉评委问题 → 提炼具体回答关键点与详细回答 → 耳返直接播报要点；主讲人开口回答会自动跳过</p>
+                <p>实时捕捉评委问题 → 优先检索稿本；稿本未覆盖时可调用本地模型补充 → 耳返直接播报要点；主讲人开口回答会自动跳过</p>
               </div>
             </div>
             <span className="qa-count-chip">{effQaCards.length} 个问题</span>
@@ -561,7 +561,9 @@ export default function DefenseMode({
                     <div className="qa-card-head">
                       <div className="qa-card-badges">
                         <span className="qa-type-badge">{card.type_label || '综合追问'}</span>
-                        {card.llm_used ? <span className="qa-llm-badge">LLM 压缩</span> : <span className="qa-rule-badge">规则版</span>}
+                        {card.answer_source === 'llm_fallback'
+                          ? <span className="qa-llm-badge">LLM 补充</span>
+                          : card.llm_used ? <span className="qa-llm-badge">LLM 压缩</span> : <span className="qa-rule-badge">规则版</span>}
                         {isLatest ? <span className="qa-now-badge">最新</span> : null}
                       </div>
                       <span className="qa-card-time">{fmtCardTime(card.created_at)}</span>
@@ -589,7 +591,11 @@ export default function DefenseMode({
                           ))}
                         </ul>
                       ) : (
-                        <p>稿本未检索到直接依据：建议坦诚说明研究边界，不要编造数据。</p>
+                        <p>
+                          {card.answer_source === 'llm_fallback'
+                            ? '稿本未检索到直接依据，以下内容由大模型补充，请结合项目实际核对，不要照搬不确定的数据。'
+                            : '稿本未检索到直接依据：建议坦诚说明研究边界，不要编造数据。'}
+                        </p>
                       )}
                     </div>
                     {card.detailed_answer ? (

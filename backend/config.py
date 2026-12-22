@@ -179,7 +179,10 @@ class Settings:
     # 答辩问答助听：qa 阶段捕捉评委问题关键词、题型与稿本依据，生成耳返短提示
     qa_assist_enabled: bool = field(default_factory=lambda: os.getenv("EAR_QA_ASSIST", "1") not in ("0", "false", "False"))
     qa_assist_llm: bool = field(default_factory=lambda: os.getenv("EAR_QA_ASSIST_LLM", "1") not in ("0", "false", "False"))
+    # 稿本无依据时是否允许调用本地大模型生成“模型补充”回答（明确标注非稿本依据，可关闭）
+    qa_assist_llm_fallback: bool = field(default_factory=lambda: os.getenv("EAR_QA_ASSIST_LLM_FALLBACK", "1") not in ("0", "false", "False"))
     qa_assist_llm_timeout_s: float = field(default_factory=lambda: _env_float("EAR_QA_ASSIST_LLM_TIMEOUT", 4.0))
+    qa_assist_fallback_timeout_s: float = field(default_factory=lambda: _env_float("EAR_QA_ASSIST_FALLBACK_TIMEOUT", 8.0))
     qa_assist_presenter_threshold: float = field(default_factory=lambda: _env_float("EAR_QA_PRESENTER_THRESHOLD", 0.36))
     qa_assist_settle_s: float = field(default_factory=lambda: _env_float("EAR_QA_SETTLE_S", 0.75))
 

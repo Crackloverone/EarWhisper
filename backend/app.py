@@ -308,6 +308,7 @@ async def health():
                 "defense_minutes_llm_available": bool(getattr(llm, "ollama_ok", False) or getattr(llm, "api_ok", False)),
                 "qa_assist": bool(settings.qa_assist_enabled),
                 "qa_assist_llm": bool(settings.qa_assist_llm),
+                "qa_assist_llm_fallback": bool(getattr(settings, "qa_assist_llm_fallback", True)),
                 "qa_assist_question_types": "stress|experiment|innovation|concept|method|workload|limitation|general",
             },
         },

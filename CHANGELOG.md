@@ -4,6 +4,22 @@
 
 ---
 
+## 新增 —— 2026-12-22（UTC+8，稿本外问题调用大模型补充回答）
+
+**背景**：答辩稿没有覆盖评委追问时，问答助听原先只能提示“稿本未提及，如实说明，别编造”。新增可选的 LLM 兜底回答：优先查稿本，稿本无依据且本地/兼容大模型可用时，调用大模型给出明确标注的“模型补充”回答。
+
+### 改动
+- `backend/qa_assist.py`：
+  - 新增 `_LLM_FALLBACK_SYSTEM` 与 `apply_llm_fallback`：要求回答与问题同语言、明确标注“模型补充（非稿本依据）”、禁止编造个人经历/实验数据/文献；输出关键词、回答关键点、详细回答、耳返短句，耳返短句自动加“模型补充：”前缀。
+  - `QAAssistant` 新增 `llm_fallback` / `fallback_timeout_s` 参数：只有稿本无依据且开关开启时才调用大模型；有依据仍走原有稿本压缩，不改变稿本优先链路；超时、格式错误或模型不可用时保留“稿本未提及”兜底卡；同一问题仍缓存避免重复调用。
+  - `build_hint_card` 新增 `answer_source`（script / none）与 `grounded` 字段；模型补充成功后标记 `answer_source=llm_fallback`、`grounded=false`、`confidence=low`。
+- `backend/config.py`：新增 `qa_assist_llm_fallback`（`EAR_QA_ASSIST_LLM_FALLBACK`，默认开启，设为 0 关闭）与 `qa_assist_fallback_timeout_s`（`EAR_QA_ASSIST_FALLBACK_TIMEOUT`，默认 8 秒）；`/api/health` 的 features 增加 `qa_assist_llm_fallback`。
+- `frontend/src/components/DefenseMode.jsx`：模型补充卡片显示「LLM 补充」徽标，稿本依据空态提示改为“以下内容由大模型补充，请结合项目实际核对”，并重新构建 `frontend/dist`。
+- `使用手册.md`：补充模型补充行为、标注与开关说明。
+- `tests/test_qa_assist.py`：新增模型补充 JSON 校验、稿本外问题异步更新与缓存、关闭开关不调用模型等回归测试。
+
+---
+
 ## 修复 —— 2026-12-22（UTC+8，补齐 GitHub Actions 后端测试依赖）
 
 **背景**：推送 `feat/local-optimizations` 后 GitHub Actions 的前端构建通过，但后端测试在 Linux 环境失败 6 项：答辩问答关键词/稿本检索测试缺少中文分词词典结果，语音唤醒同音字测试缺少拼音声调判断。
