@@ -31,12 +31,12 @@ SYSTEM_PROMPT = """你是高校课程答辩纪要整理助手。你会收到三�
 {
   "summary": "100-200字的答辩整体摘要",
   "corrections": [{"before":"原始错词","after":"修正词","reason":"同音/术语/近音"}],
-  "presentation": ["学生汇报要点1","要点2"],
-  "questions": [{"question":"老师提问原文","answer":"学生回答要点","speaker":"老师/未确认"}],
+  "presentation": ["仅限汇报阶段的学生要点1","要点2"],
+  "questions": [{"question":"老师提问原文","answer":"紧随其后的答辩阶段学生回答要点","speaker":"老师/未确认"}],
   "suggestions": ["老师建议或点评要点"],
   "todos": ["答辩后需要修改/补充的事项"]
 }
-其中 corrections 最多 20 条；没有内容的数组保持 []。"""
+其中 corrections 最多 20 条；没有内容的数组保持 []。答辩阶段的学生回答必须放入对应 questions[].answer，不能放入 presentation。questions 按现场时间顺序排列，形成一个个 Q&A。"""
 
 
 def _fmt_ms(ms) -> str:
@@ -51,31 +51,152 @@ def _role_label(role: str) -> str:
     return {"student": "学生", "teacher": "老师", "other": "其他", "unknown": "未确认"}.get(role or "unknown", "未确认")
 
 
-def _fallback_minutes(segments: list[dict]) -> dict:
+def _phase_ranges(phases: list[dict] | None) -> list[tuple[int, int | None, str]]:
+    """把答辩阶段记录转换成按录音偏移量排序的区间。"""
+    rows = []
+    for item in phases or []:
+        phase = str(item.get("phase") or "").strip()
+        if not phase:
+            continue
+        try:
+            offset = max(0, int(item.get("audio_offset_ms") or 0))
+        except Exception:
+            continue
+        rows.append((offset, phase))
+    rows.sort(key=lambda x: x[0])
+    return [(start, rows[i + 1][0] if i + 1 < len(rows) else None, phase)
+            for i, (start, phase) in enumerate(rows)]
+
+
+def _segment_phase(seg: dict, ranges: list[tuple[int, int | None, str]]) -> str:
+    if not ranges:
+        return ""
+    try:
+        start = int(seg.get("start_ms") or 0)
+    except Exception:
+        start = 0
+    current = ""
+    for lo, hi, phase in ranges:
+        if start >= lo and (hi is None or start < hi):
+            current = phase
+        elif start < lo:
+            break
+    return current
+
+
+def _is_question_text(text: str) -> bool:
+    return any(k in text for k in ("?", "？", "提问", "问一下", "为什么", "怎么", "如何", "是否", "能不能",
+                                   "你这个", "你的", "等一下", "什么模型", "什么方法", "怎么样"))
+
+
+def _qa_start_index(segments: list[dict], ranges: list[tuple[int, int | None, str]]) -> int | None:
+    """阶段偏移缺失或全为 0 时，从第一条明确问题推断 QA 起点。"""
+    qa_ranges = [(lo, hi) for lo, hi, phase in ranges if phase == "qa"]
+    if not qa_ranges or any(lo > 0 for lo, _ in qa_ranges):
+        return None
+    for index, seg in enumerate(segments):
+        text = (seg.get("text") or "").strip()
+        if index > 0 and text and _is_question_text(text):
+            return index
+    return None
+
+
+def _is_qa_segment(seg: dict, index: int, ranges: list[tuple[int, int | None, str]], inferred_start: int | None) -> bool:
+    if inferred_start is not None:
+        return index >= inferred_start
+    return _segment_phase(seg, ranges) == "qa"
+
+
+def _fallback_minutes(segments: list[dict], phases: list[dict] | None = None) -> dict:
     presentation: list[str] = []
     questions: list[dict] = []
     suggestions: list[str] = []
-    for seg in segments:
+    ranges = _phase_ranges(phases)
+    inferred_start = _qa_start_index(segments, ranges)
+    pending: list[dict] = []
+    for index, seg in enumerate(segments):
         text = (seg.get("text") or "").strip()
         if not text:
             continue
         role = seg.get("role") or "unknown"
         label = seg.get("speaker_label") or _role_label(role)
-        if role == "student":
+        phase = _segment_phase(seg, ranges)
+        in_qa = _is_qa_segment(seg, index, ranges, inferred_start)
+        if role == "student" and not in_qa:
             presentation.append(text)
+        elif role == "student" and in_qa:
+            if pending:
+                pending[-1]["answer"] = (pending[-1]["answer"] + " " + text).strip()
+            else:
+                # 没有前置问题时保留在问答区，避免把答辩回答误归入汇报。
+                questions.append({"question": "（问题未识别）", "answer": text, "speaker": "未确认"})
         elif role == "teacher":
-            if any(k in text for k in ("?", "？", "提问", "问一下", "为什么", "怎么", "如何", "是否", "能不能")):
+            if in_qa and _is_question_text(text):
+                if pending and not pending[-1]["answer"]:
+                    pending[-1]["question"] = (pending[-1]["question"] + " " + text).strip()
+                else:
+                    item = {"question": text, "answer": "", "speaker": label}
+                    questions.append(item)
+                    pending.append(item)
+            elif in_qa:
+                suggestions.append(text)
+            elif _is_question_text(text):
                 questions.append({"question": text, "answer": "", "speaker": label})
             else:
                 suggestions.append(text)
         else:
-            questions.append({"question": text, "answer": "", "speaker": label})
+            if in_qa:
+                if _is_question_text(text):
+                    if pending and not pending[-1]["answer"]:
+                        pending[-1]["question"] = (pending[-1]["question"] + " " + text).strip()
+                    else:
+                        item = {"question": text, "answer": "", "speaker": label}
+                        questions.append(item)
+                        pending.append(item)
+                elif pending:
+                    pending[-1]["answer"] = (pending[-1]["answer"] + " " + text).strip()
+                else:
+                    questions.append({"question": "（问题未识别）", "answer": text, "speaker": label})
+            else:
+                presentation.append(text)
     summary = "；".join((presentation or [s.get("text", "") for s in segments if s.get("text")])[:3])
     return {
         "summary": (summary[:220] + ("…" if len(summary) > 220 else "")) or "尚未生成答辩摘要",
         "corrections": [], "presentation": presentation, "questions": questions,
         "suggestions": suggestions, "todos": [],
     }
+
+
+def _apply_phase_boundary(minutes: dict, segments: list[dict], phases: list[dict] | None) -> dict:
+    """在有阶段记录时，确保 QA 阶段学生语音进入 Q&A，而不是汇报列表。"""
+    ranges = _phase_ranges(phases)
+    if not ranges or not any(phase == "qa" for _, _, phase in ranges):
+        return minutes
+    inferred_start = _qa_start_index(segments, ranges)
+    qa_student = [(seg.get("text") or "").strip() for index, seg in enumerate(segments)
+                  if _is_qa_segment(seg, index, ranges, inferred_start) and seg.get("role") == "student"
+                  and (seg.get("text") or "").strip()]
+    if not qa_student:
+        return minutes
+    # 过滤模型误放进汇报内容的 QA 学生原文，保留真正汇报阶段的学生内容。
+    kept = []
+    for item in minutes.get("presentation") or []:
+        text = str(item).strip()
+        if text and not any(text == answer or text in answer or answer in text for answer in qa_student):
+            kept.append(text)
+    minutes["presentation"] = kept
+    # 如果模型没有提供回答，按录音顺序把 QA 阶段的学生回答补到最近的问题后面。
+    questions = minutes.get("questions") or []
+    for answer in qa_student:
+        if any(answer == str(q.get("answer") or "").strip() or answer in str(q.get("answer") or "") for q in questions):
+            continue
+        target = next((q for q in reversed(questions) if not str(q.get("answer") or "").strip()), None)
+        if target is not None:
+            target["answer"] = answer
+        else:
+            questions.append({"question": "（问题未识别）", "answer": answer, "speaker": "未确认"})
+    minutes["questions"] = questions
+    return minutes
 
 
 def _extract_json(text: str) -> dict | None:
@@ -138,15 +259,19 @@ def _normalize_llm_obj(obj: dict) -> dict:
     }
 
 
-def build_prompt(segments: list[dict], script_text: str, terms: list[str]) -> str:
+def build_prompt(segments: list[dict], script_text: str, terms: list[str], phases: list[dict] | None = None) -> str:
     lines = []
-    for seg in segments:
+    ranges = _phase_ranges(phases)
+    inferred_start = _qa_start_index(segments, ranges)
+    for index, seg in enumerate(segments):
         text = (seg.get("text") or "").strip()
         if not text:
             continue
         label = seg.get("speaker_label") or _role_label(seg.get("role") or "unknown")
         role = _role_label(seg.get("role") or "unknown")
-        lines.append(f"[{_fmt_ms(seg.get('start_ms'))}][{label}·{role}] {text}")
+        phase = "qa" if _is_qa_segment(seg, index, ranges, inferred_start) else ("presentation" if ranges else "")
+        phase_label = f"·{phase}" if phase else ""
+        lines.append(f"[{_fmt_ms(seg.get('start_ms'))}][{label}·{role}{phase_label}] {text}")
     transcript = "\n".join(lines)[:12000] or "（无可用转写）"
     script = (script_text or "（未提供答辩稿）").strip()[:6000]
     term_text = "、".join([t for t in (terms or []) if t][:120]) or "（未提供术语库）"
@@ -182,6 +307,14 @@ async def generate_minutes(offline, llm, run_id: str, script_text: str = "", *, 
     segments = detail.get("segments") or []
     session = detail.get("session") or {}
     title = session.get("title") or "答辩"
+    phases: list[dict] = []
+    try:
+        mgr = getattr(offline, "mgr", None)
+        sid = detail.get("run", {}).get("session_id")
+        if mgr is not None and sid:
+            phases = mgr.list_phases(sid) or []
+    except Exception:
+        phases = []
     if not force:
         cached = load_minutes(run_id)
         if cached and cached.get("status") == "ok" and cached.get("llm_used"):
@@ -197,7 +330,7 @@ async def generate_minutes(offline, llm, run_id: str, script_text: str = "", *, 
                 terms.append(t)
     except Exception:
         pass
-    fallback = _fallback_minutes(segments)
+    fallback = _fallback_minutes(segments, phases)
     payload = {
         "status": "ok", "run_id": run_id, "session_id": detail.get("run", {}).get("session_id"),
         "title": title, "generated_at": time.time(), "llm_used": False, "provider": "", "model": "",
@@ -206,7 +339,7 @@ async def generate_minutes(offline, llm, run_id: str, script_text: str = "", *, 
     }
     if llm is not None:
         try:
-            prompt = build_prompt(segments, script_text, terms)
+            prompt = build_prompt(segments, script_text, terms, phases)
             raw, model, provider = await llm.complete(SYSTEM_PROMPT, prompt, timeout_s=90.0,
                                                        temperature=0.1, max_tokens=1600)
             obj = _extract_json(raw)
@@ -217,6 +350,7 @@ async def generate_minutes(offline, llm, run_id: str, script_text: str = "", *, 
                 payload["provider"] = provider
                 payload["model"] = model
                 payload["algorithm"] = "llm_correction_with_script_and_terms"
+                _apply_phase_boundary(payload, segments, phases)
             else:
                 payload["error"] = "大模型返回内容不是合法 JSON，已使用确定性规则整理"
                 payload["algorithm"] = "deterministic_fallback"

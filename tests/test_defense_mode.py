@@ -120,6 +120,71 @@ def test_minutes_fallback_and_llm_paths(tmp_path, monkeypatch):
     saved = defense_minutes.load_minutes("run_test")
     assert saved and saved["llm_used"] is True
 
+
+def test_minutes_keeps_qa_student_answers_out_of_presentation(tmp_path, monkeypatch):
+    monkeypatch.setattr(defense_minutes, "MINUTES_DIR", tmp_path)
+    detail = {
+        "run": {"run_id": "run_qa", "session_id": "sid_qa"},
+        "session": {"title": "答辩"},
+        "segments": [
+            {"start_ms": 0, "text": "下面汇报系统设计", "role": "student", "speaker_label": "学生"},
+            {"start_ms": 1000, "text": "你的系统如何降噪？", "role": "teacher", "speaker_label": "评委"},
+            {"start_ms": 2000, "text": "我们使用深度神经网络进行降噪", "role": "student", "speaker_label": "学生"},
+            {"start_ms": 3000, "text": "聚类怎么区分你和老师？", "role": "teacher", "speaker_label": "评委"},
+            {"start_ms": 4000, "text": "根据汇报阶段建立的主讲人声纹区分", "role": "student", "speaker_label": "学生"},
+        ],
+    }
+
+    class StubMgr:
+        def list_phases(self, session_id):
+            return [
+                {"phase": "presentation", "audio_offset_ms": 0},
+                {"phase": "qa", "audio_offset_ms": 1000},
+                {"phase": "feedback", "audio_offset_ms": 5000},
+            ]
+
+    class StubOffline:
+        mgr = StubMgr()
+        def get_run(self, run_id):
+            return detail
+        def list_terms(self, include_disabled=True):
+            return {"terms": []}
+
+    out = asyncio.run(defense_minutes.generate_minutes(StubOffline(), None, "run_qa", script_text="答辩稿"))
+    assert out["presentation"] == ["下面汇报系统设计"]
+    assert len(out["questions"]) == 2
+    assert out["questions"][0]["answer"] == "我们使用深度神经网络进行降噪"
+    assert out["questions"][1]["answer"] == "根据汇报阶段建立的主讲人声纹区分"
+
+
+def test_minutes_infers_qa_boundary_when_phase_offsets_are_zero(tmp_path, monkeypatch):
+    monkeypatch.setattr(defense_minutes, "MINUTES_DIR", tmp_path)
+    detail = {
+        "run": {"run_id": "run_zero", "session_id": "sid_zero"},
+        "session": {"title": "答辩"},
+        "segments": [
+            {"start_ms": 1000, "text": "各位老师好，下面介绍系统", "role": "unknown"},
+            {"start_ms": 5000, "text": "你这个系统效果怎么样", "role": "unknown"},
+            {"start_ms": 7000, "text": "我们使用深度神经网络降噪", "role": "unknown"},
+        ],
+    }
+
+    class StubMgr:
+        def list_phases(self, session_id):
+            return [{"phase": "presentation", "audio_offset_ms": 0}, {"phase": "qa", "audio_offset_ms": 0}]
+
+    class StubOffline:
+        mgr = StubMgr()
+        def get_run(self, run_id):
+            return detail
+        def list_terms(self, include_disabled=True):
+            return {"terms": []}
+
+    out = asyncio.run(defense_minutes.generate_minutes(StubOffline(), None, "run_zero"))
+    assert out["presentation"] == ["各位老师好，下面介绍系统"]
+    assert out["questions"][0]["question"] == "你这个系统效果怎么样"
+    assert out["questions"][0]["answer"] == "我们使用深度神经网络降噪"
+
 def test_defense_auto_flow_detects_end_phrase_and_script_finished():
     from backend.defense_flow import detect_auto_qa, detect_end_phrase
 
