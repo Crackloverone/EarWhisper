@@ -72,9 +72,36 @@ try {
       }
       Write-Host "新版本将使用：$base" -ForegroundColor Green
     } else {
-      Write-Host "耳语提词已在运行：$base（v$runningVersion）" -ForegroundColor Green
-      if (-not $NoBrowser) { Start-Process $base }
-      exit 0
+      # 版本号相同也可能是「改代码前启动的旧进程」（uvicorn 无 --reload 不会热加载）。
+      # 比较源码最后修改时间与进程启动时间：若源码更新，自动替换旧进程，确保新功能真正生效。
+      $staleProcess = $false
+      $ownerConn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($ownerConn) {
+        $ownerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($ownerConn.OwningProcess)" -ErrorAction SilentlyContinue
+        $procCmd = if ($ownerProc) { [string]$ownerProc.CommandLine } else { "" }
+        if ($procCmd -match 'uvicorn' -and $procCmd -match 'backend\.app:app') {
+          $procStart = $null
+          try { $procStart = [Management.ManagementDateTimeConverter]::ToDateTime($ownerProc.CreationDate) } catch {}
+          if (-not $procStart) { try { $procStart = $ownerProc.CreationDate } catch {} }
+          $latestSrc = Get-ChildItem -LiteralPath (Join-Path $Root 'backend') -Filter '*.py' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($procStart -and $latestSrc -and $latestSrc.LastWriteTime -gt ([datetime]$procStart).AddSeconds(1)) {
+            $staleProcess = $true
+            Write-Host "检测到端口 $Port 上的后端进程启动早于最新代码修改时间（运行的是旧代码，未加载最近修复）。" -ForegroundColor Yellow
+            Write-Host "正在自动停止旧后端进程 PID=$($ownerConn.OwningProcess) 并以最新代码重启……" -ForegroundColor Yellow
+            Stop-Process -Id $ownerConn.OwningProcess -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 30; $i++) {
+              if (-not (Test-PortListening $Port)) { break }
+              Start-Sleep -Milliseconds 300
+            }
+          }
+        }
+      }
+      if (-not $staleProcess) {
+        Write-Host "耳语提词已在运行最新代码：$base（v$runningVersion）" -ForegroundColor Green
+        if (-not $NoBrowser) { Start-Process $base }
+        exit 0
+      }
     }
   }
 } catch {}

@@ -97,6 +97,9 @@ def detect_auto_qa(payload: dict[str, Any]) -> dict[str, Any] | None:
     ptype = str(payload.get("type") or "")
     if ptype == "align" and payload.get("finished"):
         return {"reason": "script_finished", "phrase": "", "text": ""}
+    if ptype in ("end_phrase_kws", "end_phrase_detected"):
+        phrase = str(payload.get("phrase") or payload.get("keyword") or "我的演讲到此结束")
+        return {"reason": "end_phrase", "phrase": phrase, "text": phrase}
     if ptype in ("asr", "heard"):
         texts = []
         for key in ("final", "partial", "heard", "text"):

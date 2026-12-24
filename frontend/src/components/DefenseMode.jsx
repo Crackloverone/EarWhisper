@@ -175,8 +175,9 @@ export default function DefenseMode({
               audio.play().catch(() => {})
             } catch (e) { /* 浏览器阻止自动播放时保留文字提示 */ }
           }
-        } else if (msg.type === 'whisper_cancel') {
+        } else if (msg.type === 'whisper_cancel' || msg.type === 'end_phrase_kws' || msg.type === 'end_phrase_detected') {
           if (whisperAudioRef.current) { try { whisperAudioRef.current.pause() } catch (e) { /* ignore */ } }
+          if (msg.type === 'end_phrase_kws' && onToast) onToast('KWS 已识别结束口令，立即停播并切入答辩问答')
         } else if (msg.type === 'defense_state') {
           if (msg.session_id) setActiveSid(msg.session_id)
           if (msg.phase) setActivePhase(msg.phase)

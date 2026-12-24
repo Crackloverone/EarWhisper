@@ -1,0 +1,2 @@
+FROM "D:/Xuzj/ky/Project/ear/models/lora_merged_05b"
+PARAMETER temperature 0.2

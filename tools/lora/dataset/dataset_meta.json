@@ -1,0 +1,31 @@
+{
+  "samples": 143,
+  "by_task": {
+    "condense": 93,
+    "brain": 30,
+    "condense_en": 8,
+    "condense_batch": 12
+  },
+  "by_origin": {
+    "rule_teacher": 46,
+    "rule_brain_verified": 30,
+    "teacher:qwen2.5:3b": 47,
+    "en_mix": 8,
+    "rule_teacher_batch": 12
+  },
+  "teacher_accepted_single": 93,
+  "rule_fallback_single": 0,
+  "heldout_excluded_titles": [
+    "婚礼致辞 · 致最好的朋友",
+    "演讲 · 理想与信念",
+    "面试 · 一分钟自我介绍"
+  ],
+  "heldout_script_ids": [
+    "en_speech",
+    "mixed_tech",
+    "zh_defense",
+    "zh_lecture"
+  ],
+  "data_note": "训练样本标签全部由本地 qwen2.5:3b 教师蒸馏或确定性规则生成并经现有语义护栏校验，属合成教学样本（非真人语料）；基准测试集 SCRIPT_TEXTS 与三篇留出稿本严格未参与训练。",
+  "created_at": "2026-12-24 13:17:59"
+}

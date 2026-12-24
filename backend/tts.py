@@ -26,6 +26,7 @@ ENGINE_LABELS = {
     "piper": "Piper 神经语音",
     "piper_en": "English Piper",
     "melo": "MeloTTS 神经语音",
+    "kokoro": "Kokoro-82M 神经语音",
 }
 
 _SPEED_FACTORS = {-1: -0.08, 0: 0.0, 1: 0.08}
@@ -356,6 +357,8 @@ class TTSService:
             return Path(settings.tts_piper_dir)
         if prof["engine"] == "piper_en":
             return Path(settings.models_dir) / prof["subdir"]
+        if prof["engine"] == "kokoro":
+            return Path(settings.tts_kokoro_dir)
         return Path(settings.tts_model_dir)
 
     def _load_engines(self) -> None:
@@ -373,6 +376,50 @@ class TTSService:
             root = self._root_for(prof)
             model = root / prof["model_file"]
             is_melo = prof["engine"] == "melo"
+            is_kokoro = engine_key == "kokoro"
+            if is_kokoro:
+                lex_zh = root / "lexicon-zh.txt"
+                lex_en = root / "lexicon-us-en.txt"
+                required = [model, root / "voices.bin", root / "tokens.txt", lex_zh, root / "dict", root / "espeak-ng-data"]
+                missing = [p.name for p in required if not p.exists()]
+                if missing:
+                    errors.append(f"{prof['name']}：缺少 {', '.join(missing)}（目录 {root}）")
+                    continue
+                try:
+                    kokoro_rules = [root / n for n in ("date-zh.fst", "number-zh.fst", "phone-zh.fst")]
+                    kokoro_rules = [str(p) for p in kokoro_rules if p.exists()]
+                    threads = max(1, min(16, min(int(prof.get("threads", 8)), int(settings.tts_num_threads))))
+                    lex_parts = [str(lex_zh)] + ([str(lex_en)] if lex_en.exists() else [])
+                    cfg = sherpa_onnx.OfflineTtsConfig(
+                        model=sherpa_onnx.OfflineTtsModelConfig(
+                            kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                                model=str(model),
+                                voices=str(root / "voices.bin"),
+                                tokens=str(root / "tokens.txt"),
+                                lexicon=",".join(lex_parts),
+                                data_dir=str(root / "espeak-ng-data"),
+                                dict_dir=str(root / "dict"),
+                            ),
+                            num_threads=threads,
+                            provider="cpu",
+                            debug=False,
+                        ),
+                        rule_fsts=",".join(kokoro_rules) if kokoro_rules else "",
+                        max_num_sentences=1,
+                    )
+                    t0 = time.perf_counter()
+                    tts = sherpa_onnx.OfflineTts(cfg)
+                    self._engines[engine_key] = {
+                        "tts": tts,
+                        "tts_spec": None,  # Kokoro 合成较重，走主声道 + 前瞻低优先级队列，不额外复制模型占内存
+                        "sample_rate": int(tts.sample_rate),
+                        "label": ENGINE_LABELS.get(engine_key, engine_key),
+                        "load_ms": int((time.perf_counter() - t0) * 1000),
+                    }
+                    labels.append(ENGINE_LABELS.get(engine_key, engine_key))
+                except Exception as exc:
+                    errors.append(f"{prof['name']}：Kokoro 加载失败 {exc}")
+                continue
             # sherpa-onnx 2.x 已移除内置 espeak 前端，Piper（中文/英文）统一走 lexicon.txt
             # （英文模型使用 lexicon-en-us.txt，保存为 lexicon.txt）
             required = [model, root / "lexicon.txt", root / "tokens.txt"]
@@ -468,7 +515,8 @@ class TTSService:
     def cache_key(self, text: str, voice: str = DEFAULT_VOICE, speed: int = 0) -> str:
         prof = self._profile(voice)
         factor = self._speed_factor(prof, speed)
-        ver = "whisper-neural-v3" if prof["engine"] == "piper_en" else "whisper-neural-v2"
+        ver = ("whisper-kokoro-v1" if prof["engine"] == "kokoro"
+               else ("whisper-neural-v3" if prof["engine"] == "piper_en" else "whisper-neural-v2"))
         raw = (f"{ver}|{prof['engine']}|{prof['subdir']}|{prof.get('speaker_id', 0)}|"
                f"{factor:.2f}|{prof['id']}|{text.strip()}")
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]

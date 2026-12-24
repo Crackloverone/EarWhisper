@@ -4,16 +4,39 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 from dataclasses import dataclass, asdict
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 
+from .brain_coach import (
+    BRAIN_SYSTEM_PROMPT,
+    BRAIN_SYSTEM_PROMPT_EN,
+    BrainCard,
+    build_brain_prompt,
+    compose_brain_card,
+    infer_cue_role,
+    parse_brain_response,
+    rule_brain_card,
+)
+from .condensed_hints import (
+    CONDENSE_SYSTEM_PROMPT,
+    CONDENSE_SYSTEM_PROMPT_EN,
+    CondensedHint,
+    build_condense_prompt,
+    parse_condensed_response,
+)
 from .config import settings
 from .lang import is_english_dominant
 from .script_model import ScriptModel, normalize_for_script, normalize_text
+from .structured_output import (
+    BRAIN_JSON_SCHEMA,
+    CONDENSE_JSON_SCHEMA,
+    complete_with_schema,
+)
 
 SYSTEM_PROMPT = (
     "你是耳返提词器。请把用户给出的「紧接其后的原稿」从第一个字开始原样念出来，最多22个字，"
@@ -167,6 +190,17 @@ class LLMService:
         self._warming = False
         self._client: Optional[httpx.AsyncClient] = None
         self._checked_at = 0.0
+        # 精炼关键词模式：按讲稿预生成的提示、就绪标记与后台任务
+        self._condensed_cache: dict[str, dict[int, CondensedHint]] = {}
+        self._condensed_ready: set[str] = set()
+        self._condensed_tasks: dict[str, asyncio.Task] = {}
+        self._condensed_models: dict[str, str] = {}
+        # 提词大脑 · 私人表达搭档：非逐字的搭档提词卡缓存与预生成任务
+        self._brain_cache: dict[str, dict[int, BrainCard]] = {}
+        self._brain_llm_fields: dict[str, dict[int, dict[str, str]]] = {}
+        self._brain_tasks: dict[str, asyncio.Task] = {}
+        self._brain_models: dict[str, str] = {}
+        self._brain_finished: set[str] = set()
 
     async def startup(self) -> None:
         await self.refresh_status()
@@ -177,6 +211,19 @@ class LLMService:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=1.2))
         return self._client
+
+    def active_model_name(self) -> str:
+        """解析当前实际使用的 Ollama 模型：若配置了已注册的 LoRA 模型则优先使用，否则回退默认模型。"""
+        target = (getattr(settings, "lora_model_name", "") or "").strip()
+        if not target or not self.ollama_ok or not getattr(settings, "lora_tasks_enabled", True):
+            return self.ollama_model
+        names = list(self.ollama_models or [])
+        base = target[:-7] if target.endswith(":latest") else target
+        for cand in names:
+            cb = cand[:-7] if cand.endswith(":latest") else cand
+            if cand == target or cb == base:
+                return cand
+        return self.ollama_model
 
     async def refresh_status(self) -> None:
         self._checked_at = time.time()
@@ -246,6 +293,12 @@ class LLMService:
                 "models": self.ollama_models,
                 "prewarmed": self._prewarmed,
                 "warming": self._warming,
+                "json_schema_enabled": bool(getattr(settings, "llm_json_schema_enabled", True)),
+                "lora": {
+                    "configured_model": getattr(settings, "lora_model_name", "") or "",
+                    "active": self.active_model_name() != self.ollama_model,
+                    "resolved_model": self.active_model_name(),
+                },
             },
             "api": {
                 "available": self.api_ok,
@@ -266,6 +319,319 @@ class LLMService:
         if next_cue and (cue_progress >= 0.86 or len(normalize_for_script(remaining, script.language)) <= 3):
             return next_cue.index, (next_cue.text.strip() or next_cue.text)
         return cue.index, (remaining.strip() or cue.text.strip())
+
+    # ---------- 精炼关键词提词：开讲前按段落/句子预生成 ----------
+    @staticmethod
+    def _condensed_key(script: ScriptModel) -> str:
+        raw = f"{script.id}|{getattr(script, 'updated_at', '')}|{script.norm}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def condensed_full_hint(self, script: ScriptModel, cue_index: int) -> Optional[str]:
+        hints = self._condensed_cache.get(self._condensed_key(script))
+        if not hints:
+            return None
+        ci = max(0, min(len(script.cues) - 1, int(cue_index))) if script.cues else 0
+        hint = hints.get(ci)
+        return hint.text if hint is not None else None
+
+    def condensed_hint(self, script: ScriptModel, cue_index: int, pos: Optional[int] = None) -> Optional[str]:
+        """取某句的精炼关键词提示；讲过一部分时只返回还没讲到的关键词。"""
+        hints = self._condensed_cache.get(self._condensed_key(script))
+        if not hints:
+            return None
+        ci = max(0, min(len(script.cues) - 1, int(cue_index))) if script.cues else 0
+        hint = hints.get(ci)
+        if hint is None:
+            return None
+        if pos is not None:
+            cue = script.cues[ci]
+            consumed = max(0, min(cue.char_count, int(pos) - cue.char_start))
+            if consumed > 0:
+                return hint.slice_after(consumed)
+        return hint.text
+
+    def condensed_model_for(self, script: ScriptModel) -> str:
+        return self._condensed_models.get(self._condensed_key(script), "")
+
+    def condensed_progress(self, script: ScriptModel) -> tuple[int, int]:
+        hints = self._condensed_cache.get(self._condensed_key(script)) or {}
+        return len(hints), len(script.cues)
+
+    async def prepare_condensed_hints(self, script: ScriptModel,
+                                      progress_cb: Optional[Callable[[int, int], None]] = None
+                                      ) -> dict[int, CondensedHint]:
+        """提前按段落/句子批量生成关键词提示并缓存，可重复调用且同一稿本只生成一次。"""
+        if not script.cues:
+            return {}
+        key = self._condensed_key(script)
+        if key in self._condensed_ready:
+            hints = self._condensed_cache.get(key) or {}
+            if progress_cb:
+                try:
+                    progress_cb(len(hints), len(script.cues))
+                except Exception:
+                    pass
+            return hints
+        task = self._condensed_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._build_condensed_hints(script, key, progress_cb))
+            self._condensed_tasks[key] = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 失败时保留已经生成的批次；会话会按句回退原句直提
+            return self._condensed_cache.get(key, {})
+        finally:
+            if task.done() and self._condensed_tasks.get(key) is task:
+                self._condensed_tasks.pop(key, None)
+
+    async def _build_condensed_hints(self, script: ScriptModel, key: str,
+                                     progress_cb: Optional[Callable[[int, int], None]] = None
+                                     ) -> dict[int, CondensedHint]:
+        hints = self._condensed_cache.get(key)
+        if hints is None:
+            hints = {}
+            self._condensed_cache[key] = hints
+        total = len(script.cues)
+        if total <= 0:
+            return hints
+        if not (self.ollama_ok or self.api_ok):
+            raise RuntimeError("未配置可用的本地大模型或 API 模型")
+        english = script.language == "en"
+        system_prompt = CONDENSE_SYSTEM_PROMPT_EN if english else CONDENSE_SYSTEM_PROMPT
+        chunk_size = 4 if english else 6
+        cues = list(script.cues)
+        failed_batches = 0
+        for start in range(0, total, chunk_size):
+            batch = cues[start:start + chunk_size]
+            try:
+                raw, model_name, _provider = await complete_with_schema(
+                    self,
+                    system_prompt,
+                    build_condense_prompt(batch, script.language),
+                    schema=CONDENSE_JSON_SCHEMA,
+                    timeout_s=45.0,
+                    temperature=0.2,
+                    max_tokens=900,
+                )
+                cue_texts = {c.index: c.text for c in batch}
+                got = parse_condensed_response(raw, cue_texts, script.language)
+                if got:
+                    hints.update(got)
+                    if model_name:
+                        self._condensed_models[key] = model_name
+                    failed_batches = 0
+                else:
+                    failed_batches += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed_batches += 1
+                self.last_error = f"关键词提词生成失败：{exc}"
+            if progress_cb:
+                try:
+                    progress_cb(len(hints), total)
+                except Exception:
+                    pass
+            if failed_batches >= 2:
+                break
+        if hints:
+            self._condensed_ready.add(key)
+            self._trim_condensed_cache(keep_key=key)
+        if progress_cb:
+            try:
+                progress_cb(len(hints), total)
+            except Exception:
+                pass
+        return hints
+
+    def _trim_condensed_cache(self, keep_key: str, max_items: int = 4) -> None:
+        while len(self._condensed_cache) > max_items:
+            old = next((k for k in self._condensed_cache if k != keep_key and k not in self._condensed_tasks), None)
+            if old is None:
+                break
+            self._condensed_cache.pop(old, None)
+            self._condensed_ready.discard(old)
+            self._condensed_models.pop(old, None)
+
+    # ---------- 提词大脑 · 私人表达搭档：预生成多策略搭档提词卡 ----------
+    @staticmethod
+    def _brain_key(script: ScriptModel) -> str:
+        raw = f"{script.id}|{getattr(script, 'updated_at', '')}|{script.norm}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def _build_rule_map(self, script: ScriptModel) -> dict[int, BrainCard]:
+        cues = list(script.cues)
+        total = len(cues)
+        lang = "en" if script.language == "en" else "zh"
+        out: dict[int, BrainCard] = {}
+        for idx, c in enumerate(cues):
+            prev_t = cues[idx - 1].text if idx > 0 else ""
+            next_t = cues[idx + 1].text if idx + 1 < total else ""
+            role = infer_cue_role(c.text, idx, total, lang)
+            out[c.index] = rule_brain_card(c.index, c.text, prev_t, next_t, role=role, lang=lang)
+        return out
+
+    def _rule_card_single(self, script: ScriptModel, cue_index: int) -> BrainCard:
+        cues = list(script.cues)
+        total = len(cues)
+        ci = max(0, min(total - 1, int(cue_index))) if total else 0
+        c = cues[ci]
+        prev_t = cues[ci - 1].text if ci > 0 else ""
+        next_t = cues[ci + 1].text if ci + 1 < total else ""
+        lang = "en" if script.language == "en" else "zh"
+        role = infer_cue_role(c.text, ci, total, lang)
+        return rule_brain_card(c.index, c.text, prev_t, next_t, role=role, lang=lang)
+
+    def brain_card(self, script: ScriptModel, cue_index: int) -> BrainCard:
+        """取某句搭档提词卡：优先已预生成/合成的卡，未生成句即时给规则搭档卡（O(1) 不阻塞）。"""
+        key = self._brain_key(script)
+        store = self._brain_cache.get(key)
+        if store is not None and cue_index in store:
+            return store[cue_index]
+        if not script.cues:
+            return rule_brain_card(0, "", lang="zh")
+        card = self._rule_card_single(script, cue_index)
+        self._brain_cache.setdefault(key, {})[card.cue_index] = card
+        return card
+
+    def brain_model_for(self, script: ScriptModel) -> str:
+        return self._brain_models.get(self._brain_key(script), "")
+
+    def brain_status(self, script: ScriptModel) -> dict:
+        key = self._brain_key(script)
+        cards = self._brain_cache.get(key) or {}
+        total = len(script.cues)
+        ready = sum(1 for c in cards.values() if c.enriched)
+        task = self._brain_tasks.get(key)
+        running = bool(task is not None and not task.done())
+        return {
+            "ready": ready,
+            "total": total,
+            "finished": key in self._brain_finished,
+            "running": running,
+            "model": self._brain_models.get(key, ""),
+        }
+
+    async def prepare_brain_cards(self, script: ScriptModel,
+                                  progress_cb: Optional[Callable[[int, int], None]] = None,
+                                  force: bool = False) -> dict[int, BrainCard]:
+        """提前分批生成搭档提词卡并合并缓存；同稿本任务去重，失败保留规则搭档卡兜底。"""
+        if not script.cues:
+            return {}
+        key = self._brain_key(script)
+        if key in self._brain_finished and not force:
+            cards = self._brain_cache.get(key) or {}
+            if progress_cb:
+                try:
+                    progress_cb(sum(1 for c in cards.values() if c.enriched), len(script.cues))
+                except Exception:
+                    pass
+            return cards
+        task = self._brain_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._build_brain_cards(script, key, progress_cb))
+            self._brain_tasks[key] = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.last_error = f"提词大脑备课失败：{exc}"
+            return self._brain_cache.get(key, {})
+        finally:
+            if task.done() and self._brain_tasks.get(key) is task:
+                self._brain_tasks.pop(key, None)
+
+    async def _build_brain_cards(self, script: ScriptModel, key: str,
+                                 progress_cb: Optional[Callable[[int, int], None]] = None
+                                 ) -> dict[int, BrainCard]:
+        # 规则基线放在工作线程构建（预热 jieba 分词），避免阻塞实时 ASR 事件循环
+        rules = await asyncio.to_thread(self._build_rule_map, script)
+        store = self._brain_cache.setdefault(key, {})
+        llm_store = self._brain_llm_fields.setdefault(key, {})
+        for ci, rc in rules.items():
+            store[ci] = compose_brain_card(rc, llm_store.get(ci, {}))
+
+        total = len(script.cues)
+        if not (self.ollama_ok or self.api_ok):
+            self.last_error = "未连接本地 Ollama 或 API，当前使用规则搭档提示（可在模型恢复后重进大脑模式刷新）"
+            if progress_cb:
+                try:
+                    progress_cb(sum(1 for c in store.values() if c.enriched), total)
+                except Exception:
+                    pass
+            return store
+
+        english = script.language == "en"
+        system_prompt = BRAIN_SYSTEM_PROMPT_EN if english else BRAIN_SYSTEM_PROMPT
+        chunk_size = 2 if english else 3
+        cues = list(script.cues)
+        failed_batches = 0
+        for start in range(0, total, chunk_size):
+            batch = cues[start:start + chunk_size]
+            # 断点续备：已成功由大模型补写的句子不重复生成，只补未备全的部分
+            if all(c.index in llm_store and store.get(c.index) is not None and store[c.index].enriched for c in batch):
+                continue
+            prev_text = cues[start - 1].text if start > 0 else ""
+            next_text = cues[start + len(batch)].text if start + len(batch) < total else ""
+            context = f"{prev_text} {next_text}"
+            try:
+                raw, model_name, _provider = await complete_with_schema(
+                    self,
+                    system_prompt,
+                    build_brain_prompt(batch, script.language, prev_text, next_text),
+                    schema=BRAIN_JSON_SCHEMA,
+                    timeout_s=40.0,
+                    temperature=0.4,
+                    max_tokens=700 if english else 760,
+                )
+                cue_texts = {c.index: c.text for c in batch}
+                got = parse_brain_response(raw, cue_texts, script.language, context=context,
+                                   nearby_cues={c.index: c.text for c in script.cues})
+                failed_batches = 0
+                if got:
+                    for ci, fields in got.items():
+                        merged = dict(llm_store.get(ci, {}))
+                        merged.update(fields)
+                        llm_store[ci] = merged
+                        store[ci] = compose_brain_card(rules[ci], merged, script.language)
+                    if model_name:
+                        self._brain_models[key] = model_name
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed_batches += 1
+                self.last_error = f"提词大脑备课失败：{exc}"
+            if progress_cb:
+                try:
+                    progress_cb(sum(1 for c in store.values() if c.enriched), total)
+                except Exception:
+                    pass
+            if failed_batches >= 2:
+                break
+        # 只有全部句子都拿到 LLM 搭档卡才封存为“已备完”；部分成功/超时保留续备能力，避免后半篇永久退回规则卡
+        if llm_store and sum(1 for c in store.values() if c.enriched) >= total:
+            self._brain_finished.add(key)
+        self._trim_brain_cache(keep_key=key)
+        if progress_cb:
+            try:
+                progress_cb(sum(1 for c in store.values() if c.enriched), total)
+            except Exception:
+                pass
+        return store
+
+    def _trim_brain_cache(self, keep_key: str, max_items: int = 4) -> None:
+        while len(self._brain_cache) > max_items:
+            old = next((k for k in self._brain_cache if k != keep_key and k not in self._brain_tasks), None)
+            if old is None:
+                break
+            self._brain_cache.pop(old, None)
+            self._brain_llm_fields.pop(old, None)
+            self._brain_models.pop(old, None)
+            self._brain_finished.discard(old)
 
     # ---------- 生成提词 ----------
     async def suggest(self, script: ScriptModel, cue_index: int, pos: int, mode: str = "auto",
@@ -419,19 +785,23 @@ class LLMService:
 
     async def complete(self, system_prompt: str, user_prompt: str, *, timeout_s: float = 60.0,
                        temperature: float = 0.1, max_tokens: int = 1400,
-                       json_mode: bool = False) -> tuple[str, str, str]:
-        """通用长文本补全（答辩纪要整理/术语纠错/证据约束建议）。
+                       json_mode: bool = False,
+                       json_schema: Optional[dict] = None) -> tuple[str, str, str]:
+        """通用长文本补全（答辩纪要整理/术语纠错/证据约束建议/搭档卡/精炼关键词/评分）。
 
         返回 (text, model, provider)，失败抛异常。本地 Ollama 可用时优先本地 Qwen，
         避免已配置 API 时答辩复盘意外走云端；仅本地不可用时才回退 API。
+        json_schema 非空且开启 llm_json_schema_enabled 时，向 Ollama 传 JSON Schema
+        进行解码期结构约束（第一层），业务语义护栏（第二层）由调用方解析器继续执行。
         """
         if not (self.ollama_ok or self.api_ok):
             raise RuntimeError("未配置可用的本地大模型或 API 模型")
         timeout = httpx.Timeout(max(5.0, float(timeout_s)), connect=3.0)
         client = self._get_client()
         if self.ollama_ok:
+            model_name = self.active_model_name()
             payload = {
-                "model": self.ollama_model,
+                "model": model_name,
                 "stream": False,
                 "keep_alive": "30m",
                 "messages": [
@@ -445,13 +815,21 @@ class LLMService:
                     "top_p": 0.8,
                 },
             }
-            if json_mode:
+            if json_schema is not None and getattr(settings, "llm_json_schema_enabled", True):
+                payload["format"] = json_schema
+            elif json_mode or json_schema is not None:
                 payload["format"] = "json"
             r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload, timeout=timeout)
+            if r.status_code == 404 and model_name != self.ollama_model:
+                # 配置的 LoRA 模型未在 Ollama 注册（或已被清理），自动回退默认模型
+                model_name = self.ollama_model
+                payload["model"] = model_name
+                r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload, timeout=timeout)
             r.raise_for_status()
             data = r.json()
             text = (data.get("message") or {}).get("content", "")
-            return text.strip(), self.ollama_model, "ollama"
+            self.last_model_used = model_name
+            return text.strip(), model_name, "ollama"
         if self.api_ok:
             base = settings.openai_base_url.rstrip("/")
             if not base.endswith("/v1") and "/chat/completions" not in base:
@@ -469,6 +847,8 @@ class LLMService:
                     {"role": "user", "content": user_prompt},
                 ],
             }
+            if json_mode or json_schema is not None:
+                payload["response_format"] = {"type": "json_object"}
             headers = {"Authorization": f"Bearer {settings.openai_api_key}"}
             r = await client.post(url, json=payload, headers=headers, timeout=timeout)
             r.raise_for_status()
@@ -478,6 +858,10 @@ class LLMService:
         raise RuntimeError("未配置可用的本地大模型或 API 模型")
 
     async def close(self) -> None:
+        for task in list(self._condensed_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._condensed_tasks.clear()
         if self._client and not self._client.is_closed:
             await self._client.aclose()
 

@@ -19,12 +19,35 @@ from .aligner import AlignResult, ScriptAligner
 from .asr import SileroVAD, SpeechEngine
 from .config import DEFAULT_VOICE, VOICE_PROFILES, settings
 from .hotwords import build_hotword_bias
+from .recite_coach import (
+    COACH_STAGE_META,
+    generate_semantic_cues_async,
+    has_hesitation,
+    plan_coach_levels,
+    role_based_cue,
+)
+from .brain_coach import (
+    BRAIN_PERSONAS,
+    BrainCard,
+    BrainChoice,
+    lookahead_candidates,
+    rule_brain_card,
+    select_brain_hint,
+)
 from .llm import Hint, LLMService
 from .script_model import ScriptModel, normalize_for_script, normalize_text
 from .lang import detect_script_language, detect_text_language, is_english_dominant
 from .semantic import SemanticMatcher
 from .speaker import SpeakerGate, SpeakerVerifier
 from .tts import TTSService
+from . import overlap as _overlap_preload  # noqa: F401  主线程模块导入时预载 onnxruntime，避免运行期音频线程懒加载 DLL
+from .self_test import (
+    SemanticStallDetector, build_cue_outline, build_self_test_snapshot,
+    choose_ladder_step, compute_self_test_score, is_meaningful_qa_text,
+    match_slots, next_ladder_level,
+)
+from .policy_bandit import PolicyLearner
+from .training_store import TrainingStore, read_accepted_defense_corrections
 
 SAMPLE_RATE = 16000
 VAD_FRAME = 512
@@ -476,6 +499,7 @@ _FIXED_UNIT_RE = re.compile(
     r"|[A-Za-z]+(?:['’\-][A-Za-z0-9]+)*"
 )
 HINT_MODES = ("resume_stop", "fixed", "next_words", "word_by_word", "adaptive")
+LLM_MODES = ("auto", "script", "ollama", "api", "condensed", "brain")
 # 直接从原稿截取、不走大模型的提示模式（固定字数 / 只提示接下来 N 词 / 卡顿逐词 / 语速自适应）
 SCRIPT_DIRECT_MODES = ("fixed", "next_words", "word_by_word", "adaptive")
 MIN_HINT_CHARS = 1
@@ -556,6 +580,19 @@ def is_substantive(text: str) -> bool:
     return len(stripped) >= 2
 
 
+def _coerce_bool(val, default: bool = True) -> bool:
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("false", "0", "no", "off", ""):
+            return False
+        if s in ("true", "1", "yes", "on"):
+            return True
+        return default
+    if val is None:
+        return default
+    return bool(val)
+
+
 class CoachSession:
     def __init__(
         self,
@@ -587,10 +624,13 @@ class CoachSession:
         except Exception:
             self.hotwords = None
         self._hw_cache: dict[str, tuple[str, bool]] = {}
+        self.training_db: Optional[TrainingStore] = None
+        self._policy_learners: dict[str, PolicyLearner] = {}
+        self._local_hw_cue_index: int = -1
 
         self.config: dict[str, Any] = {
             "threshold": float(settings.default_threshold),
-            "llm_mode": settings.default_llm_mode if settings.default_llm_mode in ("auto", "script", "ollama", "api") else "auto",
+            "llm_mode": settings.default_llm_mode if settings.default_llm_mode in LLM_MODES else "auto",
             "voice": settings.default_voice if settings.default_voice in VOICE_PROFILES else DEFAULT_VOICE,
             "speed": 0,
             "whisper_enabled": True,
@@ -599,8 +639,31 @@ class CoachSession:
             "hint_chars": max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, int(settings.default_hint_chars))),
             "scene_mode": settings.default_scene_mode if settings.default_scene_mode in SCENE_MODES else "speech",
             "recite_reminder_mode": "passive",
+            "recite_strategy": "coach",
+            "recite_eval_mode": "key_points",
+            "recite_llm_score": True,
+            "brain_persona": "warm",
+            "brain_paraphrase_ok": True,
+            "brain_rescue_ok": True,
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
+            "self_test": False,
+            "self_test_stall_threshold": 1.6,
+            "self_test_auto_policy": True,
+            "self_test_teacher_close": True,
+            "self_test_ladder": True,
+            "barge_in_enabled": True,
+            "align_strict_jump": False,
+            "local_hotwords": False,
+            "asr_second_pass_gated": True,
+            "speaker_relative_margin": 0.0,
+            "wake_two_stage": True,
+            # v1.8.0 新技术开关
+            "kws_enabled": bool(getattr(settings, "kws_enabled", True)),
+            "kws_custom_keywords": str(getattr(settings, "kws_custom_keywords", "") or ""),
+            "stall_fusion_enabled": bool(getattr(settings, "stall_fusion_enabled", True)),
+            "overlap_guard_enabled": bool(getattr(settings, "overlap_guard_enabled", True)),
+            "sensevoice_enabled": bool(getattr(settings, "sensevoice_enabled", True)),
         }
         self.speaker_gate: Optional[SpeakerGate] = (
             SpeakerGate(
@@ -617,7 +680,11 @@ class CoachSession:
         if config:
             self._merge_config(config)
         self.aligner.set_recite_strict(self._scene_mode() == "recite")
+        self._reset_self_test_tracking()
+        self._apply_tech_toggles()
         self._last_lookahead_key: Optional[tuple] = None
+        self._condensed_task: Optional[asyncio.Task] = None
+        self._brain_task: Optional[asyncio.Task] = None
         self._decoder_hotwords_cache: Optional[str] = None
         self._last_wake_probe: str = ""
         self._primary_conf_cache: tuple[str, bool] = ("", False)
@@ -644,8 +711,33 @@ class CoachSession:
             "alt_decodes": 0,
             "phonetic_matches": 0,
             "speaker_borderline": 0,
+            "barge_in_count": 0,
+            "qa_captured": 0,
+            "asr_second_pass_skipped": 0,
             "cpu_percent": None,
+            "kws_hits": 0,
+            "kws_dedup_skipped": 0,
+            "overlap_guard_events": 0,
+            "fusion_stall_hits": 0,
         }
+        # v1.8.0：KWS 快通道 / 声学融合 / 重叠语音 / SenseVoice 运行时状态
+        self._kws = None
+        self._kws_built = False
+        self._kws_init_task: Optional[asyncio.Task] = None
+        self._kws_action_times: dict[str, float] = {}
+        self._end_phrase_last_emit_at: float = -10.0
+        self._fusion_analyzer = None
+        self._last_fusion_info: Optional[dict[str, Any]] = None
+        self._fusion_last_run_at: float = 0.0
+        self._tech_audio_buf = np.zeros(0, dtype=np.float32)
+        self._overlap_last_info: Optional[dict[str, Any]] = None
+        self._overlap_active_prev = False
+        self._overlap_last_count_at = -10.0
+        self._overlap_last_check_at = 0.0
+        self._kws_sig = None
+        self._emotion_last_info: Optional[dict[str, Any]] = None
+        self._emotion_timeline: list[dict[str, Any]] = []
+        self._emotion_last_sample_at = 0.0
         # 性能观测：进程 CPU 采样器（psutil 可用时）
         self._psutil_proc = None
         self._cpu_sample_at = 0.0
@@ -683,6 +775,20 @@ class CoachSession:
         self.align_committed = ""
         self.heard: list[str] = []
 
+        # 背诵教练与整篇评分追踪（不受 self.heard 30 条截断影响）
+        self.recite_scorer: Optional[Any] = None
+        self._recite_utterances: list[str] = []
+        self._recite_spoken_by_cue: dict[int, list[str]] = {}
+        self._recite_cue_stats: dict[int, dict[str, Any]] = {}
+        self._recite_touched_cues: set[int] = set()
+        self._semantic_cues: dict[int, str] = {}
+        self._semantic_cues_task: Optional[asyncio.Task] = None
+        self._semantic_cues_for_script: Optional[str] = None
+        self._last_filler_at: float = -1e9
+        self._coach_hesitating: bool = False
+        self._recite_score_fired_start: Optional[float] = None
+        self._last_hint_dep_level: int = 0
+
         self.asr_stream = None
         self.asr_stream_alt = None
         self._ensemble_source = "primary"
@@ -717,16 +823,789 @@ class CoachSession:
         else:
             self.vad = SileroVAD(None, session=None)
 
+    # ------------------------------------------------------------------ 脱稿自测与数据闭环
+    def _self_test_active(self) -> bool:
+        return self._scene_mode() == "speech" and bool(self.config.get("self_test"))
+
+    def _reset_self_test_tracking(self) -> None:
+        self._st_outlines: list[dict] = [
+            build_cue_outline(c.text or "", lang=self.script_language) for c in (self.script.cues or [])
+        ]
+        self._st_covered: dict[int, set[int]] = {}
+        self._st_cue_stats: dict[int, dict[str, int]] = {}
+        self._st_spoken_buffer: str = ""
+        self._st_stall_detector = SemanticStallDetector()
+        self._st_open_stall_id: Optional[int] = None
+        self._st_open_stall_mono: float = 0.0
+        self._st_last_whisper_stall_id: Optional[int] = None
+        self._st_last_hint_strategy: str = ""
+        self._st_pending_policy_strategy: Optional[str] = None
+        self._st_ladder_level: int = 0
+        self._st_progressed_since_hint: bool = False
+        self._st_barge_in_count: int = 0
+        self._st_self_recoveries: int = 0
+        self._st_hint_resumed: int = 0
+        self._st_stall_seconds_total: float = 0.0
+        self._st_resume_samples_ms: list[int] = []
+        self._st_ladder_sum: int = 0
+        self._st_ladder_n: int = 0
+        self._st_other_audio: list[np.ndarray] = []
+        self._st_other_audio_len: int = 0
+        self._st_other_speaking: bool = False
+        self._st_other_last_voiced_at: float = -1e9
+        self._st_teacher_close_grace_until: float = 0.0
+        self._st_qa_count: int = 0
+        self._tts_playing_until: float = 0.0
+        self._training_started_for: Optional[float] = None
+        self._training_finalized_for: Optional[float] = None
+        self._training_scene: str = self._scene_mode()
+        self._custom_terms_loaded_at: float = 0.0
+
+    def _policy_learner(self, context_key: str = "self_test") -> PolicyLearner:
+        key = str(context_key or "self_test")
+        if key not in self._policy_learners:
+            self._policy_learners[key] = PolicyLearner(self.training_db, context_key=key)
+        self._policy_learners[key].store = self.training_db
+        return self._policy_learners[key]
+
+    def _apply_tech_toggles(self) -> None:
+        st_on = self._self_test_active()
+        try:
+            self.aligner.confirm_all_jumps = bool(self.config.get("align_strict_jump")) or st_on
+        except Exception:
+            pass
+        if self.speaker_gate is not None:
+            m = float(self.config.get("speaker_relative_margin") or 0.0)
+            if st_on and m <= 0.0 and not bool(self.config.get("speaker_margin_custom")):
+                m = 0.06
+            self.speaker_gate.set_relative_margin(m)
+            self.speaker_gate.set_progress_gated_update(st_on or m > 0)
+        self._decoder_hotwords_cache = None
+
+    def _ensure_custom_terms_loaded(self, now: float) -> None:
+        if self.hotwords is None or self.training_db is None:
+            return
+        if now - self._custom_terms_loaded_at < 60.0 and self._custom_terms_loaded_at > 0:
+            return
+        self._custom_terms_loaded_at = now
+        try:
+            pairs = list(self.training_db.term_corrections(min_count=1))[:80]
+            try:
+                extra = read_accepted_defense_corrections()[:60]
+                pairs.extend(extra)
+            except Exception:
+                pass
+            self.hotwords.set_custom_corrections(pairs)
+        except Exception:
+            pass
+
+    def _self_test_remaining_text(self, cue_index: int, pos: int) -> str:
+        try:
+            rem = self.script.remaining_text(int(cue_index), int(pos))
+            if rem:
+                return rem
+        except Exception:
+            pass
+        c = self.script.cues[int(cue_index)]
+        off = max(0, min(len(c.norm), int(pos) - int(c.char_start)))
+        return c.norm[off:]
+
+    def _self_test_hint_plan(self, trigger_cue: int, anchor_pos: int, is_repeat: bool) -> dict[str, Any]:
+        ci = max(0, min(len(self.script.cues) - 1, int(trigger_cue)))
+        cue = self.script.cues[ci]
+        meta = self._st_outlines[ci] if ci < len(self._st_outlines) else build_cue_outline(cue.text)
+        covered_set = self._st_covered.get(ci, set())
+        covered = [i in covered_set for i in range(len(meta["slots"]))]
+        lv = next_ladder_level(self._st_ladder_level, self._st_progressed_since_hint)
+        self._st_progressed_since_hint = False
+
+        # 策略自学习候选：防依赖轻提示 vs 桥接 vs 已就绪的 condense/brain vs 原句兜底
+        candidates = ["ladder_keywords", "ladder_bridge"]
+        brain_usable = bool(self._brain_enabled() and not is_repeat)
+        cond_text = ""
+        if not is_repeat and self._condensed_enabled():
+            try:
+                cond_text = self._condensed_hint_text(trigger_cue, pos=anchor_pos) or ""
+            except Exception:
+                cond_text = ""
+        if brain_usable:
+            candidates.append("brain")
+        if cond_text:
+            candidates.append("condensed")
+        candidates.append("script_direct")
+
+        auto_policy = bool(self.config.get("self_test_auto_policy", True))
+        explore_roll = (hash((self.id, self._st_ladder_sum, ci)) % 1000) / 1000.0
+        strategy = self._policy_learner("self_test").choose(candidates, explore_roll=explore_roll) if auto_policy else (
+            "ladder_bridge" if lv >= 3 else "ladder_keywords"
+        )
+
+        label = ""
+        kind = ""
+        text = ""
+        ladder_level = lv
+        if strategy == "ladder_bridge":
+            lv_target = max(3, min(4, max(3, lv)))
+            plan = choose_ladder_step(lv_target, cue.text, self._self_test_remaining_text(ci, anchor_pos),
+                                      meta["outline"], meta["slots"], covered)
+            text, ladder_level, label, kind = plan["text"], plan["ladder_level"], plan["label"], plan["kind"]
+        elif strategy == "ladder_keywords":
+            lv_target = max(1, min(2, lv))
+            plan = choose_ladder_step(lv_target, cue.text, self._self_test_remaining_text(ci, anchor_pos),
+                                      meta["outline"], meta["slots"], covered)
+            text, ladder_level, label, kind = plan["text"], plan["ladder_level"], plan["label"], plan["kind"]
+        elif strategy == "condensed" and cond_text:
+            text = cond_text
+            label = "精炼关键词"
+            kind = "condensed"
+            ladder_level = 2
+        elif strategy == "brain" and brain_usable:
+            # 返回特殊标记，由 _generate_whisper 的 brain 分支执行（这里提前给非空占位不行，直接生成 brain choice）
+            return {"brain": True, "strategy": "brain", "ladder_level": 0, "label": "搭档提示"}
+        else:
+            strategy = "script_direct"
+            lv_target = 5
+            plan = choose_ladder_step(lv_target, cue.text, self._self_test_remaining_text(ci, anchor_pos),
+                                      meta["outline"], meta["slots"], covered)
+            text, ladder_level, label, kind = plan["text"], plan["ladder_level"], plan["label"], plan["kind"]
+
+        if not text:
+            text = cue.text
+            ladder_level = 5
+            label = label or "原句兜底"
+            kind = kind or "full"
+            strategy = "script_direct"
+
+        self._st_ladder_level = int(ladder_level)
+        self._st_last_hint_strategy = strategy
+        st_c = self._st_cue_stats.setdefault(ci, {"stalls": 0, "whispers": 0, "ladder_level": 0})
+        st_c["ladder_level"] = max(int(st_c.get("ladder_level", 0)), int(ladder_level))
+        self._st_ladder_sum += int(ladder_level)
+        self._st_ladder_n += 1
+        return {"text": text, "strategy": strategy, "label": label or "提示阶梯", "kind": kind,
+                "ladder_level": int(ladder_level), "brain": False}
+
+    def _self_test_observe_utterance(self, text: str, now: float, pos_after: Optional[int] = None) -> None:
+        if not self._self_test_active() or not text:
+            return
+        text = text.strip()
+        if not text:
+            return
+        self._st_stall_detector.observe(text, now)
+        self._st_spoken_buffer = (self._st_spoken_buffer + text)[-900:]
+        pos = self.aligner.pos if pos_after is None else int(pos_after)
+        ci = self.script.cue_index_at(pos) if self.script.cues else 0
+        for check_ci in (ci - 1, ci):
+            if check_ci < 0 or check_ci >= len(self._st_outlines):
+                continue
+            slot_norms = self._st_outlines[check_ci]["slot_norms"]
+            flags = match_slots(slot_norms, self._st_spoken_buffer[-600:])
+            hit_set = self._st_covered.setdefault(check_ci, set())
+            for idx, ok in enumerate(flags):
+                if ok:
+                    hit_set.add(idx)
+
+    def _general_training_on_progress(self, res: AlignResult, now: float, had_whisper: bool) -> None:
+        """非自测（普通演讲 / 背诵 / 答辩）的纯统计回调：只做槽位覆盖与接回记录，绝不干预提词时机。"""
+        try:
+            text = res.matched_text or self.partial or ""
+            if text:
+                self._st_spoken_buffer = (self._st_spoken_buffer + text)[-900:]
+            pos = int(res.pos if res.pos is not None else self.aligner.pos)
+            ci = self.script.cue_index_at(pos) if self.script.cues else 0
+            for check_ci in (ci - 1, ci):
+                if check_ci < 0 or check_ci >= len(self._st_outlines):
+                    continue
+                slot_norms = self._st_outlines[check_ci]["slot_norms"]
+                flags = match_slots(slot_norms, self._st_spoken_buffer[-600:])
+                hit_set = self._st_covered.setdefault(check_ci, set())
+                for idx, ok in enumerate(flags):
+                    if ok:
+                        hit_set.add(idx)
+        except Exception:
+            pass
+        if self._st_open_stall_id is None:
+            return
+        whisper_pos = int(self.last_whisper.get("anchor_pos") or 0) if isinstance(self.last_whisper, dict) else 0
+        advanced = int(res.pos or 0) > whisper_pos
+        delay_ok = self.last_whisper_time is None or (now - self.last_whisper_time) >= 0.3
+        if not (advanced and delay_ok):
+            return
+        stall_ms = int(max(0.0, now - self._st_open_stall_mono) * 1000)
+        if self._st_open_stall_had_whisper:
+            self._st_hint_resumed += 1
+            self._st_resume_samples_ms.append(stall_ms)
+            self._st_resume_samples_ms = self._st_resume_samples_ms[-60:]
+            if self.training_db is not None:
+                try:
+                    self.training_db.close_stall(self._st_open_stall_id, True, None, stall_ms)
+                except Exception:
+                    pass
+        else:
+            self._st_self_recoveries += 1
+            if self.training_db is not None:
+                try:
+                    self.training_db.close_stall(self._st_open_stall_id, True, None, stall_ms, self_recovered=True)
+                except Exception:
+                    pass
+        self._st_stall_seconds_total += stall_ms / 1000.0
+        self._st_open_stall_id = None
+        self._st_open_stall_mono = 0.0
+
+    def _st_eval_semantic(self, now: float, no_prog_s: float) -> dict[str, Any]:
+        th = float(self.config.get("self_test_stall_threshold") or 1.6)
+        out = self._st_stall_detector.evaluate(now, no_prog_s, min_stall_s=max(0.75, th * 0.55))
+        # v1.8.0 声学-文本多模态融合第四补充信号：
+        # S_stall 超阈值 且 游标无进展超阈值 时才纳入，防止把正常说话中的短语气词误判为卡壳
+        if self.config.get("stall_fusion_enabled", True):
+            fus = self._last_fusion_info
+            if fus and fus.get("model_kind") != "disabled" and no_prog_s >= max(0.95, th * 0.6):
+                out["fusion_s_stall"] = fus.get("s_stall")
+                out["fusion_p_hesitate"] = fus.get("p_hesitate")
+                out["fusion_rho_filler"] = fus.get("rho_filler")
+                out["fusion_model"] = fus.get("model_kind")
+                if fus.get("fused_hit"):
+                    reasons = list(out.get("reasons") or [])
+                    if "acoustic_fusion" not in reasons:
+                        reasons.append("acoustic_fusion")
+                        prev_first = len(out["reasons"])
+                        out["reasons"] = reasons
+                        out["semantic_stall"] = True
+                        if prev_first == 0:
+                            self.stats["fusion_stall_hits"] = int(self.stats.get("fusion_stall_hits", 0)) + 1
+        return out
+
+    def _emotion_summary_for_review(self) -> dict[str, Any]:
+        timeline = list(self._emotion_timeline)
+        counts: dict[str, int] = {}
+        for item in timeline:
+            lbl = item.get("emotion_label_zh") or "未知"
+            counts[lbl] = counts.get(lbl, 0) + 1
+        from .emotion import soft_pace_factor
+
+        code = (self._emotion_last_info or {}).get("emotion", "") if self._emotion_last_info else ""
+        return {
+            "enabled": bool(self.config.get("sensevoice_enabled", True)),
+            "available": bool((self._emotion_last_info or {}).get("available", False)),
+            "latest": self._emotion_last_info,
+            "timeline": timeline[-12:],
+            "label_counts": counts,
+            "soft_pace_factor": soft_pace_factor(code or ""),
+            "note": "情绪/事件标签来自 SenseVoice 声学模型，为粗粒度参考与语速软权重，不作硬触发依据",
+        }
+
+    def _self_test_snapshot_or_none(self) -> Optional[dict[str, Any]]:
+        if not self._self_test_active() or not self.script.cues:
+            return None
+        ci = self.script.cue_index_at(self.aligner.pos)
+        snap = build_self_test_snapshot(
+            self.script.cues, str(self.script.id or ""), self.aligner.pos, ci,
+            {k: sorted(v) for k, v in self._st_covered.items()},
+            self._st_cue_stats,
+        )
+        snap["emotion"] = self._emotion_summary_for_review()
+        snap["stall_fusion"] = {
+            "enabled": bool(self.config.get("stall_fusion_enabled", True)),
+            "hits": int(self.stats.get("fusion_stall_hits", 0)),
+            "s_stall": (self._last_fusion_info or {}).get("s_stall", 0.0),
+            "p_hesitate": (self._last_fusion_info or {}).get("p_hesitate", 0.0),
+            "rho_filler": (self._last_fusion_info or {}).get("rho_filler", 0.0),
+            "model_kind": (self._last_fusion_info or {}).get("model_kind", "heuristic"),
+            "threshold": float(settings.stall_fusion_threshold),
+        }
+        return snap
+
+    def _public_cues(self) -> list[dict[str, Any]]:
+        if self._self_test_active():
+            # 后端级真遮稿：开启自测时不再把完整原句下发给客户端
+            return [{"index": c.index, "paragraph": c.paragraph, "text": "",
+                     "char_start": c.char_start, "char_end": c.char_end} for c in self.script.cues]
+        return [{"index": c.index, "paragraph": c.paragraph, "text": c.text,
+                 "char_start": c.char_start, "char_end": c.char_end} for c in self.script.cues]
+
+    def _st_ensure_open_stall(self, now: float, info: Optional[dict[str, Any]] = None) -> None:
+        if self.training_db is None:
+            return
+        if self._st_open_stall_id is not None:
+            return
+        info = info or self._st_eval_semantic(now, max(0.0, now - self.last_progress_at))
+        reasons = info.get("reasons") or []
+        has_fus = "acoustic_fusion" in reasons
+        if "filler" in reasons and "loop" in reasons:
+            reason = "filler+loop"
+        elif "filler" in reasons:
+            reason = "filler+acoustic" if has_fus else "filler"
+        elif "loop" in reasons:
+            reason = "loop+acoustic" if has_fus else "loop"
+        elif has_fus:
+            reason = "acoustic_fusion"
+        elif reasons:
+            reason = str(reasons[0])
+        else:
+            reason = "silence"
+        try:
+            ci = self.script.cue_index_at(self.aligner.pos)
+            started_off = max(0.0, now - float(self.started_at or now))
+            st_id = self.training_db.record_stall(
+                self.id, ci, self.aligner.pos, started_off, reason,
+                float(info.get("filler_ratio") or 0.0), float(info.get("repetition_ratio") or 0.0),
+                float(info.get("no_progress_s") or 0.0),
+            )
+            self._st_open_stall_id = st_id
+            self._st_open_stall_mono = now
+            self._st_last_whisper_stall_id = st_id
+            st_c = self._st_cue_stats.setdefault(ci, {"stalls": 0, "whispers": 0, "ladder_level": 0})
+            st_c["stalls"] = int(st_c.get("stalls", 0)) + 1
+        except Exception:
+            pass
+
+    def _training_on_start(self) -> None:
+        if self.training_db is None:
+            return
+        try:
+            if self._training_started_for is not None and self._training_finalized_for != self._training_started_for:
+                self._training_finalize(force_all=True)
+            scene = self._scene_mode()
+            if scene not in ("speech", "recite", "defense"):
+                scene = "speech"
+            self._training_scene = scene
+            slot_total = sum(len(o["slots"]) for o in self._st_outlines)
+            wall_now = time.time()
+            self._training_wall_start = wall_now
+            self.training_db.start_session(
+                self.id, str(self.script.id or ""), str(getattr(self.script, "title", "") or ""),
+                ("self_test" if self._self_test_active() else scene),
+                str(self.config.get("llm_mode") or "script"),
+                wall_now,
+                len(self.script.cues), slot_total,
+            )
+            self._training_started_for = self.started_at
+            self._training_finalized_for = None
+            self._ensure_custom_terms_loaded(self._now())
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("training start_session failed: %s", exc)
+
+    def _training_on_whisper(self, whisper: dict, st_plan: Optional[dict]) -> None:
+        now = self._now()
+        text_len = len(normalize_text(whisper.get("text") or ""))
+        est_dur = max(1.6, min(9.5, text_len / 4.5 + 0.7))
+        self._tts_playing_until = max(self._tts_playing_until, now + est_dur)
+        if self.speaker_gate is not None:
+            try:
+                self.speaker_gate.note_playback()
+            except Exception:
+                pass
+
+        if self.training_db is None:
+            return
+        try:
+            strategy = (st_plan or {}).get("strategy") or str(whisper.get("provider") or "")
+            # 若上一条自学习提示超过 10 秒仍未接回（本次又触发新提示），记一次未接回
+            prev_strat = self._st_pending_policy_strategy
+            if prev_strat and self.last_whisper_time is not None and (now - self.last_whisper_time) > 10.0 and prev_strat != strategy:
+                self._policy_learner("self_test").record(prev_strat, False)
+                self._st_pending_policy_strategy = None
+            stall_id = self._st_open_stall_id
+            if stall_id is None:
+                if self._self_test_active():
+                    self._st_ensure_open_stall(now)
+                else:
+                    # 普通演讲 / 背诵 / 答辩：耳语触发时也建立卡壳明细用于追踪接回，纯记录不影响提词时机
+                    no_prog = max(0.0, now - float(getattr(self, "last_progress_at", now) or now))
+                    info = {
+                        "reasons": ["manual"] if whisper.get("manual_hint") else ["silence"],
+                        "filler_ratio": 0.0, "repetition_ratio": 0.0, "no_progress_s": no_prog,
+                    }
+                    self._st_ensure_open_stall(now, info=info)
+                stall_id = self._st_open_stall_id
+            if stall_id is not None:
+                self._st_open_stall_had_whisper = True
+            ci = int(whisper.get("trigger_cue_index") or 0)
+            ladder_lv = int((st_plan or {}).get("ladder_level") or whisper.get("ladder_level") or 0)
+            bound = self.training_db.attach_whisper(
+                stall_id, str(whisper.get("id") or ""), ci, whisper.get("text") or "",
+                str(whisper.get("provider") or ""), strategy,
+                str((st_plan or {}).get("kind") or ""), ladder_lv, session_id=self.id,
+            )
+            self._st_last_whisper_stall_id = bound
+            st_c = self._st_cue_stats.setdefault(ci, {"stalls": 0, "whispers": 0, "ladder_level": 0})
+            st_c["whispers"] = int(st_c.get("whispers", 0)) + 1
+            if strategy in ("ladder_keywords", "ladder_bridge", "condensed", "brain", "script_direct"):
+                self._st_pending_policy_strategy = strategy
+        except Exception:
+            pass
+
+    def _self_test_on_progress(self, res: AlignResult, now: float, had_whisper: bool) -> None:
+        if self.speaker_gate is not None:
+            try:
+                self.speaker_gate.note_progress()
+            except Exception:
+                pass
+        if not self._self_test_active():
+            self._general_training_on_progress(res, now, had_whisper)
+            return
+        # 更新槽位覆盖（把最新 partial/final 文本与当前位置前后句比对）
+        try:
+            self._self_test_observe_utterance(res.matched_text or self.partial or "", now)
+        except Exception:
+            pass
+        stall_ms = int(max(0.0, now - self._st_open_stall_mono) * 1000) if self._st_open_stall_mono else 0
+        if self._st_open_stall_id is not None:
+            if had_whisper and self.last_whisper_time is not None:
+                rms = int(max(0, (now - self.last_whisper_time) * 1000))
+                self._st_hint_resumed += 1
+                self._st_resume_samples_ms.append(rms)
+                self._st_resume_samples_ms = self._st_resume_samples_ms[-60:]
+                if self.training_db is not None:
+                    try:
+                        self.training_db.close_stall(self._st_open_stall_id, True, rms, stall_ms)
+                    except Exception:
+                        pass
+                strat = self._st_pending_policy_strategy or self._st_last_hint_strategy
+                if strat:
+                    self._policy_learner("self_test").record(strat, True)
+                self._st_pending_policy_strategy = None
+            else:
+                self._st_self_recoveries += 1
+                if self.training_db is not None:
+                    try:
+                        self.training_db.close_stall(self._st_open_stall_id, True, None, stall_ms, self_recovered=True)
+                    except Exception:
+                        pass
+            self._st_stall_seconds_total += stall_ms / 1000.0
+        else:
+            if had_whisper and self.last_whisper_time is not None:
+                rms = int(max(0, (now - self.last_whisper_time) * 1000))
+                self._st_hint_resumed += 1
+                self._st_resume_samples_ms.append(rms)
+                strat = self._st_pending_policy_strategy or self._st_last_hint_strategy
+                if strat:
+                    self._policy_learner("self_test").record(strat, True)
+                self._st_pending_policy_strategy = None
+        self._st_open_stall_id = None
+        self._st_open_stall_mono = 0.0
+        self._st_progressed_since_hint = True
+
+        self._maybe_refresh_local_hotwords()
+
+    def _maybe_refresh_local_hotwords(self) -> None:
+        if not (self.config.get("local_hotwords") or self._self_test_active()):
+            return
+        if self.partial or self.asr_stream is None or not self.script.cues:
+            return
+        try:
+            ci = self.script.cue_index_at(self.aligner.pos)
+        except Exception:
+            return
+        if self._local_hw_cue_index < 0:
+            self._local_hw_cue_index = ci
+            return
+        if abs(ci - self._local_hw_cue_index) >= 2:
+            self._decoder_hotwords_cache = None
+            try:
+                self.asr_stream = self._new_engine_stream()
+                self._local_hw_cue_index = ci
+            except Exception:
+                pass
+
+    def _training_finalize(self, force_all: bool = False) -> None:
+        if self.training_db is None:
+            return
+        start_at = self.started_at
+        if not start_at and self._training_started_for:
+            start_at = self._training_started_for
+        if not start_at:
+            return
+        scene = self._training_scene if getattr(self, "_training_scene", "") in ("speech", "recite", "defense") else self._scene_mode()
+        st_active = self._self_test_active() and scene == "speech"
+        if not force_all and self._training_finalized_for == start_at:
+            return
+        end_mono = float(self.ended_at or self._now())
+        dur = max(0.0, end_mono - float(start_at))
+        whisper_cnt = int(self.stats.get("whisper_count", 0))
+        # 误触开始不足 1 秒且没有任何耳语/停顿互动的空场不写入复盘，避免污染均分
+        if dur < 1.0 and whisper_cnt == 0 and not self._st_open_stall_id:
+            self._training_finalized_for = start_at
+            return
+        dur = max(0.5, dur)
+        # 闭合仍挂着的 open stall 与未结算策略
+        if self._st_open_stall_id is not None:
+            try:
+                dur_ms = int(max(0.0, self._now() - self._st_open_stall_mono) * 1000)
+                self.training_db.close_stall(self._st_open_stall_id, False, None, dur_ms)
+                self._st_stall_seconds_total += dur_ms / 1000.0
+            except Exception:
+                pass
+            self._st_open_stall_id = None
+        if self._st_pending_policy_strategy:
+            self._policy_learner("self_test").record(self._st_pending_policy_strategy, False)
+            self._st_pending_policy_strategy = None
+
+        slot_total = sum(len(o["slots"]) for o in self._st_outlines)
+        slot_hit = sum(len(v) for v in self._st_covered.values())
+        reached_cue = min(len(self.script.cues) - 1, self.script.cue_index_at(self.aligner.pos)) if self.script.cues else 0
+        prog_ratio = float(self.script.overall_progress_at(self.aligner.pos)) if self.script.cues else 0.0
+        mean_resume = (sum(self._st_resume_samples_ms) / len(self._st_resume_samples_ms) / 1000.0) if self._st_resume_samples_ms else 0.0
+        avg_ladder = (self._st_ladder_sum / self._st_ladder_n) if self._st_ladder_n else 0.0
+        cue_denom = max(1.0, float(reached_cue + 1))
+        indep_factor = max(0.25, 1.0 - min(0.75, (whisper_cnt / cue_denom) * 0.45))
+        cov_metric = max(prog_ratio, (slot_hit / slot_total) if slot_total else 0.0)
+        process_score = round(max(5.0, min(100.0, 100.0 * (0.75 * cov_metric + 0.25 * prog_ratio) * indep_factor)), 1)
+        if st_active:
+            score = compute_self_test_score(
+                slot_total, slot_hit, dur, self._st_stall_seconds_total,
+                whisper_cnt, self._st_self_recoveries, self._st_hint_resumed, prog_ratio,
+            )
+            mode_val, score_kind = "self_test", "self_test"
+        else:
+            score = process_score
+            mode_val = scene
+            score_kind = "recite_process" if scene == "recite" else "process"
+        summary = {
+            "barge_in_count": self._st_barge_in_count,
+            "qa_count": self._st_qa_count,
+            "ladder_level_total": self._st_ladder_sum,
+            "stall_seconds_total": round(self._st_stall_seconds_total, 2),
+            "mode": mode_val,
+            "scene_mode": scene,
+            "self_test": bool(st_active),
+            "score_kind": score_kind,
+        }
+        wall_end = time.time()
+        wall_start = float(getattr(self, "_training_wall_start", 0.0) or max(1_700_000_000.0, wall_end - dur))
+        try:
+            self.training_db.finalize_session({
+                "id": self.id, "script_id": str(self.script.id or ""),
+                "script_title": str(getattr(self.script, "title", "") or ""),
+                "mode": mode_val, "llm_mode": str(self.config.get("llm_mode") or "script"),
+                "started_at": wall_start,
+                "ended_at": wall_end, "duration_s": round(dur, 2),
+                "reached_cue": reached_cue, "progress_ratio": round(prog_ratio, 4),
+                "whisper_count": whisper_cnt,
+                "stall_count": sum(int(v.get("stalls", 0)) for v in self._st_cue_stats.values()),
+                "self_recoveries": self._st_self_recoveries, "hint_resumed": self._st_hint_resumed,
+                "resume_count": int(self.stats.get("resume_count", 0)),
+                "slot_total": slot_total, "slot_hit": slot_hit,
+                "barge_in_count": self._st_barge_in_count, "qa_count": self._st_qa_count,
+                "stall_seconds_total": round(self._st_stall_seconds_total, 2),
+                "mean_resume_s": round(mean_resume, 3), "avg_ladder_level": round(avg_ladder, 2),
+                "score": score,
+                "summary": summary,
+            })
+            # 句级熟练度更新（自测更新完整槽位掌握度；非自测三场景按卡壳/耳语记录句级薄弱点）
+            if st_active:
+                cue_previews = {i: o["outline"] for i, o in enumerate(self._st_outlines)}
+                cue_stalls = {i: int(v.get("stalls", 0)) for i, v in self._st_cue_stats.items()}
+                cue_hints = {i: int(v.get("whispers", 0)) for i, v in self._st_cue_stats.items()}
+                cue_sh = {i: len(v) for i, v in self._st_covered.items()}
+                cue_st = {i: len(self._st_outlines[i]["slots"]) for i in range(len(self._st_outlines))}
+                touched = {i: 1 for i in range(reached_cue + 1)}
+                self.training_db.update_mastery_for_session(
+                    str(self.script.id or ""),
+                    {i: cue_previews.get(i, "") for i in touched},
+                    {i: cue_sh.get(i, 0) for i in touched},
+                    {i: cue_st.get(i, 0) for i in touched},
+                    {i: cue_stalls.get(i, 0) for i in touched},
+                    {i: cue_hints.get(i, 0) for i in touched},
+                    {i: 0 for i in touched},
+                )
+            elif whisper_cnt > 0 or int(self._st_self_recoveries or 0) > 0:
+                cue_previews = {i: str(getattr(c, "text", "") or "")[:40] for i, c in enumerate(self.script.cues[: reached_cue + 1])}
+                cue_stalls = {i: int(v.get("stalls", 0)) for i, v in self._st_cue_stats.items()}
+                cue_hints = {i: int(v.get("whispers", 0)) for i, v in self._st_cue_stats.items()}
+                touched = {i: 1 for i in range(reached_cue + 1)}
+                self.training_db.update_mastery_for_session(
+                    str(self.script.id or ""),
+                    cue_previews,
+                    {i: 0 for i in touched},
+                    {i: 0 for i in touched},
+                    {i: cue_stalls.get(i, 0) for i in touched},
+                    {i: cue_hints.get(i, 0) for i in touched},
+                    {i: 0 for i in touched},
+                )
+            self._training_finalized_for = start_at
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("training finalize_session failed: %s", exc)
+
+    # ---------------------- 耳语打断 barge-in 与场外老师提问采集 ----------------------
+    async def _barge_in_whisper(self, reason: str = "barge_in") -> bool:
+        now = self._now()
+        wid = (self.last_whisper or {}).get("id")
+        active = bool(now < self._tts_playing_until) or bool(self.whispered_in_excursion and self.last_whisper_time and (now - self.last_whisper_time) < 5.0)
+        self._tts_playing_until = 0.0
+        self.whisper_generation += 1
+        self.whisper_pending = False
+        if reason == "barge_in" and active:
+            self._st_barge_in_count += 1
+            self.stats["barge_in_count"] = int(self.stats.get("barge_in_count", 0)) + 1
+            if self.last_whisper is not None:
+                self.last_whisper["barged_in"] = True
+            if self.training_db is not None and wid:
+                try:
+                    self.training_db.mark_barge_in(str(wid))
+                except Exception:
+                    pass
+        if not active and reason == "teacher_close":
+            return False
+        ev = None
+        if reason == "barge_in":
+            ev = self._add_event("barge_in", "本人插话 · 耳语立即停止", "你开口接话时立即停止播报，后续讲述正常录入")
+        elif reason == "teacher_close":
+            ev = self._add_event("speaker", "场外发言 · 自动闭耳语", "检测到老师或他人说话，耳语自动静音且不采集他人内容")
+            self._st_teacher_close_grace_until = max(self._st_teacher_close_grace_until, now + 2.2)
+        await self._emit({
+            "type": "whisper_cancel",
+            "reason": reason,
+            "whisper_id": wid,
+            "event": ev,
+            "stats": self._stats_snapshot(now),
+        })
+        return True
+
+    async def _maybe_barge_in_whisper(self, text: str, now: float) -> bool:
+        if not self.config.get("barge_in_enabled", True):
+            return False
+        if self.paused or self.finished or not self.started:
+            return False
+        active = bool(now < self._tts_playing_until) or bool(
+            self.whispered_in_excursion and self.last_whisper_time and (now - self.last_whisper_time) < 3.5
+        )
+        if not active:
+            return False
+        norm = normalize_text(text or "")
+        if len(norm) < 3 or self._is_pure_filler_text(text):
+            return False
+        w_norm = normalize_text((self.last_whisper or {}).get("text") or "")
+        # 防耳语回声自打断：识别内容若只是耳语播报文本自身的一部分（回声），不算本人插话
+        if w_norm and norm in w_norm:
+            return False
+        return await self._barge_in_whisper("barge_in")
+
+    def _self_test_track_other_sync(self, samples: np.ndarray, res: dict, now: float) -> tuple[bool, Optional[tuple[np.ndarray, float]]]:
+        """同步收集非讲者音频片段；返回 (是否当前处于非讲者发言, 是否攒够一段待转写音频)。"""
+        if not self._self_test_active():
+            return False, None
+        gate = self.speaker_gate
+        if gate is None or not gate.enrolled:
+            return False, None
+        is_reject_now = res.get("speaker_event") == "rejected" or res.get("action") in ("reject", "drop")
+        is_other_window = self._st_other_speaking or is_reject_now or (gate.status == "rejected" and res.get("voiced"))
+        ready_chunk: Optional[tuple[np.ndarray, float]] = None
+        if is_other_window and (res.get("voiced") or is_reject_now or (self._st_other_speaking and (now - self._st_other_last_voiced_at) < 0.8)):
+            self._st_other_speaking = True
+            if res.get("voiced") or is_reject_now:
+                self._st_other_last_voiced_at = now
+            if samples is not None and len(samples) and self._st_other_audio_len < 16000 * 25:
+                self._st_other_audio.append(np.asarray(samples, dtype=np.float32).copy())
+                self._st_other_audio_len += int(samples.size)
+        if self._st_other_speaking and (now - self._st_other_last_voiced_at) > 0.75 and self._st_other_audio:
+            audio = np.concatenate(self._st_other_audio) if len(self._st_other_audio) > 1 else self._st_other_audio[0]
+            dur = max(0.1, len(audio) / 16000.0)
+            self._st_other_audio = []
+            self._st_other_audio_len = 0
+            self._st_other_speaking = False
+            ready_chunk = (audio, dur)
+        return is_other_window, ready_chunk
+
+    async def _transcribe_other_qa(self, audio: np.ndarray, dur: float) -> None:
+        try:
+            if dur < 0.55 or audio is None or len(audio) < 6400:
+                return
+            text = ""
+            info = getattr(self.engine, "info", None)
+            if hasattr(self.engine, "refine") and (info is None or getattr(info, "final_ready", True)):
+                try:
+                    text = await asyncio.to_thread(self.engine.refine, audio, "", lang=self.asr_lang)
+                except TypeError:
+                    text = await asyncio.to_thread(self.engine.refine, audio, "")
+                except Exception:
+                    text = ""
+            text = (text or "").strip()
+            if not is_meaningful_qa_text(text):
+                return
+            cue_idx = self.script.cue_index_at(self.aligner.pos) if self.script.cues else 0
+            kws = []
+            if cue_idx < len(self._st_outlines):
+                kws = [s for s in self._st_outlines[cue_idx]["slots"] if normalize_text(s) in normalize_text(text)]
+            item_id = None
+            if self.training_db is not None:
+                try:
+                    item_id = self.training_db.add_qa_item(
+                        self.id, str(self.script.id or ""), cue_idx, text,
+                        speaker="other", duration_s=round(dur, 2),
+                        source="offline_refine", linked_keywords=kws,
+                    )
+                except Exception:
+                    item_id = None
+            self._st_qa_count += 1
+            self.stats["qa_captured"] = int(self.stats.get("qa_captured", 0)) + 1
+            ev = self._add_event("qa", "已记录场外提问", text[:80], cue_index=cue_idx)
+            await self._emit({
+                "type": "qa_captured",
+                "item": {
+                    "id": item_id, "question_text": text, "cue_index": cue_idx,
+                    "duration_s": round(dur, 2), "linked_keywords": kws,
+                },
+                "event": ev,
+                "stats": self._stats_snapshot(self._now()),
+            })
+        except Exception:
+            pass
+
+    # ---------------------- 技术开关辅助：二遍门控 / 两阶段唤醒 / 人工纠错反哺 ----------------------
+    def _should_skip_second_pass(self, text: str) -> bool:
+        if not self.config.get("asr_second_pass_gated", True):
+            return False
+        if self._is_standby_listening() or self._scene_mode() == "recite":
+            return False
+        ns = normalize_text(text or "")
+        if len(ns) < 8:
+            return False
+        for token in ("小爱", "小艾", "小赖", "小菜", "爱同学", "提醒", "暂停", "继续背", "重来", "跳过",
+                      "下一段", "上一段", "到此结束", "演讲到此", "汇报到此", "开始背"):
+            if token in (text or ""):
+                return False
+        try:
+            s_score, s_fuzzy, _ = self.aligner.score_text(text, around=self.aligner.pos, use_pinyin=False)
+        except Exception:
+            return False
+        return bool(s_fuzzy >= 0.84 and s_score >= max(36, int(len(ns) * 5.0)))
+
+    def _wake_prefix_only(self, text: str) -> bool:
+        try:
+            stripped = _strip_wake_prefix(text, anywhere=True)
+        except Exception:
+            stripped = None
+        if not stripped:
+            return False
+        _wake, rest = stripped
+        rest_norm = normalize_text(rest or "")
+        if not rest_norm:
+            return True
+        rem = re.sub(r"(嗯+|啊+|呃+|那个|就是|然后|哎+|哦+)", "", rest_norm)
+        return len(rem) == 0
+
     # ------------------------------------------------------------------ 配置
     def _merge_config(self, data: dict) -> None:
         cfg = self.config
         if "threshold" in data:
             try:
-                cfg["threshold"] = max(1.0, min(4.0, round(float(data["threshold"]), 2)))
+                target_scene = data.get("scene_mode") if data.get("scene_mode") in SCENE_MODES else cfg.get("scene_mode")
+                target_strategy = data.get("recite_strategy") if data.get("recite_strategy") in ("coach", "legacy") else cfg.get("recite_strategy")
+                hi = 6.0 if (target_scene == "recite" and target_strategy != "legacy") else 4.0
+                cfg["threshold"] = max(1.0, min(hi, round(float(data["threshold"]), 2)))
             except (TypeError, ValueError):
                 pass
-        if "llm_mode" in data and data["llm_mode"] in ("auto", "script", "ollama", "api"):
+        if "llm_mode" in data and data["llm_mode"] in LLM_MODES:
             cfg["llm_mode"] = data["llm_mode"]
+        if "brain_persona" in data and data["brain_persona"] in BRAIN_PERSONAS:
+            cfg["brain_persona"] = data["brain_persona"]
+        if "brain_paraphrase_ok" in data:
+            cfg["brain_paraphrase_ok"] = _coerce_bool(data["brain_paraphrase_ok"], True)
+        if "brain_rescue_ok" in data:
+            cfg["brain_rescue_ok"] = _coerce_bool(data["brain_rescue_ok"], True)
         if "voice" in data and data["voice"] in VOICE_PROFILES:
             cfg["voice"] = data["voice"]
         if "speed" in data:
@@ -738,7 +1617,7 @@ class CoachSession:
             cfg["whisper_enabled"] = bool(data["whisper_enabled"])
         if "repeat_limit" in data:
             try:
-                cfg["repeat_limit"] = max(1, min(3, int(data["repeat_limit"])))
+                cfg["repeat_limit"] = max(1, min(MAX_REPEATS_PER_CUE, int(data["repeat_limit"])))
             except (TypeError, ValueError):
                 pass
         if "hint_mode" in data and data["hint_mode"] in HINT_MODES:
@@ -769,8 +1648,49 @@ class CoachSession:
             if self.speaker_gate is not None:
                 # 所有场景（含背诵）统一要求稿件对齐后再自动锁定声纹（已预录声纹档案不受影响），避免倒计时/杂音污染声纹
                 self.speaker_gate.set_require_script_match(bool(settings.speaker_require_script_match))
+        if "self_test" in data:
+            cfg["self_test"] = _coerce_bool(data["self_test"], False)
+        if "self_test_stall_threshold" in data:
+            try:
+                cfg["self_test_stall_threshold"] = max(1.0, min(4.0, float(data["self_test_stall_threshold"])))
+            except (TypeError, ValueError):
+                pass
+        for _bk in ("self_test_auto_policy", "self_test_teacher_close", "self_test_ladder",
+                    "barge_in_enabled", "align_strict_jump", "local_hotwords",
+                    "asr_second_pass_gated", "wake_two_stage"):
+            if _bk in data:
+                cfg[_bk] = _coerce_bool(data[_bk], bool(cfg.get(_bk, True)))
+        if "speaker_relative_margin" in data:
+            try:
+                cfg["speaker_relative_margin"] = max(0.0, min(0.3, float(data["speaker_relative_margin"])))
+            except (TypeError, ValueError):
+                pass
         if "recite_reminder_mode" in data and data["recite_reminder_mode"] in ("passive", "active"):
             cfg["recite_reminder_mode"] = data["recite_reminder_mode"]
+        if any(k in data for k in (
+            "self_test", "align_strict_jump", "speaker_relative_margin", "local_hotwords",
+        )):
+            self._apply_tech_toggles()
+        if "recite_strategy" in data and data["recite_strategy"] in ("coach", "legacy"):
+            cfg["recite_strategy"] = data["recite_strategy"]
+        if "recite_eval_mode" in data and data["recite_eval_mode"] in ("key_points", "strict"):
+            cfg["recite_eval_mode"] = data["recite_eval_mode"]
+        if "recite_llm_score" in data:
+            cfg["recite_llm_score"] = bool(data["recite_llm_score"])
+        for _bk in ("kws_enabled", "stall_fusion_enabled", "overlap_guard_enabled", "sensevoice_enabled"):
+            if _bk in data:
+                cfg[_bk] = _coerce_bool(data[_bk], bool(cfg.get(_bk, True)))
+                # 同步到全局 settings，供模块内默认读取保持一致
+                try:
+                    setattr(settings, _bk, bool(cfg[_bk]))
+                except Exception:
+                    pass
+        if "kws_enabled" in data and not bool(cfg.get("kws_enabled")):
+            self._kws_built = False  # 下次关闭旧实例；再次开启时异步重载
+        if "kws_custom_keywords" in data:
+            raw_kw = data.get("kws_custom_keywords")
+            cfg["kws_custom_keywords"] = str(raw_kw or "").replace("，", ",")[:200]
+            settings.kws_custom_keywords = cfg["kws_custom_keywords"]
 
     def _scene_mode(self) -> str:
         mode = str(self.config.get("scene_mode") or "speech")
@@ -780,6 +1700,133 @@ class CoachSession:
         """背诵提醒方式：passive=卡顿超阈值自动提醒（默认）；active=仅「小爱同学，提醒」触发。"""
         mode = str(self.config.get("recite_reminder_mode") or "passive").strip().lower()
         return "active" if mode == "active" else "passive"
+
+    def _recite_coach_active(self) -> bool:
+        """是否启用背诵记忆教练阶梯（默认开启；legacy 保留旧“3字→8字→整句”）。"""
+        return self._scene_mode() == "recite" and str(self.config.get("recite_strategy") or "coach") == "coach"
+
+    # ------------------------------------------------------------------ 背诵记忆教练数据与评分入口
+    def _reset_recite_tracking(self) -> None:
+        self._recite_utterances = []
+        self._recite_spoken_by_cue = {}
+        self._recite_cue_stats = {}
+        self._recite_touched_cues = set()
+        self._last_filler_at = -1e9
+        self._coach_hesitating = False
+        self._recite_score_fired_start = None
+
+    def _is_pure_filler_text(self, text: str) -> bool:
+        norm = normalize_text(text)
+        if not norm:
+            return True
+        stripped = re.sub(r"(嗯+|啊+|呃+|额+|唔+|噢+|哦+|唉+|哎+|那个|就是|这个|然后|那什么|怎么说呢)", "", norm)
+        return not stripped
+
+    def _record_recite_utterance(self, text: str, before_cue: int, now: float) -> None:
+        """记录真实用户发言：全量转写累积 + 按句归属；纯语气词只记犹豫时间不当作背诵内容。"""
+        if self._scene_mode() != "recite" or not text:
+            return
+        text = text.strip()
+        if not text:
+            return
+        self._recite_utterances.append(text)
+        if len(self._recite_utterances) > 600:
+            self._recite_utterances = self._recite_utterances[-600:]
+        if has_hesitation(text):
+            self._last_filler_at = now
+        if self._is_pure_filler_text(text):
+            return
+        if not self.script.cues:
+            return
+        ci = max(0, min(len(self.script.cues) - 1, int(before_cue)))
+        self._recite_spoken_by_cue.setdefault(ci, []).append(text)
+        self._recite_touched_cues.add(ci)
+
+    def build_recite_snapshot(self) -> dict[str, Any]:
+        """同步深拷贝当前背诵快照，供后台评分任务独立使用（不跨协程读可变 session 字段）。"""
+        now = self._now()
+        start_t = self.started_at if self.started_at is not None else now
+        end_t = self.ended_at if self.ended_at is not None else now
+        sep = "。" if self.script_language == "zh" else " "
+        return {
+            "session_id": self.id,
+            "started_at": float(self.started_at or 0.0),
+            "script": self.script,
+            "script_id": str(getattr(self.script, "id", "") or ""),
+            "script_lang": self.script_language,
+            "full_transcript": sep.join(self._recite_utterances),
+            "spoken_by_cue": {int(k): list(v) for k, v in self._recite_spoken_by_cue.items()},
+            "cue_stats": {int(k): dict(v) for k, v in self._recite_cue_stats.items()},
+            "touched_cues": set(self._recite_touched_cues),
+            "eval_mode": str(self.config.get("recite_eval_mode") or "key_points"),
+            "use_llm": bool(self.config.get("recite_llm_score", True)),
+            "duration_seconds": max(0.0, end_t - start_t),
+            "stats": self._stats_snapshot(now),
+        }
+
+    async def _push_recite_score_event(self, payload: dict) -> None:
+        await self._emit(payload)
+
+    def _maybe_trigger_recite_score(self, force: bool = False) -> Optional[str]:
+        """在手动结束、自动跟到稿末、跳句到稿末三处统一触发；同一次开讲只触发一次。"""
+        if self._scene_mode() != "recite" or self.recite_scorer is None:
+            return None
+        if not self.started_at:
+            return None
+        if not force and self._recite_score_fired_start == self.started_at:
+            return None
+        self._recite_score_fired_start = self.started_at
+        try:
+            return self.recite_scorer.start_score(self, push=self._push_recite_score_event, force=force)
+        except Exception:
+            return None
+
+    def _ensure_recite_prepare(self) -> None:
+        """开讲背诵时后台预生成：语义线索（coach 阶梯用）与得分要点（评分服务缓存）。"""
+        if self._scene_mode() != "recite":
+            return
+        scorer = self.recite_scorer
+        if scorer is not None and hasattr(scorer, "prepare_key_points_async"):
+            async def _kp() -> None:
+                try:
+                    await scorer.prepare_key_points_async(self.script)
+                except Exception:
+                    pass
+            try:
+                asyncio.create_task(_kp())
+            except Exception:
+                pass
+        if not self._recite_coach_active():
+            return
+        sid = str(getattr(self.script, "id", "") or "")
+        if self._semantic_cues_for_script == sid and self._semantic_cues:
+            return
+        complete = getattr(self.llm, "complete", None)
+        if not callable(complete):
+            return
+        if self._semantic_cues_task is not None and not self._semantic_cues_task.done():
+            return
+        self._semantic_cues_for_script = sid
+        self._semantic_cues = {}
+        texts = [c.text for c in self.script.cues]
+
+        async def _on_batch(batch: dict[int, str]) -> None:
+            if not self.closed:
+                self._semantic_cues.update(batch)
+
+        async def _run_prep() -> None:
+            try:
+                await generate_semantic_cues_async(
+                    self.llm, texts, lang=self.script_language, batch_size=8,
+                    timeout_s=24.0, on_batch=_on_batch,
+                )
+            except Exception:
+                pass
+
+        try:
+            self._semantic_cues_task = asyncio.create_task(_run_prep())
+        except Exception:
+            self._semantic_cues_task = None
 
     def _detect_wake(self, text: str, allow_bare: bool = False, anywhere: bool = False) -> Optional[dict]:
         """语音唤醒（小爱同学）仅在背诵模式生效，演讲/答辩模式不响应唤醒词。
@@ -793,9 +1840,26 @@ class CoachSession:
         prev_speed = self.config.get("speed")
         prev_scene = self._scene_mode()
         prev_reminder = self._recite_reminder_mode()
+        prev_llm_mode = self.config.get("llm_mode")
+        prev_hint_mode = self.config.get("hint_mode")
+        prev_brain_persona = self.config.get("brain_persona")
+        prev_brain_para = bool(self.config.get("brain_paraphrase_ok", True))
+        prev_brain_rescue = bool(self.config.get("brain_rescue_ok", True))
         self._merge_config(data or {})
         mode_changed = self._scene_mode() != prev_scene
         reminder_changed = self._recite_reminder_mode() != prev_reminder
+        condensed_config_changed = (
+            self.config.get("llm_mode") != prev_llm_mode
+            or self.config.get("hint_mode") != prev_hint_mode
+            or mode_changed
+        )
+        brain_config_changed = (
+            self.config.get("llm_mode") != prev_llm_mode
+            or mode_changed
+            or self.config.get("brain_persona") != prev_brain_persona
+            or bool(self.config.get("brain_paraphrase_ok", True)) != prev_brain_para
+            or bool(self.config.get("brain_rescue_ok", True)) != prev_brain_rescue
+        )
         if self._scene_mode() != "recite" and self.voice_standby:
             self.voice_standby = False
         if mode_changed:
@@ -827,6 +1891,22 @@ class CoachSession:
                 now = self._now()
                 self.last_progress_at = now
                 self.excursion_start = now
+        if condensed_config_changed:
+            self._last_lookahead_key = None
+            if self._condensed_enabled():
+                self._ensure_condensed_prepare()
+            else:
+                self._cancel_condensed_prepare()
+            if self.started and not self.finished:
+                self._schedule_lookahead()
+        if brain_config_changed:
+            self._last_lookahead_key = None
+            if self._brain_enabled():
+                self._ensure_brain_prepare()
+            else:
+                self._cancel_brain_prepare()
+            if self.started and not self.finished:
+                self._schedule_lookahead(force=True)
         if (self.config.get("voice") != prev_voice or self.config.get("speed") != prev_speed):
             self._last_lookahead_key = None
             if self.started and not self.finished:
@@ -859,8 +1939,9 @@ class CoachSession:
         self._add_event("speaker", "正在重新记住你的声音", "继续按稿件朗读约 2 秒，系统会用新声纹替换旧声纹")
         await self.send_state()
 
-    async def record_playback(self, whisper_id: Optional[str] = None, client_ms: Optional[float] = None) -> None:
-        """前端上报“提示音频真正开始播放”，用于统计触发提示→出声延迟。"""
+    async def record_playback(self, whisper_id: Optional[str] = None, client_ms: Optional[float] = None,
+                             duration_ms: Optional[float] = None) -> None:
+        """前端上报“提示音频真正开始播放”，用于统计触发提示→出声延迟并维护播报打断窗口。"""
         w = self.last_whisper
         if not w:
             return
@@ -877,8 +1958,203 @@ class CoachSession:
             self.stats["play_ms"].append(latency)
             self.stats["play_ms"] = self.stats["play_ms"][-50:]
             w["played_ms"] = latency
+            est_ms = float(duration_ms) if isinstance(duration_ms, (int, float)) and duration_ms > 0 else max(1600.0, len(normalize_text(w.get("text") or "")) * 240.0 + 800.0)
+            self._tts_playing_until = self._now() + min(15.0, est_ms / 1000.0)
+            if self.speaker_gate is not None:
+                try:
+                    self.speaker_gate.note_playback()
+                except Exception:
+                    pass
         except Exception:
             pass
+
+    # ------------------------------------------------------------------ 精炼关键词提词
+    def _condensed_enabled(self) -> bool:
+        """精炼关键词模式只接管演讲提词的“随讲停止”链路；背诵与固定字数等直提模式保持原样。"""
+        return (
+            self._scene_mode() != "recite"
+            and str(self.config.get("llm_mode") or "") == "condensed"
+            and str(self.config.get("hint_mode") or "resume_stop") not in SCRIPT_DIRECT_MODES
+        )
+
+    def _condensed_hint_text(self, cue_index: int, pos: Optional[int] = None) -> Optional[str]:
+        if not self._condensed_enabled():
+            return None
+        fn = getattr(self.llm, "condensed_hint", None)
+        if not callable(fn):
+            return None
+        try:
+            text = fn(self.script, cue_index, pos=pos)
+        except Exception:
+            return None
+        return str(text).strip() if text else None
+
+    def _ensure_condensed_prepare(self) -> None:
+        if self.closed or not self._condensed_enabled() or not self.script.cues:
+            return
+        if not callable(getattr(self.llm, "prepare_condensed_hints", None)):
+            return
+        task = self._condensed_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._condensed_task = loop.create_task(self._prepare_condensed_worker())
+
+    def _cancel_condensed_prepare(self) -> None:
+        task = self._condensed_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._condensed_task = None
+
+    def _on_condensed_progress(self, _done: int, _total: int) -> None:
+        if self.closed or not self._condensed_enabled():
+            return
+        self._last_lookahead_key = None
+        if self.started and not self.finished and not self.paused:
+            self._schedule_lookahead()
+
+    async def _prepare_condensed_worker(self) -> None:
+        try:
+            await self.llm.prepare_condensed_hints(self.script, progress_cb=self._on_condensed_progress)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.closed:
+                self._add_event("llm_condensed", "关键词提词未就绪", f"暂时回退原句直提：{exc}")
+            return
+        if self.closed or not self._condensed_enabled():
+            return
+        self._add_event("llm_condensed", "关键词提词已就绪", "已按段落预生成精炼关键词，卡顿时直接提示，不用现场等模型")
+        self._last_lookahead_key = None
+        if self.started and not self.finished and not self.paused:
+            self._schedule_lookahead()
+
+    # ------------------------------------------------------------------ 提词大脑 · 私人表达搭档
+    def _brain_enabled(self) -> bool:
+        """提词大脑是否接管核心提词（用户显式选 llm_mode=brain 时演讲/背诵/答辩陈述均生效）。"""
+        return str(self.config.get("llm_mode") or "") == "brain"
+
+    def _brain_persona(self) -> str:
+        p = str(self.config.get("brain_persona") or "warm")
+        return p if p in BRAIN_PERSONAS else "warm"
+
+    def _brain_card_for(self, cue_index: int) -> BrainCard:
+        fn = getattr(self.llm, "brain_card", None)
+        if callable(fn):
+            try:
+                card = fn(self.script, cue_index)
+                if isinstance(card, BrainCard):
+                    return card
+            except Exception:
+                pass
+        cues = self.script.cues
+        ci = max(0, min(len(cues) - 1, int(cue_index))) if cues else 0
+        text = cues[ci].text if cues else ""
+        prev_t = cues[ci - 1].text if ci > 0 else ""
+        next_t = cues[ci + 1].text if ci + 1 < len(cues) else ""
+        return rule_brain_card(ci, text, prev_t, next_t, lang="en" if self.script_language == "en" else "zh")
+
+    def _brain_status_snapshot(self) -> dict:
+        fn = getattr(self.llm, "brain_status", None)
+        if callable(fn):
+            try:
+                st = dict(fn(self.script) or {})
+                st.setdefault("total", len(self.script.cues))
+                st.setdefault("ready", 0)
+                st.setdefault("model", "")
+                st.setdefault("finished", False)
+                st.setdefault("running", False)
+                return st
+            except Exception:
+                pass
+        return {"ready": 0, "total": len(self.script.cues), "model": "", "finished": False, "running": False}
+
+    def _brain_choice_for(self, trigger_cue: int, target_idx: int, anchor_pos: int,
+                          stall_seconds: float = 0.0, is_repeat: bool = False,
+                          manual: bool = False) -> tuple[BrainChoice, BrainCard]:
+        card = self._brain_card_for(target_idx)
+        attempt = int(self.cue_whisper_count or 0) if self.whispered_in_excursion else 0
+        lang = "en" if self.script_language == "en" else "zh"
+        heard_tail = " ".join(str(x) for x in (self.heard[-2:] if self.heard else []))
+        choice = select_brain_hint(
+            card,
+            script=self.script,
+            brain_card_fn=self._brain_card_for,
+            pos=int(anchor_pos),
+            partial=str(self.partial or ""),
+            heard_tail=heard_tail,
+            attempt=attempt,
+            stall_seconds=float(stall_seconds),
+            is_repeat=bool(is_repeat),
+            manual=bool(manual),
+            persona=self._brain_persona(),
+            paraphrase_ok=bool(self.config.get("brain_paraphrase_ok", True)),
+            rescue_ok=bool(self.config.get("brain_rescue_ok", True)),
+            lang=lang,
+        )
+        return choice, card
+
+    def _ensure_brain_prepare(self) -> None:
+        if self.closed or not self._brain_enabled() or not self.script.cues:
+            return
+        if not callable(getattr(self.llm, "prepare_brain_cards", None)):
+            return
+        task = self._brain_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._brain_task = loop.create_task(self._prepare_brain_worker())
+
+    def _cancel_brain_prepare(self) -> None:
+        task = self._brain_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._brain_task = None
+
+    def _on_brain_progress(self, ready: int, total: int) -> None:
+        if self.closed:
+            return
+        self._last_lookahead_key = None
+        if self._brain_enabled() and self.started and not self.finished and not self.paused:
+            self._schedule_lookahead()
+        try:
+            loop = asyncio.get_running_loop()
+            st = self._brain_status_snapshot()
+            loop.create_task(self._emit({"type": "brain_progress", "brain_status": st}))
+        except RuntimeError:
+            pass
+
+    async def _prepare_brain_worker(self) -> None:
+        try:
+            await self.llm.prepare_brain_cards(self.script, progress_cb=self._on_brain_progress)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self.closed:
+                ev = self._add_event("brain", "搭档备课暂时失败", f"已先用本地规则搭档提示：{exc}")
+                await self._emit({"type": "event", "event": ev, "brain_status": self._brain_status_snapshot()})
+            return
+        if self.closed or not self._brain_enabled():
+            return
+        st = self._brain_status_snapshot()
+        if st.get("ready", 0) > 0:
+            self._add_event(
+                "brain", "提词大脑已就位",
+                f"{st['ready']}/{st['total']} 句已备好画面/口语/救场搭档提示（{st.get('model') or '本地大模型'}），卡顿时直接接话不照念",
+            )
+        else:
+            err = getattr(self.llm, "last_error", "") or "本地大模型暂未连接"
+            self._add_event("brain", "搭档提示使用中（规则卡兜底）", f"{err}；提示已做非逐字要点加工，大模型就绪后自动升级")
+        self._last_lookahead_key = None
+        if self.started and not self.finished and not self.paused:
+            self._schedule_lookahead(force=True)
+        await self.send_state()
 
     def _schedule_lookahead(self, cue_index: Optional[int] = None, force: bool = False) -> None:
         """滑动前瞻预合成：在后台提前合成即将讲到的 1–2 句，卡壳时直接命中缓存 (<50ms)。"""
@@ -897,13 +2173,42 @@ class CoachSession:
         supports_spec_fn = getattr(self.tts, "supports_speculative", lambda v: False)
         cue_prog = self.script.cue_progress_at(pos)
         phase = 1 if cue_prog >= 0.45 else 0
+        condensed = self._condensed_enabled()
+        brain = self._brain_enabled()
+        brain_extra_texts: list[str] = []
         planned: list[str] = []
+
+        def _preview_for(cue_i: int, p: int) -> tuple[str, list[str]]:
+            if condensed:
+                t = self._condensed_hint_text(cue_i, pos=p)
+                return (t or self.script.cues[cue_i].text), []
+            if brain:
+                card = self._brain_card_for(cue_i)
+                persona = self._brain_persona()
+                para_ok = bool(self.config.get("brain_paraphrase_ok", True))
+                res_ok = bool(self.config.get("brain_rescue_ok", True))
+                lang = "en" if self.script_language == "en" else "zh"
+                choice = select_brain_hint(
+                    card, script=self.script, brain_card_fn=self._brain_card_for,
+                    pos=p, partial="", heard_tail="", attempt=0,
+                    persona=persona, paraphrase_ok=para_ok, rescue_ok=res_ok, lang=lang,
+                )
+                first = (choice.text or "").strip() if choice else ""
+                cands = lookahead_candidates(card, persona, para_ok, res_ok, lang)
+                extras = [t for t in cands[1:] if t != first]
+                return (first or self.script.cues[cue_i].text), extras
+            return self.script.cues[cue_i].text, []
+
         if phase == 0:
-            planned.append(self.script.cues[ci].text)
+            cur_text, cur_ex = _preview_for(ci, pos)
+            planned.append(cur_text)
+            brain_extra_texts.extend(cur_ex)
         for step in range(1, n_ahead + 1):
             nxt = ci + step
             if nxt < len(self.script.cues):
-                planned.append(self.script.cues[nxt].text)
+                nxt_text, nxt_ex = _preview_for(nxt, self.script.cue_start(nxt))
+                planned.append(nxt_text)
+                brain_extra_texts.extend(nxt_ex)
         planned_voices = [self._voice_for_text(t) for t in planned]
         all_spec = all(bool(supports_spec_fn(v)) for v in planned_voices) if planned_voices else True
         # 无独立保底声道的慢引擎（如小语 MeloTTS）只前瞻 1 句，避免主声道长队阻塞；Piper 双声道前瞻 2 句
@@ -911,7 +2216,12 @@ class CoachSession:
         keep = (1 if phase == 0 else 0) + extra
         items = planned[:keep]
         voices = planned_voices[:keep]
-        key = (ci, phase, voice, speed, tuple(voices))
+        if brain and items:
+            for t in brain_extra_texts[:3]:
+                if t not in items:
+                    items.append(t)
+                    voices.append(self._voice_for_text(t))
+        key = (ci, phase, voice, speed, tuple(voices), tuple(items))
         if not force and key == self._last_lookahead_key:
             return
         self._last_lookahead_key = key
@@ -1013,6 +2323,12 @@ class CoachSession:
                 threading.Thread(target=_prep_semantic, daemon=True, name="semantic-prepare").start()
             except Exception:
                 pass
+        self._reset_recite_tracking()
+        self._reset_self_test_tracking()
+        self._training_on_start()
+        self._ensure_condensed_prepare()
+        self._ensure_brain_prepare()
+        self._ensure_recite_prepare()
         self._schedule_lookahead(cue_index=0, force=True)
         if self.speaker_gate is not None and self.speaker_gate.enabled and self.speaker_gate.enroll_source == "profile":
             self._add_event("speaker", "已加载预录声纹", "开场即锁定本人声音，自动忽略主持人和现场旁人")
@@ -1058,6 +2374,8 @@ class CoachSession:
         self.whisper_generation += 1
         self._decoder_hotwords_cache = None
         self._reset_audio_pipeline(keep_pos=True)
+        self._ensure_condensed_prepare()
+        self._ensure_brain_prepare()
         self._schedule_lookahead(force=True)
         self._add_event("resume_session", "继续提词", "已恢复监听")
         await self.send_state()
@@ -1116,11 +2434,16 @@ class CoachSession:
             "alt_decodes": 0,
             "phonetic_matches": 0,
             "speaker_borderline": 0,
+            "barge_in_count": 0,
+            "qa_captured": 0,
+            "asr_second_pass_skipped": 0,
             "cpu_percent": cpu,
         }
 
     async def stop(self, reset: bool = False) -> None:
         if reset:
+            # 先结算当前场次再清空 started_at / scene_mode，防止切场景丢记录
+            self._training_finalize(force_all=True)
             was_active = bool(self.started and not self.finished)
             self.started = False
             self.finished = False
@@ -1140,6 +2463,7 @@ class CoachSession:
             self.partial = ""
             self.align_committed = ""
             self.heard = []
+            self._reset_recite_tracking()
             self._reset_stats()
             self._cancel_pending(emit=False)
             self.aligner.reset(0)
@@ -1162,8 +2486,11 @@ class CoachSession:
         self.ended_at = now
         self._cancel_pending(emit=False)
         self._reset_audio_pipeline(keep_pos=True)
+        self._training_finalize()
         self._add_event("finish", "本次提词结束", f"共触发 {self.stats['whisper_count']} 次耳语")
         await self.send_state()
+        if not reset:
+            self._maybe_trigger_recite_score()
 
     async def set_hold(self, on: bool) -> None:
         if not self.started or self.finished:
@@ -1269,6 +2596,8 @@ class CoachSession:
             "stats": self._stats_snapshot(now),
         })
         await self.send_state()
+        if res.finished and self.started:
+            self._maybe_trigger_recite_score()
 
     # ------------------------------------------------------------------ 音频管线
     def _decoder_hotwords(self) -> str:
@@ -1292,7 +2621,13 @@ class CoachSession:
                             seen.add(term)
                             phrases.append(term)
                 else:
-                    base_phrases = list(self.hotwords.decoder_terms(budget)) if self.hotwords is not None else []
+                    local_hw = bool(self.config.get("local_hotwords")) or self._self_test_active()
+                    if self.hotwords is not None and local_hw and self._scene_mode() != "recite":
+                        self._ensure_custom_terms_loaded(self._now())
+                        base_phrases = list(self.hotwords.local_decoder_terms(self.aligner.pos, budget))
+                        self._local_hw_cue_index = self.script.cue_index_at(self.aligner.pos)
+                    else:
+                        base_phrases = list(self.hotwords.decoder_terms(budget)) if self.hotwords is not None else []
                     if self._scene_mode() == "recite":
                         for wake_term in (WAKE_WORD, "爱同学"):
                             if wake_term not in seen:
@@ -1304,7 +2639,13 @@ class CoachSession:
                         if term not in seen:
                             seen.add(term)
                             phrases.append(term)
-                encoded = self.engine.encode_hotwords(phrases[:budget], self.asr_lang) or ""
+                boosts = {}
+                for t in getattr(self.hotwords, "_custom_boost_terms", [])[:12]:
+                    boosts[t] = 2.2
+                try:
+                    encoded = self.engine.encode_hotwords(phrases[:budget], self.asr_lang, boosts=boosts or None) or ""
+                except TypeError:
+                    encoded = self.engine.encode_hotwords(phrases[:budget], self.asr_lang) or ""
         except Exception:
             encoded = ""
         self._decoder_hotwords_cache = encoded
@@ -1562,6 +2903,195 @@ class CoachSession:
             "voiced": bool(voiced), "action": "pass",
         }
 
+    # ---------------------- v1.8.0 KWS / 声学融合 / 重叠保护 / 情绪采样 ----------------------
+    def _get_fusion_analyzer(self):
+        if self._fusion_analyzer is None:
+            from .acoustic_stall import StallFusionAnalyzer
+
+            self._fusion_analyzer = StallFusionAnalyzer()
+        return self._fusion_analyzer
+
+    def _kws_signature(self) -> tuple:
+        return (
+            bool(self.config.get("kws_enabled", True)),
+            str(self.config.get("kws_custom_keywords") or settings.kws_custom_keywords or ""),
+        )
+
+    def _init_kws_sync(self):
+        from .kws import KeywordDetector
+
+        if not self.config.get("kws_enabled", True):
+            if self._kws is not None:
+                try:
+                    self._kws.close()
+                except Exception:
+                    pass
+                self._kws = None
+            self._kws_built = True
+            return None
+        sig = self._kws_signature()
+        if self._kws is not None and getattr(self, "_kws_sig", None) == sig:
+            return self._kws
+        if self._kws is not None:
+            try:
+                self._kws.close()
+            except Exception:
+                pass
+            self._kws = None
+        det = KeywordDetector(
+            custom_keywords=sig[1],
+            num_threads=int(settings.kws_num_threads),
+            keywords_threshold=float(settings.kws_keywords_threshold),
+            keywords_score=float(settings.kws_keywords_score),
+            num_trailing_blanks=int(settings.kws_num_trailing_blanks),
+            cooldown_s=float(settings.kws_cooldown_s),
+            auto_start=False,
+        )
+        det.start()
+        self._kws = det
+        self._kws_sig = sig
+        self._kws_built = True
+        return det
+
+    async def _dispatch_kws_hits(self, now: float) -> None:
+        det = self._kws
+        if det is None or not getattr(det, "available", False):
+            return
+        try:
+            hits = det.drain()
+        except Exception:
+            return
+        if not hits:
+            return
+        cooldown = float(settings.kws_cooldown_s)
+        for hit in hits:
+            kw = str(hit.get("keyword") or "").strip()
+            kind = str(hit.get("kind") or "custom")
+            action = str(hit.get("action") or "custom_event")
+            if not kw:
+                continue
+            # 动作级去重（与 ASR 文本指令共享 _kws_action_times）
+            last_act = self._kws_action_times.get(action, -100.0)
+            if now - last_act < cooldown and kind != "custom_event":
+                self.stats["kws_dedup_skipped"] = int(self.stats.get("kws_dedup_skipped", 0)) + 1
+                continue
+            if kind == "end_phrase":
+                self._kws_action_times[action] = now
+                self.stats["kws_hits"] = int(self.stats.get("kws_hits", 0)) + 1
+                if now - self._end_phrase_last_emit_at < 3.0:
+                    continue
+                self._end_phrase_last_emit_at = now
+                try:
+                    self._cancel_pending(emit=False)
+                except Exception:
+                    pass
+                await self._barge_in_whisper("kws_end_phrase")
+                self.last_whisper = None
+                self.whispered_in_excursion = False
+                self.command_grace_until = max(self.command_grace_until, now + 3.0)
+                self.last_progress_at = now
+                ev = self._add_event(
+                    "command", "KWS 快通道 · 检出收束结束语",
+                    f"独立声学关键词通道直接命中「{kw}」（无需等待 ASR 成句），已停止当前播报并发出收束信号",
+                )
+                await self._emit({
+                    "type": "end_phrase_kws",
+                    "phrase": kw,
+                    "keyword": kw,
+                    "source": "kws",
+                    "event": ev,
+                    "stats": self._stats_snapshot(now),
+                })
+            elif kind == "wake":
+                # 沿用既有唤醒规则：仅在背诵场景或语音待机监听时响应“小爱同学”
+                in_wake_scope = self._scene_mode() == "recite" or self._is_standby_listening() or bool(self.voice_standby)
+                if in_wake_scope and now >= float(self.wake_armed_until or 0.0):
+                    self._kws_action_times[action] = now
+                    self.stats["kws_hits"] = int(self.stats.get("kws_hits", 0)) + 1
+                    await self._handle_voice_command({"action": "wake", "wake": kw}, kw)
+            elif action in ("restart_cue", "skip", "prev", "pause", "resume", "hint", "restart_all"):
+                self._kws_action_times[action] = now
+                self.stats["kws_hits"] = int(self.stats.get("kws_hits", 0)) + 1
+                ev = self._add_event("command", f"KWS 快通道 · 自定义指令「{kw}」",
+                                     f"声学关键词通道命中「{kw}」，直接执行 {action}")
+                await self._emit({"type": "event", "event": ev, "stats": self._stats_snapshot(now)})
+                await self._handle_voice_command(action, kw)
+            else:
+                self.stats["kws_hits"] = int(self.stats.get("kws_hits", 0)) + 1
+                ev = self._add_event("command", f"KWS 关键词命中 · {kw}",
+                                     f"开放词表 KWS 检出用户自定义关键词「{kw}」（仅提示不触发危险动作）")
+                await self._emit({"type": "kws_hit", "keyword": kw, "event": ev, "stats": self._stats_snapshot(now)})
+
+    async def _periodic_tech_observe(self, now: float, no_prog: float, vad_active: bool) -> None:
+        """每 ~0.6s 在 tick 上异步跑融合特征、每 ~0.75s 跑重叠保护、每 ~8s 采样 SenseVoice 情绪参考。"""
+        if not self.started or self.paused or self.finished or self.closed:
+            return
+        active_audio = self._tech_audio_buf[-int(SAMPLE_RATE * 3.5):]
+
+        # 1) 声学-文本融合（自测或开启了融合配置时）
+        if self.config.get("stall_fusion_enabled", True) and (self._self_test_active() or len(active_audio) >= SAMPLE_RATE):
+            if now - self._fusion_last_run_at >= 0.6:
+                self._fusion_last_run_at = now
+                win_text = (self._st_spoken_buffer[-80:] if self._self_test_active() else "") + (self.partial or "")
+                stalled = bool(no_prog >= 1.0)
+                try:
+                    self._last_fusion_info = await asyncio.to_thread(
+                        self._get_fusion_analyzer().analyze,
+                        active_audio, win_text,
+                        cursor_stalled=stalled, vad_active=bool(vad_active), sample_rate=SAMPLE_RATE, no_progress_s=no_prog,
+                    )
+                except Exception:
+                    pass
+
+        # 2) 重叠语音保护（师生同时说话/多人抢话）
+        if self.config.get("overlap_guard_enabled", True) and (now - self._overlap_last_check_at >= 0.75):
+            self._overlap_last_check_at = now
+            ov_buf = self._tech_audio_buf[-int(SAMPLE_RATE * 4.0):]
+            if ov_buf.size >= int(SAMPLE_RATE * 1.2) and float(np.sqrt(np.mean(ov_buf ** 2))) >= 0.005:
+                try:
+                    from .overlap import OverlapSpeechAnalyzer
+
+                    ov = await asyncio.to_thread(
+                        OverlapSpeechAnalyzer.instance().analyze, ov_buf, SAMPLE_RATE,
+                        float(settings.overlap_threshold),
+                    )
+                    self._overlap_last_info = ov
+                    if ov.get("available") and ov.get("overlap_active"):
+                        self.last_substantive_voice_at = now
+                        if now - self._overlap_last_count_at >= 3.0:
+                            self._overlap_last_count_at = now
+                            self.stats["overlap_guard_events"] = int(self.stats.get("overlap_guard_events", 0)) + 1
+                        # 高重叠且正在播报/等待耳语时自动闭耳语（填补声纹门控在耳语回声窗口被绕过的盲区）
+                        if (
+                            float(ov.get("overlap_frame_ratio", 0.0)) >= 0.35
+                            and (now < self._tts_playing_until or self.whisper_pending or self.whispered_in_excursion)
+                            and self._scene_mode() in ("speech", "defense")
+                            and self.config.get("self_test_teacher_close", True)
+                        ):
+                            await self._barge_in_whisper("teacher_close")
+                except Exception:
+                    pass
+
+        # 3) SenseVoice 情绪与语音事件（粗粒度参考，不作硬触发）
+        if self.config.get("sensevoice_enabled", True) and (now - self._emotion_last_sample_at >= 8.0):
+            if active_audio.size >= int(SAMPLE_RATE * 1.5) and float(np.sqrt(np.mean(active_audio ** 2))) >= 0.006:
+                self._emotion_last_sample_at = now
+                try:
+                    from .emotion import SenseVoiceEmotionAnalyzer
+
+                    emo = await asyncio.to_thread(SenseVoiceEmotionAnalyzer.instance().analyze, active_audio, SAMPLE_RATE)
+                    if emo.get("available"):
+                        self._emotion_last_info = emo
+                        self._emotion_timeline.append({
+                            "t_offset": round(max(0.0, now - float(self.started_at or now)), 1),
+                            "emotion": emo.get("emotion", ""),
+                            "emotion_label_zh": emo.get("emotion_label_zh", ""),
+                            "event_label_zh": emo.get("event_label_zh", ""),
+                        })
+                        self._emotion_timeline = self._emotion_timeline[-24:]
+                except Exception:
+                    pass
+
     async def feed_audio(self, pcm: bytes) -> None:
         standby_listening = self._is_standby_listening()
         if self.closed or (not standby_listening and (not self.started or self.finished or self.paused)):
@@ -1577,6 +3107,38 @@ class CoachSession:
         if samples.size == 0:
             return
         now = self._now()
+        # 环形缓冲供声学融合/重叠保护/情绪参考共享（保留最近 4 秒）
+        self._tech_audio_buf = np.concatenate([self._tech_audio_buf, samples])[-int(SAMPLE_RATE * 4):]
+
+        # KWS 开放词表快通道：独立线程声学解码，不占主 ASR 协程；首次后台异步加载
+        if self.config.get("kws_enabled", True):
+            if self._kws is None and not self._kws_built:
+                if self._kws_init_task is None or self._kws_init_task.done():
+                    self._kws_built = True  # 防止重复建任务；_init_kws_sync 内部失败也会把 _kws 留 None
+                    self._kws_built = False
+                    async def _init_bg():
+                        try:
+                            await asyncio.to_thread(self._init_kws_sync)
+                        except Exception:
+                            self._kws_built = True
+                    self._kws_init_task = asyncio.create_task(_init_bg())
+            elif self._kws is not None:
+                try:
+                    self._kws.feed(samples)
+                    if getattr(self, "_kws_sig", None) != self._kws_signature():
+                        if self._kws_init_task is None or self._kws_init_task.done():
+                            async def _rebuild_kw():
+                                try:
+                                    await asyncio.to_thread(self._init_kws_sync)
+                                except Exception:
+                                    pass
+                            self._kws_init_task = asyncio.create_task(_rebuild_kw())
+                except Exception:
+                    pass
+        elif self._kws is not None and getattr(self, "_kws_sig", (True, ""))[0] != bool(self.config.get("kws_enabled")):
+            # 开关切换时按需重建
+            self._kws_built = False
+
         if self._utt_started_at is None:
             self._utt_started_at = now
 
@@ -1586,6 +3148,7 @@ class CoachSession:
         self.stats["asr_ms"].append(dec_ms)
         if len(self.stats["asr_ms"]) > 200:
             self.stats["asr_ms"] = self.stats["asr_ms"][-200:]
+        await self._dispatch_kws_hits(now)
 
         if standby_listening:
             # 待机监听只跑识别与唤醒词，不记进度、不计声纹、不触发卡顿或耳语。
@@ -1605,9 +3168,25 @@ class CoachSession:
 
         speaker_event = res.get("speaker_event")
         accepted = res.get("accepted") or []
+        other_win, ready_qa = self._self_test_track_other_sync(samples, res, now)
+        if ready_qa is not None:
+            audio_q, dur_q = ready_qa
+            try:
+                asyncio.create_task(self._transcribe_other_qa(audio_q, dur_q))
+            except Exception:
+                pass
         if speaker_event == "rejected":
+            if self._self_test_active() and self.config.get("self_test_teacher_close", True):
+                await self._barge_in_whisper("teacher_close")
             await self._handle_speaker_rejected(res.get("similarity"))
             return
+        if other_win and self._self_test_active() and self.config.get("self_test_teacher_close", True):
+            if now < self._tts_playing_until or self.whispered_in_excursion:
+                await self._barge_in_whisper("teacher_close")
+            if not accepted:
+                # 非讲者持续发声期间：不喂入本人讲稿识别缓存，但仍推进 teacher_close 保护
+                self.last_substantive_voice_at = now
+                return
 
         # 只有通过声纹门控的音频才进入两遍识别缓存（非讲者声音不落任何记录）
         for chunk in accepted:
@@ -1802,6 +3381,9 @@ class CoachSession:
             return ""
         if not self._utt_audio or not hasattr(self.engine, "refine"):
             return ""
+        if self._should_skip_second_pass(text):
+            self.stats["asr_second_pass_skipped"] = int(self.stats.get("asr_second_pass_skipped", 0)) + 1
+            return ""
         try:
             audio = np.concatenate(self._utt_audio)
             # 去掉首尾静音再送离线模型：端点等待的尾部静音/上一句残留会影响 Paraformer，trim 后更稳定
@@ -1886,6 +3468,8 @@ class CoachSession:
                 await self._handle_voice_command(cmd, final_text)
                 self._reset_utt_buffers(reset_stream=True)
                 return
+            before_cue = self.script.cue_index_at(self.aligner.pos) if self.script.cues else 0
+            self._record_recite_utterance(final_text, before_cue, self._now())
             self.align_committed = (self.align_committed + final_text)[-MAX_ALIGN_CHARS:]
             self.heard.append(final_text)
             if len(self.heard) > 30:
@@ -1928,17 +3512,46 @@ class CoachSession:
 
         # 先对原始流式结果查唤醒：必须在热词纠错/稿本双引擎择优之前，
         # 且允许唤醒词前面带上一句未端点的残留文本（anywhere=True）。
+        # v1.8.0 结束语双保险：答辩汇报阶段 ASR partial 一旦出现收束短语立即发出 end_phrase_detected
+        # （不等 partial 稳定帧数或端点，避免提词播报同时说话时文本端点延迟导致漏触发）。
+        if self._scene_mode() == "defense" and (raw_text or alt_raw):
+            from .defense_flow import detect_end_phrase
+
+            for cand_end in (raw_text, alt_raw):
+                hit_end = detect_end_phrase(cand_end) if cand_end else ""
+                if hit_end and now - self._end_phrase_last_emit_at >= 3.0:
+                    self._end_phrase_last_emit_at = now
+                    ev_end = self._add_event(
+                        "command", "ASR 快检 · 识别到收束结束语",
+                        f"实时识别流提前命中「{hit_end}」，立即通知答辩流程进入提问环节",
+                    )
+                    await self._emit({
+                        "type": "end_phrase_detected",
+                        "phrase": hit_end,
+                        "source": "asr",
+                        "event": ev_end,
+                        "stats": self._stats_snapshot(now),
+                    })
+                    break
         probe = raw_text + "\x1f" + alt_raw
         if probe != getattr(self, "_last_wake_probe", ""):
             self._last_wake_probe = probe
             for candidate in (raw_text, alt_raw):
                 if candidate and await self._try_voice_assistant(candidate, allow_bare=False, now=now, anywhere=True):
                     return
+            # 两阶段唤醒预激活：流式 partial 只听到“小爱/小艾同学”等孤立唤醒前缀时，
+            # 静默开启 2 秒跟随指令窗口（不回应播报、不执行任何动作），2 秒内须跟有效指令动词才生效
+            if self.config.get("wake_two_stage", True) and self._scene_mode() == "recite":
+                for candidate in (raw_text, alt_raw):
+                    if candidate and self._wake_prefix_only(candidate):
+                        self.wake_armed_until = max(float(self.wake_armed_until or 0.0), now + 2.0)
+                        break
 
         text = self._select_ensemble(raw_text, alt_raw)
         changed = text != self.partial
 
         if changed and text:
+            await self._maybe_barge_in_whisper(text, now)
             if await self._try_voice_assistant(text, allow_bare=False, now=now, anywhere=True):
                 return
             cmd = detect_voice_command(text)
@@ -1950,12 +3563,15 @@ class CoachSession:
             if text:
                 if self._partial_stable_ready(text, endpoint):
                     self.partial = text
+                    if has_hesitation(text):
+                        self._last_filler_at = now
                     self._last_asr_change_at = now
                     self._last_applied_partial_norm = normalize_text(text)
                     self._pending_partial = ""
                     self._pending_partial_count = 0
                     if is_substantive(text):
                         self.last_substantive_voice_at = now
+                    self._self_test_observe_utterance(text, now)
                     # 实时 partial 必须同步给上层：答辩模式据此在提词播报/长句未端点时
                     # 也能第一时间识别结束语并切入提问，而不必等整句静音收句。
                     await self._emit({"type": "asr", "heard": self._heard_text(), "partial": self.partial})
@@ -2011,6 +3627,10 @@ class CoachSession:
             await self._handle_voice_command(cmd, text)
             return
         if final:
+            await self._maybe_barge_in_whisper(text, now)
+            before_cue = self.script.cue_index_at(self.aligner.pos) if self.script.cues else 0
+            self._self_test_observe_utterance(text, now)
+            self._record_recite_utterance(text, before_cue, now)
             self.partial = ""
             self.align_committed = (self.align_committed + text)[-MAX_ALIGN_CHARS:]
             self.heard.append(text)
@@ -2023,8 +3643,11 @@ class CoachSession:
             await self._apply_alignment(self.align_committed, "sim")
         else:
             self.partial = text
+            if has_hesitation(text):
+                self._last_filler_at = now
             if is_substantive(text):
                 self.last_substantive_voice_at = now
+            self._self_test_observe_utterance(text, now)
             await self._emit({"type": "asr", "heard": self._heard_text(), "partial": self.partial})
             await self._apply_alignment(self.align_committed + self.partial, "sim")
         self.last_substantive_voice_at = now
@@ -2082,6 +3705,7 @@ class CoachSession:
         wake = isinstance(cmd, dict)
         if wake and self._scene_mode() != "recite":
             return
+        legacy_cmd: Optional[str]
         if wake:
             action = str(cmd.get("action") or "")
             query = str(cmd.get("query") or "")
@@ -2090,6 +3714,11 @@ class CoachSession:
             legacy_cmd = str(cmd)
             action = {"stop": "pause", "restart": "restart_cue"}.get(legacy_cmd, legacy_cmd)
             query = ""
+        # 记录最近文本指令执行时间，供 KWS 快通道去重，避免 ASR 与声学通道重复执行同一指令
+        try:
+            self._kws_action_times[action] = self._now()
+        except Exception:
+            pass
         prefix = "小爱同学 · " if wake else "语音指令："
 
         # 语音待机（小爱暂停）中说「从第三段开始 / 重新开始 / 提示一下…」：先自动恢复监听再执行
@@ -2218,7 +3847,7 @@ class CoachSession:
             self._cancel_pending(emit=False)
             self.holding = False
             self.hold_started_at = None
-            self._schedule_whisper(now, max(0.0, now - self.last_progress_at))
+            self._schedule_whisper(now, max(0.0, now - self.last_progress_at), manual=True)
             active_mode = self._scene_mode() == "recite" and self._recite_reminder_mode() == "active"
             detail = (
                 f"主动提醒模式：识别到「{text}」，提示接下来未背诵部分"
@@ -2477,6 +4106,9 @@ class CoachSession:
         # 讲者已真正对齐到稿件内容：通知声纹门控允许完成静默自动锁定（防开场误录主持人）
         if self.speaker_gate is not None and res.pos >= 4:
             self.speaker_gate.mark_script_matched()
+        self._self_test_on_progress(res, now, had_whisper)
+        if res.finished:
+            self._training_finalize()
         # 滑动前瞻预合成：趁讲者平稳讲述时在后台预合成下 1–2 句，卡壳时直接命中缓存
         if not res.finished:
             self._schedule_lookahead(cue_index=res.cue_index)
@@ -2528,10 +4160,13 @@ class CoachSession:
             "source": source,
             "event": auto_event,
             "stats": self._stats_snapshot(now),
+            "self_test": self._self_test_snapshot_or_none(),
             "at": int(time.time() * 1000),
         })
         if auto_unhold or res.finished or res.jump in ("skip", "restart"):
             await self.send_state()
+        if res.finished:
+            self._maybe_trigger_recite_score()
 
     # ------------------------------------------------------------------ 卡顿检测与耳语
     def _compute_status(self, now: float, no_prog: float, vad_active: bool) -> str:
@@ -2545,12 +4180,16 @@ class CoachSession:
             return "holding"
         if self.whisper_pending:
             return "thinking"
+        coach_recite = self._recite_coach_active()
         threshold = float(self.config["threshold"])
         if self.whispered_in_excursion and self.last_whisper_time and (now - self.last_whisper_time) < 6.0:
             return "whispering"
         if self._scene_mode() == "recite" and self._recite_reminder_mode() == "active":
             # 主动提醒不自动倒计时催提示，界面保持“聆听中”，只有唤醒指令才触发耳语。
             return "speaking" if vad_active else "tracking"
+        if coach_recite and getattr(self, "_coach_hesitating", False):
+            # 犹豫延长保护中：界面显示“思考回忆中”，避免用户以为系统即将报答案
+            return "thinking"
         if no_prog >= threshold * 0.55:
             if vad_active:
                 return "adjusting"
@@ -2559,7 +4198,7 @@ class CoachSession:
             return "speaking"
         return "tracking"
 
-    def _schedule_whisper(self, now: float, no_prog: float) -> None:
+    def _schedule_whisper(self, now: float, no_prog: float, manual: bool = False) -> None:
         threshold = float(self.config["threshold"])
         cue_index = self.script.cue_index_at(self.aligner.pos)
         anchor_pos = self.aligner.pos
@@ -2587,6 +4226,7 @@ class CoachSession:
             triggered_wall=trig,
             due_at=due_at,
             is_repeat=is_repeat,
+            manual=manual,
         ))
 
     def _resolve_target_local(self, trigger_cue: int, anchor_pos: int) -> tuple[int, str]:
@@ -2635,10 +4275,46 @@ class CoachSession:
         return max(MIN_HINT_CHARS, min(MAX_HINT_CHARS, units))
 
     def _recite_hint_text(self, trigger_cue: int, anchor_pos: int, repeat_limit: int = 2):
-        """背诵助记：同一处卡顿按“首字引子 → 补充更多 → 完整句”逐级放宽提示。
+        """背诵提示入口：coach 走四级脚手架；legacy 走经典首字阶梯。统一返回 7 元组。"""
+        if not self._recite_coach_active():
+            out = self._recite_hint_text_legacy(trigger_cue, anchor_pos, min(3, int(repeat_limit or DEFAULT_REPEATS_PER_CUE)))
+            self._last_hint_dep_level = {1: 2, 2: 3, 3: 4}.get(int(out[3]), 2)
+            return out
+
+        levels = plan_coach_levels(repeat_limit)
+        count = int(self.cue_whisper_count) if self.whispered_in_excursion else 0
+        key = levels[min(count, len(levels) - 1)]
+        stage_num, label, dep_level = COACH_STAGE_META[key]
+        self._last_hint_dep_level = dep_level
+        attempt = min(len(levels), count + 1)
+        max_attempts = len(levels)
+
+        if key == "semantic":
+            target_idx, _base = self._resolve_target_local(trigger_cue, anchor_pos)
+            if not self.script.cues:
+                return 0, "", 0, stage_num, label, attempt, max_attempts
+            target_idx = max(0, min(len(self.script.cues) - 1, int(target_idx)))
+            sem = (self._semantic_cues.get(target_idx) or "").strip()
+            if not sem:
+                t_cue = self.script.cues[target_idx].text
+                p_txt = self.script.cues[target_idx - 1].text if target_idx > 0 else ""
+                n_txt = self.script.cues[target_idx + 1].text if target_idx + 1 < len(self.script.cues) else ""
+                sem = role_based_cue(t_cue, p_txt, n_txt, index=target_idx, total=len(self.script.cues))
+            return target_idx, sem, count_fixed_units(sem), stage_num, label, attempt, max_attempts
+
+        units_map = {"first": RECITE_FIRST_UNITS, "more": RECITE_SECOND_UNITS, "full": RECITE_FULL_UNITS}
+        units = units_map.get(key, RECITE_FULL_UNITS)
+        target_idx, text = self._fixed_hint_text(trigger_cue, anchor_pos, units, cross_cue=False)
+        if not text:
+            target_idx, text = self._resolve_target_local(trigger_cue, anchor_pos)
+        hint_units = count_fixed_units(text) if key == "full" else units
+        return target_idx, text, hint_units, stage_num, label, attempt, max_attempts
+
+    def _recite_hint_text_legacy(self, trigger_cue: int, anchor_pos: int, repeat_limit: int = 2):
+        """经典背诵助记：同一处卡顿按“首字引子 → 补充更多 → 完整句”逐级放宽提示。
         默认最多提醒 2 次时：首 3 字/词 → 完整句；设置 3 次时：3 → 8 → 完整句。
         """
-        repeat_limit = max(1, min(MAX_REPEATS_PER_CUE, int(repeat_limit or DEFAULT_REPEATS_PER_CUE)))
+        repeat_limit = max(1, min(3, int(repeat_limit or DEFAULT_REPEATS_PER_CUE)))
         count = int(self.cue_whisper_count) if self.whispered_in_excursion else 0
         attempt = min(repeat_limit, count + 1)
         if repeat_limit <= 1:
@@ -2664,24 +4340,57 @@ class CoachSession:
                                 threshold_at_trigger: float, trigger_cue: int,
                                 triggered_at: float, triggered_wall: int,
                                 due_at: Optional[float] = None,
-                                is_repeat: bool = False) -> None:
+                                is_repeat: bool = False,
+                                manual: bool = False) -> None:
         t0 = time.perf_counter()
         cfg = dict(self.config)
         speed = int(cfg["speed"])
         scene_mode = self._scene_mode()
         recite_mode = scene_mode == "recite"
         hint_mode = "recite" if recite_mode else str(cfg.get("hint_mode") or "resume_stop")
-        direct_mode = recite_mode or hint_mode in SCRIPT_DIRECT_MODES
+        # 显式选择「提词大脑·灵魂搭档」后不再被场景或直提/自测阶梯静默切回原句（背诵模式同样由搭档接管）
+        brain_active = str(cfg.get("llm_mode") or "") == "brain"
+        direct_mode = (not brain_active) and (recite_mode or hint_mode in SCRIPT_DIRECT_MODES)
+        condensed_active = (
+            not direct_mode
+            and not brain_active
+            and scene_mode != "recite"
+            and str(cfg.get("llm_mode") or "") == "condensed"
+        )
+        st_plan: Optional[dict[str, Any]] = None
+        if (self._self_test_active() and not recite_mode and not brain_active
+                and hint_mode not in SCRIPT_DIRECT_MODES and bool(cfg.get("self_test_ladder", True))):
+            try:
+                st_plan = self._self_test_hint_plan(trigger_cue, anchor_pos, is_repeat)
+            except Exception:
+                st_plan = None
+            if st_plan and st_plan.get("brain"):
+                brain_active = True
+                direct_mode = False
+                st_plan = None
+            elif st_plan and st_plan.get("text"):
+                direct_text = st_plan["text"]
+                direct_mode = True
+        brain_label = ""
+        brain_kind = ""
+        brain_note = ""
+        brain_llm_flag = False
         hint: Optional[Hint] = None
         hint_units: Optional[int] = None
         recite_stage: Optional[int] = None
         recite_label = ""
         recite_attempt: Optional[int] = None
         recite_max_attempts: Optional[int] = None
-        if recite_mode:
+        recite_dep_level = 0
+        if recite_mode and not brain_active:
             target_idx, direct_text, hint_units, recite_stage, recite_label, recite_attempt, recite_max_attempts = (
                 self._recite_hint_text(trigger_cue, anchor_pos, int(cfg.get("repeat_limit") or DEFAULT_REPEATS_PER_CUE))
             )
+            recite_dep_level = int(self._last_hint_dep_level or 0)
+        elif brain_active:
+            # 大脑模式接管核心提词：不受固定字数/逐词等直提模式限制
+            target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
+            hint_units = None
         elif hint_mode == "fixed":
             hint_units = int(cfg.get("hint_chars") or 16)
             target_idx, direct_text = self._fixed_hint_text(trigger_cue, anchor_pos, hint_units)
@@ -2702,6 +4411,9 @@ class CoachSession:
             target_idx, direct_text = self._fixed_hint_text(trigger_cue, anchor_pos, hint_units)
         else:
             target_idx, direct_text = self._resolve_target_local(trigger_cue, anchor_pos)
+        if st_plan and st_plan.get("text"):
+            direct_text = st_plan["text"]
+            direct_mode = True
         if not direct_text:
             direct_text = (self.script.cues[trigger_cue].text or "").strip()
         direct_voice = self._voice_for_text(direct_text)
@@ -2714,7 +4426,7 @@ class CoachSession:
         parallel_used = False
 
         can_parallel = False
-        if settings.llm_parallel and not direct_mode and cfg["llm_mode"] != "script":
+        if settings.llm_parallel and not direct_mode and not condensed_active and not brain_active and cfg["llm_mode"] != "script":
             supports = getattr(self.tts, "supports_speculative", None)
             if callable(supports):
                 try:
@@ -2790,7 +4502,7 @@ class CoachSession:
                 # 不经过大模型，保证长度准确、出声更快
                 hint = Hint(
                     text=direct_text,
-                    provider="script",
+                    provider=("self-test" if st_plan else "script"),
                     model="",
                     latency_ms=0,
                     grounded=True,
@@ -2798,6 +4510,88 @@ class CoachSession:
                     fallback_reason="",
                     target_cue=target_idx,
                 )
+            elif brain_active:
+                # 提词大脑：预生成搭档提词卡 + 现场状态路由，零模型同步等待；未命中预合成时 TTS 立即补合
+                self._ensure_brain_prepare()
+                stall_now = max(0.0, self._now() - anchor_progress_t)
+                try:
+                    choice, bcard = self._brain_choice_for(
+                        trigger_cue, target_idx, anchor_pos,
+                        stall_seconds=stall_now, is_repeat=is_repeat, manual=manual,
+                    )
+                    model_name = ""
+                    model_fn = getattr(self.llm, "brain_model_for", None)
+                    if callable(model_fn):
+                        try:
+                            model_name = str(model_fn(self.script) or "")
+                        except Exception:
+                            model_name = ""
+                    hint = Hint(
+                        text=choice.text,
+                        provider="brain",
+                        model=model_name if bcard.enriched else "",
+                        latency_ms=0,
+                        grounded=True,
+                        fallback=bool(choice.fallback),
+                        fallback_reason=str(choice.fallback_reason or ""),
+                        target_cue=choice.target_cue,
+                    )
+                    brain_label = choice.label + ("" if bcard.enriched else "（要点）")
+                    brain_kind = choice.kind
+                    brain_note = choice.note
+                    brain_llm_flag = bool(bcard.enriched)
+                    target_idx = choice.target_cue
+                    if recite_mode:
+                        # 背诵场景计入独立性评分：画面/思路线索视为线索级，口语接话/后半句接应视为接话级
+                        kind_dep = {
+                            "image": 2, "bridge": 2, "core_idea": 2, "inspire": 2,
+                            "next_bridge": 2, "catch_up": 2,
+                            "paraphrase": 3, "landing": 3, "rescue": 3,
+                            "fallback_script": 4,
+                        }
+                        recite_dep_level = kind_dep.get(choice.kind, 2)
+                        recite_label = brain_label
+                        recite_stage = recite_dep_level
+                        max_att = max(1, int(cfg.get("repeat_limit") or 3))
+                        cur_cnt = int(self.cue_whisper_count) if self.whispered_in_excursion else 0
+                        recite_attempt = min(max_att, cur_cnt + 1)
+                        recite_max_attempts = max_att
+                except Exception as exc:
+                    hint = Hint(text=direct_text, provider="script-fallback", fallback=True,
+                                fallback_reason=f"搭档提示异常，已用原句保底：{exc}", target_cue=target_idx)
+                    brain_label = "原句保底"
+                    brain_note = str(exc)
+            elif condensed_active:
+                # 精炼关键词模式：开讲前已按段落/句子由大模型预生成并校验，
+                # 卡顿时直接查缓存，不现场等待模型；尚未生成的部分先用原句保底。
+                condensed_text = self._condensed_hint_text(target_idx, pos=anchor_pos)
+                if condensed_text:
+                    model_name = ""
+                    model_fn = getattr(self.llm, "condensed_model_for", None)
+                    if callable(model_fn):
+                        try:
+                            model_name = str(model_fn(self.script) or "")
+                        except Exception:
+                            model_name = ""
+                    hint = Hint(
+                        text=condensed_text,
+                        provider="llm-condensed",
+                        model=model_name,
+                        latency_ms=0,
+                        grounded=True,
+                        fallback=False,
+                        fallback_reason="",
+                        target_cue=target_idx,
+                    )
+                else:
+                    hint = Hint(
+                        text=direct_text,
+                        provider="script-fallback",
+                        fallback=True,
+                        fallback_reason="关键词提示未就绪或已讲完，先用原句保底",
+                        target_cue=target_idx,
+                    )
+                    self._ensure_condensed_prepare()
             else:
                 try:
                     hint = await self.llm.suggest(
@@ -2888,15 +4682,40 @@ class CoachSession:
             "triggered_at_mono": triggered_at,
             "anchor_pos": anchor_pos,
             "is_repeat": bool(is_repeat),
+            "brain_kind": brain_kind or None,
+            "brain_label": brain_label or None,
+            "brain_note": brain_note or None,
+            "brain_persona": self._brain_persona() if brain_active else None,
+            "brain_llm": brain_llm_flag if brain_active else None,
+            "ladder_level": (st_plan or {}).get("ladder_level") if st_plan else None,
+            "ladder_label": (st_plan or {}).get("label") if st_plan else None,
+            "hint_strategy": (st_plan or {}).get("strategy") if st_plan else hint.provider,
+            "self_test": bool(self._self_test_active()),
         }
 
         self.whisper_pending = False
         self.last_whisper = whisper
         self.last_whisper_time = now
+        self._training_on_whisper(whisper, st_plan)
         self.last_whisper_cue = cue_for_whisper
         self.cue_whisper_count += 1
         self.whispered_in_excursion = True
         self.excursion_start = anchor_progress_t
+        if recite_mode:
+            cs_key = max(0, min(len(self.script.cues) - 1, int(target_idx if target_idx is not None else cue_for_whisper)))
+            cst = self._recite_cue_stats.setdefault(cs_key, {})
+            prev_wc = int(cst.get("whisper_count") or 0)
+            cst["whisper_count"] = prev_wc + 1
+            if manual:
+                cst["manual_hints"] = int(cst.get("manual_hints") or 0) + 1
+            if recite_dep_level >= int(cst.get("max_dep_level") or 0):
+                cst["max_dep_level"] = recite_dep_level
+                cst["max_stage_label"] = recite_label or ""
+            if prev_wc == 0 or not cst.get("first_hint_stall_seconds"):
+                cst["first_hint_stall_seconds"] = float(stall_seconds)
+            cst["max_stall_seconds"] = max(float(cst.get("max_stall_seconds") or 0.0), float(stall_seconds))
+            whisper["recite_dep_level"] = recite_dep_level
+            whisper["hint_role"] = recite_label or ""
 
         self.stats["whisper_count"] += 1
         if not is_repeat:
@@ -2907,6 +4726,12 @@ class CoachSession:
             self.stats["lead_ms"] = self.stats["lead_ms"][-50:]
 
         source_label = "Qwen 智能提句" if hint.provider == "llm" else ("原句直提" if hint.provider == "script" else "原句兜底")
+        if hint.provider == "self-test" and st_plan:
+            source_label = f"脱稿自测 · {st_plan.get('label') or '防依赖阶梯'}"
+        if hint.provider == "llm-condensed":
+            source_label = "关键词精炼提词"
+        if hint.provider == "brain":
+            source_label = f"提词大脑 · {brain_label or '搭档提示'}"
         if hint.provider == "script":
             source_label = {
                 "fixed": "固定字数直提",
@@ -2914,13 +4739,21 @@ class CoachSession:
                 "word_by_word": "逐词提示",
                 "adaptive": "语速自适应直提",
             }.get(hint_mode, "原句直提")
-        if recite_mode:
+        if recite_mode and hint.provider != "brain":
             source_label = f"背诵提示 · {recite_label or '原句直提'}"
+        whisper["source_label"] = source_label
+        whisper["manual_hint"] = bool(manual)
         if is_repeat:
-            if recite_mode:
+            if recite_mode and hint.provider != "brain":
                 ev = self._add_event(
                     "whisper", f"背诵再提醒 · 第 {cue_for_whisper + 1} 句",
                     f"仍没接上，停顿 {stall_seconds:.1f} 秒，{recite_label}（第 {recite_attempt}/{recite_max_attempts} 次）· {source_label}",
+                    text=hint.text,
+                )
+            elif hint.provider == "brain":
+                ev = self._add_event(
+                    "whisper", f"搭档再提醒 · {brain_label or '提示'} · 第 {cue_for_whisper + 1} 句",
+                    f"停顿 {stall_seconds:.1f} 秒，{brain_note or source_label} · {decision_ms}ms 出声",
                     text=hint.text,
                 )
             else:
@@ -2930,10 +4763,16 @@ class CoachSession:
                     text=hint.text,
                 )
         else:
-            if recite_mode:
+            if recite_mode and hint.provider != "brain":
                 ev = self._add_event(
                     "whisper", f"背诵提醒 · 第 {cue_for_whisper + 1} 句",
                     f"停顿 {stall_seconds:.1f} 秒，{recite_label}（第 {recite_attempt}/{recite_max_attempts} 次）· {source_label}",
+                    text=hint.text,
+                )
+            elif hint.provider == "brain":
+                ev = self._add_event(
+                    "whisper", f"搭档提示 · {brain_label or '提词大脑'} · 第 {cue_for_whisper + 1} 句",
+                    f"停顿 {stall_seconds:.1f} 秒，{brain_note or '搭档在耳边点拨思路'} · {decision_ms}ms 出声",
                     text=hint.text,
                 )
             else:
@@ -2964,9 +4803,24 @@ class CoachSession:
             self._tick_task = asyncio.create_task(self._tick_loop())
 
     def close(self) -> None:
+        try:
+            self._training_finalize(force_all=True)
+        except Exception:
+            pass
         self.closed = True
+        try:
+            if self._kws is not None:
+                self._kws.close()
+                self._kws = None
+        except Exception:
+            pass
         self.whisper_generation += 1
         self.whisper_pending = False
+        self._cancel_condensed_prepare()
+        self._cancel_brain_prepare()
+        if self._semantic_cues_task is not None:
+            self._semantic_cues_task.cancel()
+            self._semantic_cues_task = None
         if self._tick_task is not None:
             self._tick_task.cancel()
             self._tick_task = None
@@ -3052,10 +4906,15 @@ class CoachSession:
             anchor_progress_t = max(self.last_progress_at, grace_until) if grace_until else self.last_progress_at
             no_prog = 0.0 if grace_active else max(0.0, now - anchor_progress_t)
             quiet_for = now - max(self.last_substantive_voice_at, grace_until if grace_until else -1e9)
+            coach_recite = self._recite_coach_active()
             threshold = float(self.config["threshold"])
             auto_reminder = not (
                 self._scene_mode() == "recite" and self._recite_reminder_mode() == "active"
             )
+            # 犹豫词保护：用户说“嗯/那个/让我想想”时大脑正在主动提取记忆，延长保护不打断
+            hesitating_now = bool((now - self._last_filler_at) <= 1.1 or has_hesitation(self.partial))
+            hesitation_protect = bool(coach_recite and auto_reminder and hesitating_now and no_prog < threshold + 2.8)
+            self._coach_hesitating = hesitation_protect
             can_trigger = (
                 auto_reminder
                 and self.config["whisper_enabled"]
@@ -3065,9 +4924,12 @@ class CoachSession:
                 and not self.paused
                 and not self.finished
                 and not grace_active
+                and not hesitation_protect
+                and now >= float(getattr(self, "_st_teacher_close_grace_until", 0.0) or 0.0)
                 and self.aligner.pos < self.script.total_chars
             )
-            if can_trigger and no_prog >= threshold:
+            trigger_th = float(self.config.get("self_test_stall_threshold") or threshold) if self._self_test_active() else threshold
+            if can_trigger and no_prog >= trigger_th:
                 cue_index = self.script.cue_index_at(self.aligner.pos)
                 repeat_ok = True
                 # 同一轮停顿里，提示的可能是“下一句”（和当前所在句不同），
@@ -3090,11 +4952,23 @@ class CoachSession:
                 # 若识别持续吐字（正在改口），最多多等 VOICE_GRACE_CAP 秒后强制兜底。
                 voice_quiet = quiet_for >= QUIET_GRACE and (not vad_active or quiet_for >= 0.8)
                 voice_capped = no_prog >= threshold + VOICE_GRACE_CAP
-                if repeat_ok and (voice_quiet or voice_capped):
+                st_info = None
+                st_semantic_ok = False
+                if self._self_test_active():
+                    anchor_no_prog = max(0.0, now - max(self.last_progress_at, float(getattr(self, "command_grace_until", 0.0) or 0.0)))
+                    st_info = self._st_eval_semantic(now, anchor_no_prog)
+                    # 三信号语义卡壳：水词填充或绕圈重复时，即使还没静音（还在说“那个/就是”）也可触发，不被 voice_quiet 挡住
+                    st_semantic_ok = bool(st_info.get("semantic_stall")) and st_info.get("no_progress_s", 0.0) >= max(0.75, trigger_th * 0.6)
+                if repeat_ok and (voice_quiet or voice_capped or st_semantic_ok):
+                    if self._self_test_active():
+                        self._st_ensure_open_stall(now, st_info)
                     self._schedule_whisper(now, no_prog)
         else:
             no_prog = 0.0
+            self._coach_hesitating = False
+            threshold = float(self.config["threshold"])
 
+        await self._periodic_tech_observe(now, no_prog, vad_active)
         status = self._compute_status(now, no_prog, vad_active)
         elapsed = (now - self.started_at) if (self.started and self.started_at is not None) else 0.0
         hold_seconds = (now - self.hold_started_at) if (self.holding and self.hold_started_at is not None) else 0.0
@@ -3109,7 +4983,7 @@ class CoachSession:
             "type": "tick",
             "t": round(now, 3),
             "stall_seconds": round(no_prog, 2),
-            "threshold": float(self.config["threshold"]),
+            "threshold": float(threshold),
             "vad": bool(vad_active),
             "status": status,
             "whisper_pending": self.whisper_pending,
@@ -3182,6 +5056,25 @@ class CoachSession:
             "last_resume_ms": st["resume_ms"][-1] if st["resume_ms"] else None,
             "fastest_resume_ms": min(st["resume_ms"]) if st["resume_ms"] else None,
             "avg_resume_ms": avg(st["resume_ms"]),
+            "kws_hits": int(st.get("kws_hits", 0)),
+            "kws_dedup_skipped": int(st.get("kws_dedup_skipped", 0)),
+            "kws": (self._kws.status() if self._kws is not None else {
+                "available": False, "enabled": bool(self.config.get("kws_enabled", True)), "loaded": False,
+            }),
+            "overlap_guard": {
+                "enabled": bool(self.config.get("overlap_guard_enabled", True)),
+                "events": int(st.get("overlap_guard_events", 0)),
+                "last": self._overlap_last_info,
+            },
+            "stall_fusion": {
+                "enabled": bool(self.config.get("stall_fusion_enabled", True)),
+                "hits": int(st.get("fusion_stall_hits", 0)),
+                "last_s_stall": (self._last_fusion_info or {}).get("s_stall") if self._last_fusion_info else None,
+                "s_stall": (self._last_fusion_info or {}).get("s_stall", 0.0) if self._last_fusion_info else 0.0,
+                "p_hesitate": (self._last_fusion_info or {}).get("p_hesitate", 0.0) if self._last_fusion_info else 0.0,
+                "rho_filler": (self._last_fusion_info or {}).get("rho_filler", 0.0) if self._last_fusion_info else 0.0,
+                "model_kind": (self._last_fusion_info or {}).get("model_kind", "heuristic") if self._last_fusion_info else "heuristic",
+            },
         }
 
     async def send_state(self) -> None:
@@ -3191,6 +5084,7 @@ class CoachSession:
         state = {
             "type": "session_state",
             "session_id": self.id,
+            "round_started_at": self.started_at,
             "script_id": self.script.id,
             "language": self.script_language,
             "asr_lang": self.asr_lang,
@@ -3210,14 +5104,15 @@ class CoachSession:
                 "total_chars": self.script.total_chars,
             },
             "total_chars": self.script.total_chars,
-            "cues": [{"index": c.index, "paragraph": c.paragraph, "text": c.text,
-                      "char_start": c.char_start, "char_end": c.char_end} for c in self.script.cues],
+            "cues": self._public_cues(),
+            "self_test": self._self_test_snapshot_or_none(),
             "heard": self._heard_text(),
             "partial": self.partial,
             # 只有仍处于“卡顿等接话”的这次停顿里才把上一句耳语视为有效显示；
             # 一旦讲者重新开口 / 跳稿 / 重来，旧耳语立即失效，避免状态同步把它复活。
             "last_whisper": self.last_whisper if self.whispered_in_excursion else None,
             "whisper_pending": self.whisper_pending,
+            "brain_status": self._brain_status_snapshot(),
             "events": list(self.events),
             "stats": self._stats_snapshot(now),
             "stall_seconds": round(max(0.0, now - self.last_progress_at), 2) if (self.started and not self.paused and not self.finished) else 0.0,
@@ -3258,8 +5153,8 @@ class CoachSession:
                 "total_chars": self.script.total_chars,
             },
             "total_chars": self.script.total_chars,
-            "cues": [{"index": c.index, "paragraph": c.paragraph, "text": c.text,
-                      "char_start": c.char_start, "char_end": c.char_end} for c in self.script.cues],
+            "cues": self._public_cues(),
+            "self_test": self._self_test_snapshot_or_none(),
             "heard": "",
             "partial": "",
             "last_whisper": None,

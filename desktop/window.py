@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .audio import MicCapture, SoundPlayer
-from .echo_guard import DesktopEchoSuppressor
+from .echo_guard import DesktopEchoSuppressor, DesktopAEC3Suppressor
 from .media_keys import MediaKeyListener, action_for_appcommand, WM_APPCOMMAND
 from .dialogs import (
     HINT_MODES, SCENES, ScriptEditorDialog, SettingsDialog, ShortcutsDialog,
@@ -43,8 +43,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hint_chars": 16,
     "scene_mode": "speech",
     "recite_reminder_mode": "passive",
+    "recite_strategy": "coach",
+    "recite_eval_mode": "key_points",
+    "recite_llm_score": True,
+    "brain_persona": "warm",
+    "brain_paraphrase_ok": True,
+    "brain_rescue_ok": True,
     "speaker_enabled": True,
     "speaker_threshold": 0.36,
+    "kws_enabled": True,
+    "kws_custom_keywords": "",
+    "stall_fusion_enabled": True,
+    "overlap_guard_enabled": True,
+    "sensevoice_enabled": True,
 }
 
 DEFAULT_UI: dict[str, Any] = {
@@ -53,6 +64,7 @@ DEFAULT_UI: dict[str, Any] = {
     "recite_veil": True,
     "start_countdown": 3,
     "echo_guard": True,
+    "echo_mode": "aec3",
     "ui_scale": 1.0,
     "whisper_volume": 0.85,
     "whisper_pan": "both",
@@ -64,6 +76,9 @@ DEFAULT_UI: dict[str, Any] = {
 HINT_MODE_IDS = [m[0] for m in HINT_MODES]
 SCENE_MODE_IDS = ["speech", "recite", "defense"]
 RECITE_REMINDER_IDS = ["passive", "active"]
+RECITE_STRATEGY_IDS = ["coach", "legacy"]
+RECITE_EVAL_MODE_IDS = ["key_points", "strict"]
+BRAIN_PERSONA_IDS = ["warm", "coach", "eloquent"]
 VALID_VOICES = {"xiaoya", "xiaoyu", "en_lessac"}
 LEGACY_VOICES = {"huihui", "kangkang", "yaoyao"}
 
@@ -274,6 +289,10 @@ class MainWindow(QMainWindow):
         self.layout = dict(layout or {})
         self.health: dict[str, Any] = dict(health or {})
         self.api = ApiClient(self.port)
+        self._session_id: str = ""
+        self._round_started_at: Optional[float] = None
+        self._recite_score_state: dict[str, Any] = {"status": "idle", "report": None, "history": [], "message": ""}
+        self._active_summary_dialog: Optional[SummaryDialog] = None
         self.data_dir = Path(self.layout.get("data_dir") or ".")
         self.settings_path = self.data_dir / "gui_settings.json"
 
@@ -350,6 +369,7 @@ class MainWindow(QMainWindow):
 
         self.player = SoundPlayer(self)
         self.echo_suppressor = DesktopEchoSuppressor()
+        self.aec3_suppressor: Optional[DesktopAEC3Suppressor] = None
         self.mic = MicCapture(self)
         self.ws = SessionClient(self.port, parent=self)
         self.media_keys = MediaKeyListener(self)
@@ -389,11 +409,14 @@ class MainWindow(QMainWindow):
             ui["last_script_id"] = str(raw.get("last_script_id"))
 
         # 规范化
+        _scene_init = cfg.get("scene_mode") if cfg.get("scene_mode") in SCENE_MODE_IDS else "speech"
+        _strat_init = cfg.get("recite_strategy") if cfg.get("recite_strategy") in ("coach", "legacy") else "coach"
+        _thr_hi_init = 6.0 if (_scene_init == "recite" and _strat_init != "legacy") else 4.0
         try:
-            cfg["threshold"] = max(1.0, min(4.0, round(float(cfg.get("threshold")), 1)))
+            cfg["threshold"] = max(1.0, min(_thr_hi_init, round(float(cfg.get("threshold")), 1)))
         except (TypeError, ValueError):
             cfg["threshold"] = 2.0
-        if cfg.get("llm_mode") not in ("auto", "script", "ollama", "api"):
+        if cfg.get("llm_mode") not in ("auto", "brain", "condensed", "script", "ollama", "api"):
             cfg["llm_mode"] = "auto"
         if str(cfg.get("voice")) in LEGACY_VOICES or not cfg.get("voice"):
             cfg["voice"] = "xiaoya"
@@ -416,6 +439,15 @@ class MainWindow(QMainWindow):
             cfg["scene_mode"] = "speech"
         if cfg.get("recite_reminder_mode") not in RECITE_REMINDER_IDS:
             cfg["recite_reminder_mode"] = "passive"
+        if cfg.get("recite_strategy") not in RECITE_STRATEGY_IDS:
+            cfg["recite_strategy"] = "coach"
+        if cfg.get("recite_eval_mode") not in RECITE_EVAL_MODE_IDS:
+            cfg["recite_eval_mode"] = "key_points"
+        cfg["recite_llm_score"] = bool(cfg.get("recite_llm_score", True))
+        if cfg.get("brain_persona") not in BRAIN_PERSONA_IDS:
+            cfg["brain_persona"] = "warm"
+        cfg["brain_paraphrase_ok"] = bool(cfg.get("brain_paraphrase_ok", True))
+        cfg["brain_rescue_ok"] = bool(cfg.get("brain_rescue_ok", True))
         cfg["speaker_enabled"] = bool(cfg.get("speaker_enabled", True))
         try:
             cfg["speaker_threshold"] = max(0.20, min(0.60, round(float(cfg.get("speaker_threshold") or 0.36), 2)))
@@ -1980,6 +2012,18 @@ class MainWindow(QMainWindow):
         if not isinstance(msg, dict):
             return
         mtype = msg.get("type")
+        if mtype in ("end_phrase_kws", "end_phrase_detected"):
+            self.player.stop()
+            phrase = str(msg.get("phrase") or "结束语")
+            src_label = "KWS 声学快通道" if msg.get("source") == "kws" else "语音识别流"
+            if not self._defense_attached:
+                self.show_toast(f"{src_label}识别到「{phrase}」· 已停止耳语播报", "ok")
+            if self._defense_dialog is not None:
+                try:
+                    self._defense_dialog.handle_session_message(msg)
+                except Exception:
+                    pass
+            return
         if mtype == "defense_state":
             if not self._defense_attached and self._defense_dialog is None:
                 return
@@ -2014,7 +2058,13 @@ class MainWindow(QMainWindow):
         if mtype == "session_state":
             if msg.get("script_id") and self.script and str(msg.get("script_id")) != str(self.script.get("id")):
                 return
+            if msg.get("session_id"):
+                self._session_id = str(msg.get("session_id"))
+            if msg.get("round_started_at") is not None:
+                self._round_started_at = float(msg.get("round_started_at"))
             self._apply_state(msg)
+        elif mtype == "recite_score":
+            self._handle_recite_score_ws(msg)
         elif mtype == "tick":
             self._apply_tick(msg)
         elif mtype == "asr":
@@ -2027,8 +2077,16 @@ class MainWindow(QMainWindow):
             self._apply_align(msg)
         elif mtype == "whisper":
             self._apply_whisper(msg)
+        elif mtype == "brain_progress":
+            if isinstance(msg.get("brain_status"), dict):
+                self.session["brain_status"] = dict(msg["brain_status"])
+                self._refresh_health_derived()
         elif mtype == "whisper_cancel":
             self.session["whisper_pending"] = False
+            try:
+                self.player.stop()
+            except Exception:
+                pass
             self._render_whisper()
             self._update_controls()
         elif mtype == "resume":
@@ -2077,6 +2135,7 @@ class MainWindow(QMainWindow):
                 "total_chars": int((self.script or {}).get("total_chars") or 0),
             }
         prev_started = bool(self.session.get("started"))
+        self.session["self_test"] = s.get("self_test")
         self.session["started"] = bool(s.get("started"))
         self.session["paused"] = bool(s.get("paused"))
         self.session["voice_standby"] = bool(s.get("voice_standby"))
@@ -2090,6 +2149,8 @@ class MainWindow(QMainWindow):
             self.session["partial"] = s.get("partial") or ""
         self.session["last_whisper"] = s.get("last_whisper")
         self.session["whisper_pending"] = bool(s.get("whisper_pending"))
+        if isinstance(s.get("brain_status"), dict):
+            self.session["brain_status"] = dict(s["brain_status"])
         if isinstance(s.get("events"), list):
             self.session["events"] = list(s.get("events") or [])
         if isinstance(s.get("stats"), dict):
@@ -2156,6 +2217,8 @@ class MainWindow(QMainWindow):
                 align[key] = msg[key]
         align.setdefault("total_chars", (self.script or {}).get("total_chars") or 0)
         self.session["align"] = align
+        if "self_test" in msg:
+            self.session["self_test"] = msg.get("self_test")
         auto_jump = msg.get("jump") in ("skip", "restart")
         keep_fixed = (
             auto_jump
@@ -2216,6 +2279,10 @@ class MainWindow(QMainWindow):
             "threshold": msg.get("threshold"),
             "decision_ms": msg.get("decision_ms"),
             "is_repeat": bool(msg.get("is_repeat")),
+            "brain_kind": msg.get("brain_kind"),
+            "brain_label": msg.get("brain_label"),
+            "brain_note": msg.get("brain_note"),
+            "brain_llm": bool(msg.get("brain_llm")),
             "compute_ms": msg.get("compute_ms"),
             "llm_ms": msg.get("llm_ms"),
             "created_at": msg.get("created_at"),
@@ -2524,8 +2591,11 @@ class MainWindow(QMainWindow):
 
     def _pick_server_config(self) -> dict[str, Any]:
         c = self.config
+        scene = c.get("scene_mode") if c.get("scene_mode") in SCENE_MODE_IDS else "speech"
+        strategy = c.get("recite_strategy") if c.get("recite_strategy") in RECITE_STRATEGY_IDS else "coach"
+        thr_hi = 6.0 if (scene == "recite" and strategy != "legacy") else 4.0
         return {
-            "threshold": max(1.0, min(4.0, float(c.get("threshold") or 2.0))),
+            "threshold": max(1.0, min(thr_hi, float(c.get("threshold") or 2.0))),
             "llm_mode": c.get("llm_mode") or "auto",
             "voice": c.get("voice") or "xiaoya",
             "speed": int(c.get("speed") or 0),
@@ -2533,10 +2603,29 @@ class MainWindow(QMainWindow):
             "repeat_limit": int(c.get("repeat_limit") or 2),
             "hint_mode": c.get("hint_mode") if c.get("hint_mode") in HINT_MODE_IDS else "resume_stop",
             "hint_chars": max(1, min(60, int(c.get("hint_chars") or 16))),
-            "scene_mode": c.get("scene_mode") if c.get("scene_mode") in SCENE_MODE_IDS else "speech",
+            "scene_mode": scene,
             "recite_reminder_mode": c.get("recite_reminder_mode") if c.get("recite_reminder_mode") in RECITE_REMINDER_IDS else "passive",
+            "recite_strategy": strategy,
+            "recite_eval_mode": c.get("recite_eval_mode") if c.get("recite_eval_mode") in RECITE_EVAL_MODE_IDS else "key_points",
+            "recite_llm_score": bool(c.get("recite_llm_score", True)),
+            "brain_persona": c.get("brain_persona") if c.get("brain_persona") in BRAIN_PERSONA_IDS else "warm",
+            "brain_paraphrase_ok": bool(c.get("brain_paraphrase_ok", True)),
+            "brain_rescue_ok": bool(c.get("brain_rescue_ok", True)),
             "speaker_enabled": bool(c.get("speaker_enabled", True)),
             "speaker_threshold": max(0.20, min(0.60, float(c.get("speaker_threshold") or 0.36))),
+            "self_test": bool(c.get("self_test", False)),
+            "self_test_stall_threshold": max(1.0, min(4.0, float(c.get("self_test_stall_threshold") or 1.6))),
+            "self_test_auto_policy": bool(c.get("self_test_auto_policy", True)),
+            "self_test_teacher_close": bool(c.get("self_test_teacher_close", True)),
+            "self_test_ladder": bool(c.get("self_test_ladder", True)),
+            "barge_in_enabled": bool(c.get("barge_in_enabled", True)),
+            "align_strict_jump": bool(c.get("align_strict_jump", False)),
+            "local_hotwords": bool(c.get("local_hotwords", False)),
+            "kws_enabled": bool(c.get("kws_enabled", True)),
+            "kws_custom_keywords": str(c.get("kws_custom_keywords") or ""),
+            "stall_fusion_enabled": bool(c.get("stall_fusion_enabled", True)),
+            "overlap_guard_enabled": bool(c.get("overlap_guard_enabled", True)),
+            "sensevoice_enabled": bool(c.get("sensevoice_enabled", True)),
         }
 
     def start_session(self) -> None:
@@ -2573,6 +2662,7 @@ class MainWindow(QMainWindow):
         self._scene_switch_guard_until = 0.0
         self._echo_guard_until = 0.0
         self._summary_open = False
+        self._reset_recite_score_round()
         self._set_pill(self.status_pill, "正在开启…", "warm")
         self.primary_btn.setEnabled(False)
         is_defense = self.config.get("scene_mode") == "defense"
@@ -2980,6 +3070,7 @@ class MainWindow(QMainWindow):
         self._scene_switch_guard_until = 0.0
         self._echo_guard_until = 0.0
         self._summary_open = False
+        self._reset_recite_score_round()
         if not self.ui_prefs.get("demo_mode"):
             if not self.mic.running:
                 if not self._start_mic_capture():
@@ -3114,10 +3205,21 @@ class MainWindow(QMainWindow):
         return None
 
     def _echo_clean_pcm(self, pcm: bytes) -> bytes:
-        """播报期间保留真实麦克风：用本地自适应滤波抵消耳返漏音，不吞讲者语音。"""
+        """播报期间保留真实麦克风：AEC3 优先（带双讲保护），NLMS 自适应滤波兜底，不吞讲者语音。"""
         if not self.ui_prefs.get("echo_guard", True):
             return pcm
+        mode = str(self.ui_prefs.get("echo_mode") or "aec3").lower()
+        if mode == "off":
+            return pcm
         ref = self._playback_reference()
+        if mode == "aec3":
+            try:
+                if self.aec3_suppressor is None:
+                    self.aec3_suppressor = DesktopAEC3Suppressor()
+                if self.aec3_suppressor.available and ref is not None:
+                    return self.aec3_suppressor.process(pcm, time.monotonic(), ref)
+            except Exception:
+                pass
         if ref is None:
             return pcm
         try:
@@ -3143,8 +3245,8 @@ class MainWindow(QMainWindow):
         if self.ui_prefs.get("demo_mode"):
             return
         if self.session.get("voice_standby") and (not self.session.get("started") or self.session.get("finished") or self.session.get("paused")):
-            # 待机唤醒期间仍需防唤醒词播报自触发，保留静音门控
-            self.ws.send_audio(b"\x00" * len(pcm) if echo_active else pcm)
+            # 待机唤醒期间也走 AEC3/NLMS 参考消除而非全零静音，避免把待机时说的指令一并吞掉
+            self.ws.send_audio(self._echo_clean_pcm(pcm) if echo_active else pcm)
             return
         if not self.session.get("started") or self.session.get("finished"):
             return
@@ -3341,8 +3443,11 @@ class MainWindow(QMainWindow):
         prev_speed = self.config.get("speed")
         self.config.update(patch)
         # 规范化
+        _scene_now = self.config.get("scene_mode") if self.config.get("scene_mode") in SCENE_MODE_IDS else "speech"
+        _strat_now = patch.get("recite_strategy") if patch.get("recite_strategy") in RECITE_STRATEGY_IDS else self.config.get("recite_strategy")
+        _thr_hi_now = 6.0 if (_scene_now == "recite" and _strat_now != "legacy") else 4.0
         try:
-            self.config["threshold"] = max(1.0, min(4.0, round(float(self.config.get("threshold") or 2.0), 1)))
+            self.config["threshold"] = max(1.0, min(_thr_hi_now, round(float(self.config.get("threshold") or 2.0), 1)))
         except (TypeError, ValueError):
             self.config["threshold"] = 2.0
         if self.config.get("hint_mode") not in HINT_MODE_IDS:
@@ -3351,6 +3456,17 @@ class MainWindow(QMainWindow):
             self.config["scene_mode"] = "speech"
         if self.config.get("recite_reminder_mode") not in RECITE_REMINDER_IDS:
             self.config["recite_reminder_mode"] = "passive"
+        if self.config.get("recite_strategy") not in RECITE_STRATEGY_IDS:
+            self.config["recite_strategy"] = "coach"
+        if self.config.get("recite_eval_mode") not in RECITE_EVAL_MODE_IDS:
+            self.config["recite_eval_mode"] = "key_points"
+        self.config["recite_llm_score"] = bool(self.config.get("recite_llm_score", True))
+        if self.config.get("llm_mode") not in ("auto", "brain", "condensed", "script", "ollama", "api"):
+            self.config["llm_mode"] = "auto"
+        if self.config.get("brain_persona") not in BRAIN_PERSONA_IDS:
+            self.config["brain_persona"] = "warm"
+        self.config["brain_paraphrase_ok"] = bool(self.config.get("brain_paraphrase_ok", True))
+        self.config["brain_rescue_ok"] = bool(self.config.get("brain_rescue_ok", True))
         self.config["hint_chars"] = max(1, min(60, int(round(float(self.config.get("hint_chars") or 16)))))
         self.config["repeat_limit"] = max(1, min(3, int(self.config.get("repeat_limit") or 2)))
         self.config["speaker_threshold"] = max(0.20, min(0.60, round(float(self.config.get("speaker_threshold") or 0.36), 2)))
@@ -3590,6 +3706,7 @@ class MainWindow(QMainWindow):
             return
         health = dict(self.health)
         health["script_language"] = (self.script or {}).get("language") or health.get("script_language") or "zh"
+        health["brain_status"] = dict(self.session.get("brain_status") or {})
         dialog = SettingsDialog(self.api, self.config, self.ui_prefs, health, self.player, self.layout, self)
         dialog.configChanged.connect(self._apply_config_patch)
         dialog.uiChanged.connect(self._apply_ui_patch)
@@ -3654,6 +3771,118 @@ class MainWindow(QMainWindow):
             self._fullscreen = True
         self.fullscreen_btn.setText("退出全屏（F）" if self._fullscreen else "全屏（F）")
 
+    # ------------------------------------------------------------------ 背诵评分状态管理
+    def _reset_recite_score_round(self) -> None:
+        self._round_started_at = None
+        self._recite_score_state = {"status": "idle", "report": None, "history": [], "message": ""}
+
+    def _sync_active_summary_dialog(self) -> None:
+        dlg = self._active_summary_dialog
+        if dlg is None:
+            return
+        st = self._recite_score_state or {}
+        try:
+            dlg.apply_recite_score(
+                str(st.get("status") or "pending"),
+                report=st.get("report"),
+                history=st.get("history") or [],
+                message=str(st.get("message") or ""),
+                eval_mode=str(self.config.get("recite_eval_mode") or "key_points"),
+            )
+        except Exception:
+            pass
+
+    def _handle_recite_score_ws(self, msg: dict[str, Any]) -> None:
+        if str(self.config.get("scene_mode") or "") != "recite":
+            return
+        msg_round = msg.get("started_at")
+        if msg_round is None and isinstance(msg.get("report"), dict):
+            msg_round = msg["report"].get("started_at")
+        if msg_round is not None and self._round_started_at is not None:
+            try:
+                if abs(float(msg_round) - float(self._round_started_at)) > 1e-4:
+                    return  # 上一轮迟到推送，忽略
+            except (TypeError, ValueError):
+                pass
+        if msg_round is not None and self._round_started_at is None:
+            try:
+                self._round_started_at = float(msg_round)
+            except (TypeError, ValueError):
+                pass
+        status = str(msg.get("status") or "")
+        if status == "done" and isinstance(msg.get("report"), dict):
+            self._recite_score_state = {
+                "status": "done", "report": msg.get("report"),
+                "history": msg.get("history") or [], "message": "",
+            }
+        elif status == "pending":
+            cur = dict(self._recite_score_state or {})
+            cur.update({"status": "pending", "message": ""})
+            self._recite_score_state = cur
+        elif status == "error":
+            cur = dict(self._recite_score_state or {})
+            if not cur.get("report"):
+                cur["status"] = "error"
+            cur["message"] = str(msg.get("message") or "评分任务异常")
+            self._recite_score_state = cur
+        self._sync_active_summary_dialog()
+
+    def _poll_recite_score_once(self) -> None:
+        st = self._recite_score_state or {}
+        if st.get("status") == "done" and st.get("report"):
+            return
+        sid = str(self._session_id or self.session.get("session_id") or "")
+        if not sid or self._closing:
+            return
+        rstart = self._round_started_at
+        if getattr(self, "_recite_poll_busy", False):
+            return
+        self._recite_poll_busy = True
+
+        def _done(res: Any) -> None:
+            self._recite_poll_busy = False
+            if not isinstance(res, dict):
+                return
+            status = str(res.get("status") or "none")
+            cur_status = str((self._recite_score_state or {}).get("status") or "idle")
+            if status == "done" and isinstance(res.get("report"), dict):
+                self._recite_score_state = {
+                    "status": "done", "report": res.get("report"),
+                    "history": res.get("history") or [], "message": "",
+                }
+                self._sync_active_summary_dialog()
+            elif status == "pending" and cur_status != "done":
+                cur = dict(self._recite_score_state or {})
+                cur["status"] = "pending"
+                self._recite_score_state = cur
+                self._sync_active_summary_dialog()
+            elif status == "none" and not getattr(self, "_recite_score_trigger_sent", False):
+                # 结束后迟迟查不到任务：后台补触发一次（服务层按轮次幂等）
+                self._recite_score_trigger_sent = True
+
+                def _fire() -> None:
+                    self.api.trigger_recite_score(sid, rstart, False)
+
+                self._run(_fire, lambda _r: None, lambda _e: None)
+
+        def _fail(_msg: str) -> None:
+            self._recite_poll_busy = False
+
+        self._run(lambda: self.api.recite_score(sid, rstart), _done, _fail)
+
+    def _retry_recite_score(self) -> None:
+        sid = str(self._session_id or self.session.get("session_id") or "")
+        if not sid:
+            return
+        rstart = self._round_started_at
+        self._recite_score_state = {"status": "pending", "report": None, "history": [], "message": ""}
+        self._sync_active_summary_dialog()
+        self._run(
+            lambda: self.api.trigger_recite_score(sid, rstart, True),
+            lambda res: self._handle_recite_score_ws(res) if isinstance(res, dict) and res.get("status") != "none" else None,
+            lambda _err: self._sync_active_summary_dialog(),
+        )
+
     def _maybe_show_summary(self, force: bool = False) -> None:
         if self._summarizing or self._closing:
             return
@@ -3677,8 +3906,22 @@ class MainWindow(QMainWindow):
             self._summarizing = False
             if self._closing:
                 return
+            self._recite_score_trigger_sent = False
             dialog = SummaryDialog(stats, title, scene_mode, self)
-            dialog.exec_()
+            self._active_summary_dialog = dialog
+            poll_timer = QTimer(self)
+            poll_timer.setInterval(2000)
+            if scene_mode == "recite":
+                dialog.set_retry_handler(self._retry_recite_score)
+                self._sync_active_summary_dialog()
+                poll_timer.timeout.connect(self._poll_recite_score_once)
+                poll_timer.start()
+            try:
+                dialog.exec_()
+            finally:
+                poll_timer.stop()
+                poll_timer.deleteLater()
+                self._active_summary_dialog = None
             if dialog.restart_requested:
                 self._start_fresh_session()
 
@@ -3723,12 +3966,30 @@ class MainWindow(QMainWindow):
         cue_index = int(align.get("cue_index") or 0)
         if self.cues:
             cue_index = max(0, min(len(self.cues) - 1, cue_index))
+        st_snap = self.session.get("self_test") if isinstance(self.session.get("self_test"), dict) else None
+        st_active = bool(st_snap and st_snap.get("enabled") and not recite)
+        st_items = (st_snap.get("items") or []) if st_active else []
         current_item: Optional[CueItem] = None
         for idx, item in enumerate(self.cue_items):
+            if not hasattr(item, "_orig_cue_text"):
+                item._orig_cue_text = str(item.cue.get("text") or "")
             c = self.cues[idx]
             c_start = int(c.get("char_start") or 0)
             c_end = int(c.get("char_end") or 0)
-            if pos >= c_end and (pos > c_start or total_chars > 0):
+            if st_active and idx < len(st_items):
+                item.cue = dict(c, text=str(st_items[idx].get("outline") or "（论点大纲）"))
+            else:
+                item.cue = dict(c, text=item._orig_cue_text)
+            if st_active:
+                done_st = bool(st_items[idx].get("is_done")) if idx < len(st_items) else False
+                if done_st:
+                    item.set_cue_state("done", 0)
+                elif idx == cue_index:
+                    item.set_cue_state("current", 0)
+                    current_item = item
+                else:
+                    item.set_cue_state("todo", 0)
+            elif pos >= c_end and (pos > c_start or total_chars > 0):
                 item.set_cue_state("done", 0)
             elif idx == cue_index and pos < c_end:
                 consumed = max(0, int(align.get("cue_offset") or (pos - c_start)))
@@ -3745,6 +4006,23 @@ class MainWindow(QMainWindow):
 
     def _render_stage_center(self, cue_index: int, pos: int) -> None:
         recite = self.config.get("scene_mode") == "recite"
+        st_snap = self.session.get("self_test") if isinstance(self.session.get("self_test"), dict) else None
+        st_items = (st_snap.get("items") or []) if (st_snap and st_snap.get("enabled") and not recite) else []
+        if st_items and self.cues:
+            ci = max(0, min(len(st_items) - 1, int(cue_index or 0)))
+            prev_o = f"上一论点：{st_items[ci - 1].get('outline')}" if ci > 0 else "脱稿自测已开始 · 请凭记忆讲出当前论点"
+            cur_o = str(st_items[ci].get("outline") or "")
+            next_o = f"下一论点：{st_items[ci + 1].get('outline')}" if ci + 1 < len(st_items) else "这是最后一个论点，讲完后自动进入复盘。"
+            cov = float(st_snap.get("slot_coverage") or 0.0)
+            self.stage_prev_text.setText(prev_o)
+            self.stage_cur_text.setText(
+                f'<span style="color:#1f1b16; font-weight:700;">{html.escape(cur_o)}</span>'
+            )
+            self.stage_cur_count.setText(
+                f"脱稿自测遮稿 · 论点槽位覆盖 {st_snap.get('covered_slots', 0)}/{st_snap.get('total_slots', 0)}（{int(round(cov * 100))}%）· 开口接话立即停耳语"
+            )
+            self.stage_next_text.setText(next_o)
+            return
         if not self.cues:
             self.stage_prev_text.setText("这是开场第一句，从你开口的那刻开始跟读。")
             self.stage_cur_text.setText("选择稿本后，这里会显示当前要讲的句子。")
@@ -4157,6 +4435,10 @@ class MainWindow(QMainWindow):
                     "word_by_word": "逐词提示",
                     "adaptive": "语速自适应直提",
                 }.get(str(w.get("hint_mode") or self.config.get("hint_mode") or ""), "原句直提")
+            elif w.get("provider") == "llm-condensed":
+                provider = "关键词精炼提词"
+            elif w.get("provider") == "brain":
+                provider = f"提词大脑 · {w.get('brain_label') or '搭档提示'}"
             elif w.get("provider") == "llm":
                 provider = "Qwen 智能提句"
             else:
@@ -4181,7 +4463,13 @@ class MainWindow(QMainWindow):
                 sub_parts.append("重播按 P")
             else:
                 sub_parts.append("无可用音频")
-            self.whisper_sub.setText(" · ".join(sub_parts) if sub_parts else "耳语已送达")
+            if w.get("provider") == "brain" and w.get("brain_note"):
+                base_sub = " · ".join(sub_parts[:2])
+                self.whisper_sub.setText(str(w["brain_note"]) + (f"  ·  {base_sub}" if base_sub else ""))
+                self.whisper_sub.setToolTip(str(w.get("brain_note")))
+            else:
+                self.whisper_sub.setText(" · ".join(sub_parts) if sub_parts else "耳语已送达")
+                self.whisper_sub.setToolTip("")
         else:
             self.whisper_meta.setText("")
             if pending:
@@ -4325,9 +4613,19 @@ class MainWindow(QMainWindow):
         self.metric_labels["response"].setText(f"响应均 {_fmt_ms(stats.get('avg_response_ms'))}")
         self.metric_labels["resume"].setText(f"恢复均 {_fmt_ms(stats.get('avg_resume_ms'))}")
         whispers = int(stats.get("whisper_count") or 0)
-        self.perf_meta.setText(
-            f"耳语 {whispers} 次 · 接话 {int(stats.get('resume_count') or 0)} 次"
-        )
+        meta_extra = f"耳语 {whispers} 次 · 接话 {int(stats.get('resume_count') or 0)} 次"
+        _bits = []
+        if int(stats.get("kws_hits") or 0):
+            _bits.append(f"KWS 命中 {int(stats.get('kws_hits') or 0)}")
+        _sf = stats.get("stall_fusion") or {}
+        if self.session.get("self_test") and _sf.get("s_stall") is not None:
+            _bits.append(f"融合卡壳 {int(round(float(_sf.get('s_stall') or 0.0) * 100))}%")
+        _emo_zh = (((self.session.get("self_test") or {}).get("emotion") or {}).get("latest") or {}).get("emotion_label_zh")
+        if self.session.get("self_test") and _emo_zh:
+            _bits.append(f"语气 {_emo_zh}(参考)")
+        if _bits:
+            meta_extra += " · " + " · ".join(_bits)
+        self.perf_meta.setText(meta_extra)
         self.mini_chars.setText(f"{int(stats.get('asr_chars') or 0)} 字")
         self.mini_whispers.setText(f"{whispers} 次")
         self.mini_whispers.setProperty("fire", "true" if whispers > 0 else "false")
@@ -4370,6 +4668,23 @@ class MainWindow(QMainWindow):
         mode = str(self.config.get("llm_mode") or "auto")
         if mode == "script":
             model_text = "原句直提"
+        elif mode == "brain":
+            st = self.session.get("brain_status") or {}
+            total = int(st.get("total") or 0)
+            ready = int(st.get("ready") or 0)
+            if ollama.get("available"):
+                model_text = f"灵魂搭档 · 本地 {ollama.get('model') or 'qwen'}" + (f"（备课 {ready}/{total}）" if st.get("running") and total else "")
+            elif (llm.get("api") or {}).get("available"):
+                model_text = "灵魂搭档 · 云端 API"
+            else:
+                model_text = "灵魂搭档 · 要点兜底"
+        elif mode == "condensed":
+            if ollama.get("available"):
+                model_text = f"关键词提词 · 本地 {ollama.get('model') or 'qwen'}"
+            elif (llm.get("api") or {}).get("available"):
+                model_text = "关键词提词 · 云端 API"
+            else:
+                model_text = "关键词提词 · 原句保底"
         elif mode == "api":
             model_text = "云端 API"
         elif ollama.get("available"):

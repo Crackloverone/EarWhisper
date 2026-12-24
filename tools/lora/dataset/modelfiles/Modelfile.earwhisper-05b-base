@@ -1,0 +1,2 @@
+FROM "D:/Xuzj/ky/Project/ear/models/Qwen2.5-0.5B-Instruct"
+PARAMETER temperature 0.2

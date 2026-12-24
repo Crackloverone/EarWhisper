@@ -82,7 +82,8 @@ _WAKE_HOTWORD_BOOST: dict[str, float] = {
 }
 
 
-def encode_hotwords(phrases: list[str], tokens_path: str, max_phrases: int = 48) -> str:
+def encode_hotwords(phrases: list[str], tokens_path: str, max_phrases: int = 48,
+                    boosts: Optional[dict[str, float]] = None) -> str:
     """把原词表编码为 sherpa-onnx create_stream(hotwords=...) 字符串。"""
     all_tokens, plain_ascii = _load_token_vocab(tokens_path)
     if not all_tokens:
@@ -121,7 +122,7 @@ def encode_hotwords(phrases: list[str], tokens_path: str, max_phrases: int = 48)
             continue
         used.add(term.lower())
         entry = " ".join(pieces)
-        boost = _WAKE_HOTWORD_BOOST.get(term)
+        boost = (boosts or {}).get(term) or _WAKE_HOTWORD_BOOST.get(term)
         if boost is not None:
             entry = f"{entry} :{boost:.1f}"
         out.append(entry)
@@ -485,19 +486,21 @@ class SpeechEngine:
                 return self.online_bilingual
         return self.online
 
-    def encode_hotwords(self, phrases: list[str], lang: str = "zh") -> str:
-        """把稿本热词原词表编码成模型可直接使用的 hotwords 字符串（缓存）。"""
+    def encode_hotwords(self, phrases: list[str], lang: str = "zh",
+                       boosts: Optional[dict[str, float]] = None) -> str:
+        """把稿本热词原词表编码成模型可直接使用的 hotwords 字符串（缓存，支持分级 boost）。"""
         if not phrases or not getattr(self.cfg, "asr_hotwords_decode", True):
             return ""
         key_lang = "bilingual" if lang == "bilingual" else "zh"
         tok_path = self._tokens_paths.get(key_lang, "")
         if not tok_path or self._tokens_kind.get(key_lang) != "transducer":
             return ""
-        cache_key = (tok_path, tuple(phrases))
+        boost_key = tuple(sorted((boosts or {}).items()))
+        cache_key = (tok_path, tuple(phrases), boost_key)
         cached = self._hotword_encode_cache.get(cache_key)
         if cached is not None:
             return cached
-        encoded = encode_hotwords(phrases, tok_path)
+        encoded = encode_hotwords(phrases, tok_path, boosts=boosts)
         if len(self._hotword_encode_cache) > 24:
             self._hotword_encode_cache.clear()
         self._hotword_encode_cache[cache_key] = encoded

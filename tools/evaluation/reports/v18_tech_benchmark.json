@@ -1,0 +1,276 @@
+{
+  "version": "1.8.0",
+  "created_at": "2026-12-24 13:57:12",
+  "benchmark_scope": "v1.8.0 五项底层技术实测基准（语音与信号均为本地合成回放）",
+  "stall_fusion_training": {
+    "model_path": "D:\\Xuzj\\ky\\Project\\ear\\models\\stall_fusion_clf.joblib",
+    "samples": 60,
+    "pos": 30,
+    "cv_auc": 0.98,
+    "cv_f1": 0.9333,
+    "feature_dim": 12,
+    "reloaded_model_kind": "GradientBoostingClassifier",
+    "reloaded_prob_sample": 0.9992,
+    "note": "标签来自程序人为注入停顿/不注入的合成条件真值（非模型自标、非真人卡壳标注）；交叉验证为分层 K 折。"
+  },
+  "kws": {
+    "pos_total": 10,
+    "pos_pass": 8,
+    "recall": 0.8,
+    "neg_total": 6,
+    "neg_fp": 0,
+    "false_positive_rate": 0.0,
+    "two_char_short_word_probe_hits": "0/2（对照观察，非指标承诺）",
+    "rows": [
+      {
+        "kind": "pos",
+        "expect": "我的演讲到此结束",
+        "text": "我的演讲到此结束",
+        "hits": [
+          "我的演讲到此结束"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "我的演讲到此结束",
+        "text": "以上就是关于系统架构的全部介绍我的演讲到此结束",
+        "hits": [
+          "我的演讲到此结束"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "小爱同学",
+        "text": "小爱同学",
+        "hits": [
+          "小爱同学"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "小爱同学",
+        "text": "请各位稍等小爱同学提醒我下一句",
+        "hits": [
+          "小爱同学"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "重来一次",
+        "text": "重来一次",
+        "hits": [],
+        "pass": false
+      },
+      {
+        "kind": "pos",
+        "expect": "重来一次",
+        "text": "这一段没说好我们重来一次吧",
+        "hits": [],
+        "pass": false
+      },
+      {
+        "kind": "pos",
+        "expect": "跳过这句",
+        "text": "跳过这句",
+        "hits": [
+          "跳过这句"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "跳过这句",
+        "text": "我不想念这一句了跳过这句",
+        "hits": [
+          "跳过这句"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "提示一下",
+        "text": "提示一下",
+        "hits": [
+          "提示一下"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "pos",
+        "expect": "提示一下",
+        "text": "老师稍微等我一下提示一下",
+        "hits": [
+          "提示一下"
+        ],
+        "pass": true
+      },
+      {
+        "kind": "neg",
+        "text": "各位老师同学大家好今天汇报的主题是智能耳返系统",
+        "hits": [],
+        "pass": true
+      },
+      {
+        "kind": "neg",
+        "text": "我们现在正在讨论语音识别的准确率与延迟指标",
+        "hits": [],
+        "pass": true
+      },
+      {
+        "kind": "neg",
+        "text": "这部分内容主要介绍了声纹门控在课堂里的作用",
+        "hits": [],
+        "pass": true
+      },
+      {
+        "kind": "neg",
+        "text": "大家可以看到屏幕上展示的是系统的整体架构图",
+        "hits": [],
+        "pass": true
+      },
+      {
+        "kind": "neg",
+        "text": "下面进入提问环节欢迎老师批评指正",
+        "hits": [],
+        "pass": true
+      },
+      {
+        "kind": "neg",
+        "text": "我们的系统支持中英文混合稿本的实时跟踪",
+        "hits": [],
+        "pass": true
+      }
+    ],
+    "note": "Piper TTS 合成语音离线回放评测（非真人现场录音）；自定义口令建议 4 字及以上。"
+  },
+  "aec3": {
+    "engine_pure_echo_erle_db": 32.68,
+    "desktop_suppressor_pure_echo_erle_db": 12.73,
+    "double_talk_near_corr_before": 0.8201,
+    "double_talk_near_corr_after_engine": 0.2514,
+    "double_talk_near_corr_after_desktop": 0.2763,
+    "engine_double_talk_frames": 406,
+    "engine_avg_process_ms_per_20ms_block": 0.426,
+    "note": "Piper TTS 远端声 + 程序合成 45ms 延迟/早期反射 + 另一 TTS 近端插话叠加；非实测房间扬声器回声链路。"
+  },
+  "json_schema": {
+    "total": 5,
+    "json_parse_rate": 1.0,
+    "required_keys_rate": 1.0,
+    "avg_latency_ms": 1115.5,
+    "model": "qwen2.5:3b",
+    "rows": [
+      {
+        "schema": "condense",
+        "json_parse_ok": true,
+        "required_keys_ok": true,
+        "latency_ms": 220.3,
+        "error": ""
+      },
+      {
+        "schema": "brain",
+        "json_parse_ok": true,
+        "required_keys_ok": true,
+        "latency_ms": 893.7,
+        "error": ""
+      },
+      {
+        "schema": "ai_suggestion",
+        "json_parse_ok": true,
+        "required_keys_ok": true,
+        "latency_ms": 1026.1,
+        "error": ""
+      },
+      {
+        "schema": "recite_score",
+        "json_parse_ok": true,
+        "required_keys_ok": true,
+        "latency_ms": 2790.4,
+        "error": ""
+      },
+      {
+        "schema": "key_points",
+        "json_parse_ok": true,
+        "required_keys_ok": true,
+        "latency_ms": 647.0,
+        "error": ""
+      }
+    ],
+    "note": "本机 Ollama 真实 HTTP 请求 format=json_schema 约束输出实测。"
+  },
+  "audio_models": {
+    "sensevoice": {
+      "rows": [
+        {
+          "clip": "平稳朗读",
+          "available": true,
+          "emotion_label_zh": "积极/轻快",
+          "event_label_zh": "语音",
+          "infer_ms": 199.9,
+          "soft_pace_factor": 1.03
+        },
+        {
+          "clip": "较快语速朗读",
+          "available": true,
+          "emotion_label_zh": "积极/轻快",
+          "event_label_zh": "语音",
+          "infer_ms": 291.7,
+          "soft_pace_factor": 1.03
+        },
+        {
+          "clip": "较慢语速朗读",
+          "available": true,
+          "emotion_label_zh": "平稳",
+          "event_label_zh": "语音",
+          "infer_ms": 220.4,
+          "soft_pace_factor": 1.0
+        }
+      ],
+      "avg_infer_ms": 237.3,
+      "note": "SenseVoice 在 TTS 合成朗读上的情绪标签观察（TTS 情绪表现本就偏中性，不据此声称真人情绪识别准确率）。"
+    },
+    "overlap": {
+      "single_speaker_clips": 2,
+      "single_overlap_false_alarm": 0,
+      "mixed_clips": 2,
+      "mixed_overlap_detected": 2,
+      "mixed_overlap_mean_posterior": 0.9198,
+      "separation_rows": [
+        {
+          "non_empty_energy_ratio": 0.1614,
+          "same_length": true
+        },
+        {
+          "non_empty_energy_ratio": 0.1612,
+          "same_length": true
+        }
+      ],
+      "note": "Piper 两个不同音色同时叠加构造仿真双人抢话（非真人多人录音）；分离为时频软掩码增强而非完全盲源分离。"
+    },
+    "kokoro": {
+      "synthesized": true,
+      "pre_cached_before_test": false,
+      "cold_or_call_seconds": 0.961,
+      "sample_rate": 24000,
+      "audio_duration_s": 5.048,
+      "rtf": 0.19,
+      "second_call_cache_ms": 2.56,
+      "file_size_kb": 236.7,
+      "note": "CPU 实测（本机 PyTorch CPU 环境），Kokoro 延迟由前瞻预合成与本地缓存隐藏；Piper xiaoya 仍为默认音色。"
+    }
+  },
+  "wall_seconds": 27.8,
+  "benchmark_db_ids": [
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21
+  ]
+}

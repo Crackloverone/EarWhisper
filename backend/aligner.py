@@ -120,6 +120,7 @@ class AlignResult:
     confidence: float = 0.0
     score: int = 0
     pending_jump: bool = False
+    margin: float = 1.0                # 最佳与次优候选的分差置信裕量（0~1）
     finished: bool = False
     method: str = "char"          # char / phonetic
 
@@ -267,6 +268,7 @@ class ScriptAligner:
         self._strict_far = self._lang != "zh"
         self._word_strict = self._lang == "en"
         self.recite_strict: bool = False
+        self.confirm_all_jumps: bool = False  # 自测开启：所有跨句跳（含 instant）都需含新语音的二次确认
         self.pos: int = 0
         self.pending_target: Optional[int] = None
         self.pending_streak: int = 0
@@ -852,7 +854,7 @@ class ScriptAligner:
                 # 英文/双语稿的远距离跳转：即使单次证据很强，也至少两次“包含新语音内容”的
                 # 连续更新都指向同一目标才确认；同一段 partial 重复刷屏不算第二次证据，
                 # 避免读到相似句时一眨眼就把中间整段默认成已读。
-                need_confirm = far_jump and self._strict_far
+                need_confirm = (far_jump and self._strict_far) or bool(self.confirm_all_jumps)
                 if top_jump.get("instant") and not need_confirm:
                     chosen = top_jump
                 else:
@@ -880,6 +882,26 @@ class ScriptAligner:
                             self.pending_signature = sig
                             self.pending_full_len = len(T_full)
                         # 同一目标但内容没有继续增长：保持原状态等待下一次新语音，不加确认计数
+                    elif self.confirm_all_jumps:
+                        sig = T_full[-40:]
+                        grew = len(T_full) > (self.pending_full_len or 0)
+                        overlaps = bool(self.pending_signature and self.pending_signature[-12:] in sig)
+                        target_reachable = (
+                            self.pending_target is not None
+                            and -25 <= (target - self.pending_target) <= 120
+                        )
+                        new_evidence = bool(
+                            self.pending_signature
+                            and sig != self.pending_signature
+                            and (overlaps or grew)
+                        )
+                        if target_reachable and new_evidence:
+                            self.pending_streak += 1
+                        elif not target_reachable or self.pending_target is None:
+                            self.pending_target = target
+                            self.pending_streak = 1
+                        self.pending_signature = sig
+                        self.pending_full_len = len(T_full)
                     else:
                         if same_target:
                             self.pending_streak += 1
@@ -926,8 +948,25 @@ class ScriptAligner:
             score=int(chosen["score"]),
             method=chosen.get("method", "char"),
         )
+        result.margin = self._candidate_margin(chosen, candidates, natural if 'natural' in locals() else [], jumps if 'jumps' in locals() else [])
         self.last_result = result
         return result
+
+    @staticmethod
+    def _candidate_margin(chosen: dict, candidates: list, natural: list, jumps: list) -> float:
+        """最佳候选相对次优竞争候选的归一化优势（0~1，越大越不容易误跳）。"""
+        try:
+            adj = float(chosen.get("adj", chosen.get("score", 0)))
+            others = [c for c in (candidates or []) if c is not chosen]
+            if not others:
+                return 1.0
+            rival = max(float(c.get("adj", c.get("score", 0))) for c in others)
+            gap = adj - rival
+            # 自然前进时若有远处强跳竞争，分差敏感区间更窄
+            scale = 36.0 if chosen.get("kind") != "jump" else 48.0
+            return round(max(0.0, min(1.0, 0.5 + gap / scale)), 3)
+        except Exception:
+            return 1.0
 
     # ---------- 辅助：对候选识别文本按稿本打分（两遍识别择优 / 语义兜底校验） ----------
     def score_text(self, text: str, around: Optional[int] = None,

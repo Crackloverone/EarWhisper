@@ -167,21 +167,25 @@ class OfflineReviewMixin:
         diag["attempted_model"] = model_hint
         prompt = build_ai_suggestion_prompt(anchors)
         t_llm = time.perf_counter()
+        used_schema = False
+
+        def _mark_schema(ok_flag: bool) -> None:
+            nonlocal used_schema
+            used_schema = bool(ok_flag)
+
         try:
-            kwargs = {"timeout_s": 90.0, "temperature": 0.1, "max_tokens": 900}
-            try:
-                raw, used_model, provider = await llm.complete(
-                    AI_SUGGESTION_SYSTEM_PROMPT, prompt, json_mode=True, **kwargs)
-            except TypeError as exc:
-                if "json_mode" not in str(exc):
-                    raise
-                raw, used_model, provider = await llm.complete(
-                    AI_SUGGESTION_SYSTEM_PROMPT, prompt, **kwargs)
+            from .structured_output import AI_SUGGESTION_JSON_SCHEMA, complete_with_schema
+            raw, used_model, provider = await complete_with_schema(
+                llm, AI_SUGGESTION_SYSTEM_PROMPT, prompt,
+                schema=AI_SUGGESTION_JSON_SCHEMA, timeout_s=90.0, temperature=0.1, max_tokens=900,
+                on_schema_used=_mark_schema,
+            )
         except Exception as exc:
             diag["llm_ms"] = round((time.perf_counter() - t_llm) * 1000.0, 1)
             return use_rule_fallback("本地 Qwen 调用失败，已回退确定性规则",
                                      f"{type(exc).__name__}: {exc}")
         diag["llm_ms"] = round((time.perf_counter() - t_llm) * 1000.0, 1)
+        diag["json_schema_used"] = bool(used_schema)
         used_provider = str(provider or "ollama")
         used_model = str(used_model or model_hint)
 

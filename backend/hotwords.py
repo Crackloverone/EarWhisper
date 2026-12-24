@@ -62,6 +62,7 @@ def _is_cjk(ch: str) -> bool:
 
 class HotwordBias:
     def __init__(self, script: ScriptModel, max_terms: int = 120):
+        self.script = script
         raw = script.raw_text or ""
         en_map: dict[str, str] = {}
         for tok in _EN_RE.findall(raw):
@@ -95,6 +96,8 @@ class HotwordBias:
                     m.setdefault(low, tok)
             self._cue_words.append(m)
         self._local_vocab_cache: dict[int, dict[str, str]] = {}
+        self.custom_corrections: dict[str, str] = {}
+        self._custom_boost_terms: list[str] = []
         self._en_lexicon = _english_lexicon()
 
         cn_terms: set[str] = set()
@@ -185,6 +188,99 @@ class HotwordBias:
                 add(term)
         return terms[:max_terms]
 
+    def set_custom_corrections(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """注入人工确认过的术语纠错对（right 为高优先级热词），反哺实时后处理与热词表。"""
+        mapping: dict[str, str] = {}
+        boosts: list[str] = []
+        for wrong, right in pairs or []:
+            w = (wrong or "").strip()
+            r = (right or "").strip()
+            if not w or not r or w == r or len(w) < 2 or len(r) < 2:
+                continue
+            mapping[w] = r
+            if r not in boosts:
+                boosts.append(r)
+        self.custom_corrections = mapping
+        self._custom_boost_terms = boosts[:20]
+        self._cache.clear()
+
+    def local_decoder_terms(self, pos: Optional[int], max_terms: int = 48,
+                            before: int = 2, after: int = 4) -> list[str]:
+        """游标局部滑动窗口热词：优先当前句前后 [idx-before, idx+after] 句的稿本术语 + 人工纠错高优先词，
+        名额不足时才补全局高频词，减少远处无关热词对 beam 的抢占。"""
+        budget = max(8, int(max_terms or 48))
+        cues = getattr(self.script, "cues", None) or []
+        if not cues or self._pos_bucket(pos) < 0:
+            return self.decoder_terms(budget)
+        try:
+            idx = int(self.script.cue_index_at(int(pos)))
+        except Exception:
+            idx = 0
+        lo = max(0, idx - max(0, int(before)))
+        hi = min(len(cues), idx + max(1, int(after)) + 1)
+        window_text = "".join((getattr(cues[i], "text", "") or "") for i in range(lo, hi))
+
+        # 中文候选词按窗口出现频次 + 是否贴当前句距离加权
+        cn_pool: dict[str, tuple[int, int]] = {}
+        for term, _py in self.cn_terms:
+            cnt = window_text.count(term)
+            if cnt <= 0:
+                continue
+            cur_has = term in (getattr(cues[idx], "text", "") or "")
+            dist_bonus = 0
+            for i in range(lo, hi):
+                if term in (getattr(cues[i], "text", "") or ""):
+                    dist_bonus += max(1, 6 - abs(i - idx))
+            score = cnt * 8 + dist_bonus * 3 + (12 if cur_has else 0) + min(len(term), 6)
+            prev = cn_pool.get(term)
+            if prev is None or score > prev[0]:
+                cn_pool[term] = (score, cnt)
+
+        en_candidates: list[tuple[int, str]] = []
+        for low, canon in self.en_rare.items():
+            if not canon or window_text.lower().count(low) <= 0:
+                continue
+            score = window_text.lower().count(low) * 10
+            if low not in self._en_lexicon:
+                score += 5
+            if any(ch.isupper() for ch in canon[1:]) or any(ch in "+#." for ch in canon):
+                score += 4
+            en_candidates.append((score, canon))
+        en_candidates.sort(key=lambda x: (-x[0], -len(x[1])))
+
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def add(t: str) -> None:
+            t = (t or "").strip()
+            if not t or t.lower() in seen or len(out) >= budget or len(t) > 14:
+                return
+            seen.add(t.lower())
+            out.append(t)
+
+        # 1) 人工确认纠正后的正确术语权重最高
+        for t in self._custom_boost_terms:
+            add(t)
+        # 2) 当前局部窗口英文专名（半预算内）
+        en_cap = max(6, budget // 2)
+        for _sc, canon in en_candidates:
+            if sum(1 for t in out if re.search(r"[A-Za-z]", t)) >= en_cap:
+                break
+            if len(re.sub(r"[^A-Za-z]", "", canon)) >= 3:
+                add(canon)
+        # 3) 局部窗口中文术语（按局部得分排序）
+        for term, _pair in sorted(cn_pool.items(), key=lambda kv: (-kv[1][0], kv[0])):
+            if len(term) >= 2:
+                add(term)
+            if len(out) >= budget - 6:
+                break
+        # 4) 全局优先词只补少量剩余名额，保证局部聚焦
+        for term in self.decoder_terms(budget):
+            if len(out) >= budget:
+                break
+            add(term)
+        return out[:budget]
+
     def correct(self, text: str, pos: Optional[int] = None) -> str:
         """返回偏置纠错后的文本；给出 pos 时英文只参考当前句前后几句的稿本词表。"""
         if not text:
@@ -196,6 +292,12 @@ class HotwordBias:
             return cached
         out = self._correct_english(text, pos)
         out = self._correct_chinese(out)
+        if self.custom_corrections:
+            for w, r in self.custom_corrections.items():
+                if w.isascii():
+                    out = re.sub(r"(?i)\b" + re.escape(w) + r"\b", lambda _m, _r=r: _r, out)
+                elif w in out:
+                    out = out.replace(w, r)
         self._cache[key] = out
         if len(self._cache) > 512:
             self._cache.popitem(last=False)

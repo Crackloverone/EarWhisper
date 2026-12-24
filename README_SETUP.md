@@ -238,7 +238,7 @@ Copy-Item .\.env.example .\.env
 | `EAR_MODELS_DIR` | `<项目根>/models` | 模型放在其他盘时改这里；下面所有具体模型路径都默认基于它 |
 | `EAR_DATA_DIR` | `<项目根>/data` | 稿本、缓存、声纹档案目录（运行数据不入库） |
 | `EAR_VOICE` | `xiaoya` | 默认中文音色：`xiaoya` / `xiaoyu`；英文句在双语稿中自动切换 `en_lessac` |
-| `EAR_LLM_MODE` | `auto` | `auto`（Ollama 失败回退原句）/ `script`（只用原句直提）/ `ollama` / `api` |
+| `EAR_LLM_MODE` | `auto` | `auto`（Ollama 失败回退原句）/ `condensed`（精炼关键词，提前生成）/ `script`（只用原句直提）/ `ollama` / `api` |
 | `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | `http://127.0.0.1:11434` / `qwen2.5:3b` | 本地提词大脑地址与模型名 |
 | `EAR_LLM_TIMEOUT_MS` | `800` | 单次提词超时，超时立刻回退原句 |
 | `EAR_STALL_THRESHOLD` | `2.0` | 卡顿触发阈值（秒），界面可调范围 1.0–2.5 |

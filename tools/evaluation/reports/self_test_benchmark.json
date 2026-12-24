@@ -1,0 +1,185 @@
+{
+  "generated_at": "2026-12-23T21:16:53",
+  "elapsed_s": 35.84,
+  "virtual_sim": {
+    "n_cases": 26,
+    "n_positive": 18,
+    "n_negative": 8,
+    "stall_recall": 1.0,
+    "false_trigger_rate": 0.0,
+    "mean_trigger_latency_s": 1.6,
+    "filler_stall_recall": 1.0,
+    "loop_stall_recall": 1.0,
+    "ladder_escalation_ok": true,
+    "ladder_first_level": 1,
+    "ladder_second_level": 3,
+    "score_discrimination_gap": 53.4,
+    "high_profile_score": 87.1,
+    "low_profile_score": 33.7
+  },
+  "audio_replay": {
+    "status": "ok",
+    "audio_source": "本机本地 TTS 合成语音回放（非真人录音）",
+    "n_samples": 12,
+    "n_filler": 6,
+    "n_normal": 6,
+    "filler_recall_via_real_asr": 0.5,
+    "normal_specificity_via_real_asr": 1.0,
+    "mean_refine_ms": 84.1,
+    "mean_stream_ms": 239.0,
+    "high_fit_normal_count": 5,
+    "second_pass_skip_potential_saved_ms_total": 447.9,
+    "rows": [
+      {
+        "label": "normal",
+        "source_text": "各位评委老师好，今天汇报的项目是面向脱稿答辩的智能耳返教练系统。",
+        "stream_text": "各位评委老师好今天汇报的项目是面向脱稿达变的智能耳返交恋系统",
+        "refined_text": "各位评委老师好今天汇报的项目是面向脱稿达变的智能而反教练系统",
+        "duration_s": 7.01,
+        "stream_ms": 295.9,
+        "refine_ms": 97.9,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": true
+      },
+      {
+        "label": "normal",
+        "source_text": "我们针对传统提词器只能照念屏幕文字的问题，提出了论点槽位追踪机制。",
+        "stream_text": "我们针对传统题词器只能照念屏幕文字的问题提出了论点曹位追踪",
+        "refined_text": "我们针对传统提词器只能照念屏幕文字的问题提出了论点槽位追踪机制",
+        "duration_s": 6.48,
+        "stream_ms": 271.6,
+        "refine_ms": 90.2,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": true
+      },
+      {
+        "label": "normal",
+        "source_text": "系统通过声纹门控识别讲者本人，老师提问时自动闭耳语。",
+        "stream_text": "系统通过生文们控识别讲者本人老师提问时自动变而语",
+        "refined_text": "系统通过声纹门控识别讲者本人老师提问时自动边耳语",
+        "duration_s": 5.54,
+        "stream_ms": 249.2,
+        "refine_ms": 85.7,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": true
+      },
+      {
+        "label": "normal",
+        "source_text": "在提示策略上，我们采用防依赖递进阶梯，先给思路大纲再给关键词。",
+        "stream_text": "在体是策略上我们采用防依赖地境阶梯先给思路大纲再给关键词",
+        "refined_text": "在提示策略上我们采用防依赖递进阶梯先给思路大纲再给关键词",
+        "duration_s": 6.72,
+        "stream_ms": 279.7,
+        "refine_ms": 77.9,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": true
+      },
+      {
+        "label": "normal",
+        "source_text": "经过多轮脱稿自测训练后，讲者的论点覆盖率与自主恢复能力显著提升。",
+        "stream_text": "经过多轮脱稿自测训练后将这的论点覆盖率与自主恢复能力显著提升",
+        "refined_text": "经过多轮脱稿自测训练后将这的论点覆盖率与自主恢复能力显著提升",
+        "duration_s": 7.06,
+        "stream_ms": 267.0,
+        "refine_ms": 96.3,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": true
+      },
+      {
+        "label": "normal",
+        "source_text": "数据持久化层采用独立的训练档案库，完整记录每一次卡壳与提示接回情况。",
+        "stream_text": "数据十九化曾采用独立的训练档案库完整纪录每一次卡可与提示接回情况",
+        "refined_text": "数据持久化曾采用独立的训练档案库完整记录每一次卡可与提示接回情况",
+        "duration_s": 7.58,
+        "stream_ms": 293.6,
+        "refine_ms": 96.0,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": true
+      },
+      {
+        "label": "filler",
+        "source_text": "那个，嗯，就是关于那个，那个我们刚才说的那个事情。",
+        "stream_text": "那个冰就是关于那个那个我们刚才说的那个事情",
+        "refined_text": "那个噔就是关于那个那个我们刚才说的那个事情",
+        "duration_s": 5.25,
+        "stream_ms": 209.7,
+        "refine_ms": 70.7,
+        "stall_flag": true,
+        "reasons": [
+          "filler"
+        ],
+        "match_expected": true
+      },
+      {
+        "label": "filler",
+        "source_text": "我们强调的是这个架构，这个系统架构，就是我们说的那个系统架构。",
+        "stream_text": "我们强调的是这个架构这个系统架构就是我们说的那个系统架构",
+        "refined_text": "我们强调的是这个架构这个系统架构就是我们说的那个系统架构",
+        "duration_s": 5.98,
+        "stream_ms": 240.6,
+        "refine_ms": 84.7,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": false
+      },
+      {
+        "label": "filler",
+        "source_text": "嗯，那个，我觉得就是，怎么说呢，就是那个意思吧。",
+        "stream_text": "比哦那个我觉得就是怎么说呢就是那个意思吧",
+        "refined_text": "比如那个我觉得就是怎么说呢就是那个意思吧",
+        "duration_s": 4.86,
+        "stream_ms": 175.7,
+        "refine_ms": 79.6,
+        "stall_flag": true,
+        "reasons": [
+          "filler"
+        ],
+        "match_expected": true
+      },
+      {
+        "label": "filler",
+        "source_text": "对吧，就是，那个，还是刚才那个问题，那个问题再说一下。",
+        "stream_text": "对吧就是那个还是刚才那个问题那个问题再说一下",
+        "refined_text": "对吧就是那个还是刚才那个问题那个问题再说一下",
+        "duration_s": 5.36,
+        "stream_ms": 213.3,
+        "refine_ms": 69.5,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": false
+      },
+      {
+        "label": "filler",
+        "source_text": "我想想啊，那个什么来着，嗯，就是刚才那一段。",
+        "stream_text": "我想想啊那个什么来着丢就是刚才那一",
+        "refined_text": "我想想啊那个什么来着哟就是刚才那一段",
+        "duration_s": 4.8,
+        "stream_ms": 162.8,
+        "refine_ms": 79.6,
+        "stall_flag": false,
+        "reasons": [],
+        "match_expected": false
+      },
+      {
+        "label": "filler",
+        "source_text": "这个的话呢，就是那个，因为所以说那个，其实也就是那个。",
+        "stream_text": "这个的话呢就是那个因为所以说那个其实也就是",
+        "refined_text": "这个的话呢就是那个因为所以说那个其实也就是那个",
+        "duration_s": 5.48,
+        "stream_ms": 208.5,
+        "refine_ms": 81.5,
+        "stall_flag": true,
+        "reasons": [
+          "filler"
+        ],
+        "match_expected": true
+      }
+    ]
+  }
+}

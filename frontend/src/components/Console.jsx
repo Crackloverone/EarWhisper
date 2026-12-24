@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, AudioLines, BookOpen, Check, Cpu, Eye, EyeOff, FastForward, FileText, Hand, Headphones, Info,
+  ArrowLeft, AudioLines, BarChart3, BookOpen, Check, Cpu, Eye, EyeOff, FastForward, FileText, Hand, Headphones, Info,
   Keyboard, Library, ListChecks, ListMusic, Loader2, MessageSquareText, Mic, MicOff,
   Pause, Pencil, Play, RefreshCw, Repeat2, RotateCcw, Settings, SkipForward, Sparkles, Square,
   Wand2, X,
@@ -9,6 +9,8 @@ import { Brand } from './Brand'
 import SettingsSheet from './SettingsSheet'
 import ScriptEditorModal from './ScriptEditorModal'
 import SummaryModal from './SummaryModal'
+import SelfTestStage from './SelfTestStage'
+import TrainingReviewModal from './TrainingReviewModal'
 import DefenseMode from './DefenseMode'
 import TranscriptWorkbench from './TranscriptWorkbench'
 import { api, wsUrl } from '../lib/api'
@@ -27,8 +29,22 @@ const DEFAULT_CONFIG = {
   hint_chars: 16,
   scene_mode: 'speech',
   recite_reminder_mode: 'passive',
+  recite_strategy: 'coach',
+  recite_eval_mode: 'key_points',
+  recite_llm_score: true,
+  brain_persona: 'warm',
+  brain_paraphrase_ok: true,
+  brain_rescue_ok: true,
   speaker_enabled: true,
   speaker_threshold: 0.36,
+  self_test: false,
+  self_test_stall_threshold: 1.6,
+  self_test_auto_policy: true,
+  self_test_teacher_close: true,
+  self_test_ladder: true,
+  barge_in_enabled: true,
+  align_strict_jump: false,
+  local_hotwords: false,
 }
 
 // 旧版 Windows SAPI 音色 id：读取到旧缓存时迁移到新的神经语音
@@ -36,9 +52,19 @@ const LEGACY_VOICES = new Set(['huihui', 'kangkang', 'yaoyao'])
 const HINT_MODES = ['resume_stop', 'fixed']
 const SCENE_MODES = ['speech', 'defense', 'recite']
 const RECITE_REMINDER_MODES = ['passive', 'active']
+const RECITE_STRATEGIES = ['coach', 'legacy']
+const RECITE_EVAL_MODES = ['key_points', 'strict']
 
 function normalizeHintMode(mode) {
   return HINT_MODES.includes(mode) ? mode : 'resume_stop'
+}
+
+function normalizeReciteStrategy(v) {
+  return RECITE_STRATEGIES.includes(v) ? v : 'coach'
+}
+
+function normalizeReciteEvalMode(v) {
+  return RECITE_EVAL_MODES.includes(v) ? v : 'key_points'
 }
 
 function normalizeSceneMode(mode) {
@@ -59,7 +85,7 @@ function sceneModePatch(mode, current) {
 
 function pickServerConfig(c) {
   return {
-    threshold: Number(c.threshold) || 2.0,
+    threshold: clamp(Number(c.threshold) || 2.0, 1.0, 6.0),
     llm_mode: c.llm_mode || 'auto',
     voice: c.voice || 'xiaoya',
     speed: Number(c.speed) || 0,
@@ -69,8 +95,22 @@ function pickServerConfig(c) {
     hint_chars: clamp(Math.round(Number(c.hint_chars) || 16), 1, 60),
     scene_mode: normalizeSceneMode(c.scene_mode),
     recite_reminder_mode: normalizeReciteReminderMode(c.recite_reminder_mode),
+    recite_strategy: normalizeReciteStrategy(c.recite_strategy),
+    recite_eval_mode: normalizeReciteEvalMode(c.recite_eval_mode),
+    recite_llm_score: c.recite_llm_score !== false,
+    brain_persona: ['warm', 'coach', 'eloquent'].includes(c.brain_persona) ? c.brain_persona : 'warm',
+    brain_paraphrase_ok: c.brain_paraphrase_ok !== false,
+    brain_rescue_ok: c.brain_rescue_ok !== false,
     speaker_enabled: c.speaker_enabled !== false,
     speaker_threshold: clamp(Number(c.speaker_threshold) || 0.36, 0.2, 0.6),
+    self_test: !!c.self_test,
+    self_test_stall_threshold: clamp(Number(c.self_test_stall_threshold) || 1.6, 1.0, 4.0),
+    self_test_auto_policy: c.self_test_auto_policy !== false,
+    self_test_teacher_close: c.self_test_teacher_close !== false,
+    self_test_ladder: c.self_test_ladder !== false,
+    barge_in_enabled: c.barge_in_enabled !== false,
+    align_strict_jump: !!c.align_strict_jump,
+    local_hotwords: !!c.local_hotwords,
   }
 }
 
@@ -81,15 +121,29 @@ function loadConfig() {
     return {
       ...DEFAULT_CONFIG,
       ...obj,
-      threshold: clamp(Number(obj.threshold) || DEFAULT_CONFIG.threshold, 1.0, 2.5),
+      threshold: clamp(Number(obj.threshold) || DEFAULT_CONFIG.threshold, 1.0, 6.0),
       speed: [1, 0, -1].includes(Number(obj.speed)) ? Number(obj.speed) : 0,
       voice: !obj.voice || LEGACY_VOICES.has(obj.voice) ? DEFAULT_CONFIG.voice : obj.voice,
       hint_mode: normalizeHintMode(obj.hint_mode),
       hint_chars: clamp(Math.round(Number(obj.hint_chars) || DEFAULT_CONFIG.hint_chars), 1, 60),
       scene_mode: normalizeSceneMode(obj.scene_mode),
       recite_reminder_mode: normalizeReciteReminderMode(obj.recite_reminder_mode),
+      recite_strategy: normalizeReciteStrategy(obj.recite_strategy),
+      recite_eval_mode: normalizeReciteEvalMode(obj.recite_eval_mode),
+      recite_llm_score: obj.recite_llm_score !== false,
+      brain_persona: ['warm', 'coach', 'eloquent'].includes(obj.brain_persona) ? obj.brain_persona : 'warm',
+      brain_paraphrase_ok: obj.brain_paraphrase_ok !== false,
+      brain_rescue_ok: obj.brain_rescue_ok !== false,
       speaker_enabled: obj.speaker_enabled !== false,
       speaker_threshold: clamp(Number(obj.speaker_threshold) || DEFAULT_CONFIG.speaker_threshold, 0.2, 0.6),
+      self_test: !!obj.self_test,
+      self_test_stall_threshold: clamp(Number(obj.self_test_stall_threshold) || DEFAULT_CONFIG.self_test_stall_threshold, 1.0, 4.0),
+      self_test_auto_policy: obj.self_test_auto_policy !== false,
+      self_test_teacher_close: obj.self_test_teacher_close !== false,
+      self_test_ladder: obj.self_test_ladder !== false,
+      barge_in_enabled: obj.barge_in_enabled !== false,
+      align_strict_jump: !!obj.align_strict_jump,
+      local_hotwords: !!obj.local_hotwords,
     }
   } catch (e) {
     return { ...DEFAULT_CONFIG }
@@ -156,6 +210,7 @@ function buildInitialSession(script) {
     partial: '',
     last_whisper: null,
     whisper_pending: false,
+    brain_status: null,
     speaker: { enabled: false, status: 'disabled', enrolled: false },
     events: [],
     stats: emptyStats(s.cues ? s.cues.length : 0),
@@ -213,7 +268,9 @@ export default function Console({
   const [micError, setMicError] = useState('')
   const [micLevel, setMicLevel] = useState(0)
   const [summaryOpen, setSummaryOpen] = useState(false)
+  const [reciteScoreState, setReciteScoreState] = useState({ status: 'idle', report: null, history: [], message: '' })
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [reviewOpen, setReviewOpen] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
   const [drawer, setDrawer] = useState(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
@@ -246,6 +303,9 @@ export default function Console({
   const countdownVoiceRef = useRef({ gen: 0, seq: 0, cache: new Map(), current: null })
   const prevMicDeviceIdRef = useRef(uiPrefs.micDeviceId || '')
   const sceneSwitchGuardUntilRef = useRef(0)
+  const sessionIdRef = useRef('')
+  const roundStartedAtRef = useRef(null)
+  const reciteScoreTriggerSentRef = useRef(false)
 
   useEffect(() => () => {
     countdownRunRef.current += 1
@@ -315,7 +375,34 @@ export default function Console({
     })
   }, [])
 
+  const resetReciteScore = useCallback(() => {
+    roundStartedAtRef.current = null
+    reciteScoreTriggerSentRef.current = false
+    setReciteScoreState({ status: 'idle', report: null, history: [], message: '' })
+  }, [])
+
+  const handleRetryReciteScore = useCallback((force = true) => {
+    const sid = sessionIdRef.current
+    if (!sid) return
+    const rStart = roundStartedAtRef.current
+    setReciteScoreState((prev) => ({ ...prev, status: 'pending', message: '' }))
+    api.triggerReciteScore(sid, rStart, force)
+      .then((res) => {
+        if (!res || typeof res !== 'object') return
+        if (res.status === 'done' && res.report) {
+          setReciteScoreState({ status: 'done', report: res.report, history: res.history || [], message: '' })
+        } else if (res.status === 'pending') {
+          setReciteScoreState((prev) => ({ ...prev, status: 'pending' }))
+        }
+      })
+      .catch((err) => {
+        setReciteScoreState((prev) => ({ ...prev, status: 'error', message: (err && err.message) || '评分重试请求失败' }))
+      })
+  }, [])
+
   const applyState = useCallback((s) => {
+    if (s && s.session_id) sessionIdRef.current = String(s.session_id)
+    if (s && s.round_started_at != null) roundStartedAtRef.current = Number(s.round_started_at)
     // 刚切换场景并自动结束原场景时，若收到滞后的旧 finished 状态，一律按新场景就绪态复位，不误判为已结束
     const inSwitchGuard = Date.now() < sceneSwitchGuardUntilRef.current
     const ignoreStaleFinished = inSwitchGuard && !!s.finished
@@ -343,6 +430,8 @@ export default function Console({
       partial: ignoreStaleFinished ? '' : (s.partial || ''),
       last_whisper: ignoreStaleFinished ? null : (s.last_whisper || null),
       whisper_pending: ignoreStaleFinished ? false : !!s.whisper_pending,
+      brain_status: s.brain_status || prev.brain_status || null,
+      self_test: s.self_test || null,
       speaker: s.speaker || prev.speaker,
       events: Array.isArray(s.events) ? s.events : prev.events,
       stats: ignoreStaleFinished ? emptyStats(script && script.cues ? script.cues.length : 0) : (s.stats || prev.stats),
@@ -358,6 +447,30 @@ export default function Console({
     switch (msg.type) {
       case 'session_state': {
         applyState(msg)
+        break
+      }
+      case 'brain_progress': {
+        if (msg.brain_status) setSession((prev) => ({ ...prev, brain_status: msg.brain_status }))
+        break
+      }
+      case 'recite_score': {
+        if (normalizeSceneMode(configRef.current.scene_mode) !== 'recite') break
+        // 过滤上一轮迟到的评分消息（同一 WS 连接多次 start 时 session_id 不变，需比轮次时间戳）
+        const msgRound = msg.started_at != null ? Number(msg.started_at) : (msg.report && msg.report.started_at != null ? Number(msg.report.started_at) : null)
+        if (msgRound != null && roundStartedAtRef.current != null && Math.abs(msgRound - Number(roundStartedAtRef.current)) > 1e-4) break
+        if (msgRound != null && roundStartedAtRef.current == null) roundStartedAtRef.current = msgRound
+        if (msg.status === 'done' && msg.report) {
+          setReciteScoreState((prev) => ({
+            status: 'done',
+            report: msg.report,
+            history: (msg.history && msg.history.length) ? msg.history : prev.history,
+            message: '',
+          }))
+        } else if (msg.status === 'pending') {
+          setReciteScoreState((prev) => ({ ...prev, status: 'pending', message: '' }))
+        } else if (msg.status === 'error') {
+          setReciteScoreState((prev) => ({ ...prev, status: prev.report ? prev.status : 'error', message: msg.message || '评分任务异常' }))
+        }
         break
       }
       case 'defense_state': {
@@ -439,6 +552,7 @@ export default function Console({
             overall_progress: msg.overall_progress,
             total_chars: prev.align.total_chars,
           },
+          self_test: msg.self_test !== undefined ? msg.self_test : prev.self_test,
           last_whisper: (autoJump && !keepFixedWhisper) ? null : prev.last_whisper,
           finished: msg.finished ? true : prev.finished,
           events: prependEvent(prev.events, msg.event),
@@ -474,6 +588,16 @@ export default function Console({
           threshold: msg.threshold,
           decision_ms: msg.decision_ms,
           is_repeat: !!msg.is_repeat,
+          source_label: msg.source_label || '',
+          ladder_level: msg.ladder_level || 0,
+          ladder_label: msg.ladder_label || '',
+          hint_strategy: msg.hint_strategy || '',
+          self_test: !!msg.self_test,
+          brain_kind: msg.brain_kind || null,
+          brain_label: msg.brain_label || null,
+          brain_note: msg.brain_note || null,
+          brain_persona: msg.brain_persona || null,
+          brain_llm: !!msg.brain_llm,
           compute_ms: msg.compute_ms,
           llm_ms: msg.llm_ms,
           created_at: msg.created_at,
@@ -494,7 +618,26 @@ export default function Console({
         break
       }
       case 'whisper_cancel': {
+        // 本人开口 barge-in / 老师说话闭耳语：必须停止本地播放（旧代码只清状态不停声）
+        try { whisperPlayer.stop() } catch (e) { /* ignore */ }
         setSession((prev) => ({ ...prev, whisper_pending: false }))
+        break
+      }
+      case 'end_phrase_kws':
+      case 'end_phrase_detected': {
+        // KWS 独立快通道 / ASR partial 早检命中「我的演讲到此结束」：立即停播，等待 defense_state 切到问答
+        try { whisperPlayer.stop() } catch (e) { /* ignore */ }
+        setSession((prev) => ({ ...prev, whisper_pending: false }))
+        if (msg.type === 'end_phrase_kws') notify('KWS 快通道已识别结束口令「我的演讲到此结束」，耳语立即停播', 'ok')
+        break
+      }
+      case 'qa_captured': {
+        if (msg.item) {
+          setSession((prev) => ({
+            ...prev,
+            st_qa_items: [msg.item, ...(prev.st_qa_items || [])].slice(0, 10),
+          }))
+        }
         break
       }
       case 'resume': {
@@ -682,6 +825,7 @@ export default function Console({
     setMicError('')
     setResumeInfo(null)
     setSummaryOpen(false)
+    resetReciteScore()
     setTick({
       status: 'idle', stall_seconds: 0, vad: false, elapsed_seconds: 0,
       hold_seconds: 0, whisper_pending: false, ready_for_prompt: false, perf: {},
@@ -813,6 +957,42 @@ export default function Console({
       }
     }
   }, [session.finished, session.started, stopCapture])
+
+  // 背诵评分 REST 轮询兜底：即使 WS 推送被错过或暂时断线，也能在结束后拉到本轮大模型评分报告
+  useEffect(() => {
+    if (!summaryOpen || !session.finished || !session.started) return undefined
+    if (normalizeSceneMode(configRef.current.scene_mode) !== 'recite') return undefined
+    if (reciteScoreState.status === 'done' && reciteScoreState.report) return undefined
+    let cancelled = false
+    let ticksCount = 0
+    const poll = async () => {
+      if (cancelled) return
+      ticksCount += 1
+      const sid = sessionIdRef.current
+      if (!sid) return
+      const rStart = roundStartedAtRef.current
+      try {
+        const res = await api.reciteScore(sid, rStart)
+        if (cancelled || !res) return
+        if (res.status === 'done' && res.report) {
+          setReciteScoreState({ status: 'done', report: res.report, history: res.history || [], message: '' })
+          return
+        }
+        if (res.status === 'pending') {
+          setReciteScoreState((prev) => (prev.status === 'done' ? prev : { ...prev, status: 'pending' }))
+          return
+        }
+        // 返回 none：超过 2 次轮询仍无任务记录时补触发一次（服务层按轮次幂等）
+        if (ticksCount >= 2 && !reciteScoreTriggerSentRef.current) {
+          reciteScoreTriggerSentRef.current = true
+          api.triggerReciteScore(sid, rStart, false).catch(() => {})
+        }
+      } catch (e) { /* 网络波动时下一轮静默重试 */ }
+    }
+    void poll()
+    const timer = window.setInterval(() => { void poll() }, 2000)
+    return () => { cancelled = true; window.clearInterval(timer) }
+  }, [summaryOpen, session.finished, session.started, reciteScoreState.status, reciteScoreState.report])
 
   // ---------- 音频块发送 ----------
   const handleChunk = useCallback((buf) => {
@@ -952,6 +1132,7 @@ export default function Console({
   const launchSession = useCallback(async () => {
     setMicError('')
     setSummaryOpen(false)
+    resetReciteScore()
     setResumeInfo(null)
     if (standbyRef.current) {
       standbyRef.current = false
@@ -1018,7 +1199,7 @@ export default function Console({
     } finally {
       setRequesting(false)
     }
-  }, [handleChunk, notify, sendWs, stopCapture, script])
+  }, [handleChunk, notify, sendWs, stopCapture, script, resetReciteScore])
 
   // 设置中切换本地麦克风时，若当前正在实时收音则无缝热切换
   useEffect(() => {
@@ -1404,6 +1585,7 @@ export default function Console({
       finishedRef.current = false
       holdingRef.current = false
       setSummaryOpen(false)
+      resetReciteScore()
       setResumeInfo(null)
       setTick({
         status: 'idle', stall_seconds: 0, vad: false, elapsed_seconds: 0,
@@ -1417,6 +1599,7 @@ export default function Console({
     }
 
     const patch = sceneModePatch(next, configRef.current)
+    if (next !== 'recite' && Number(patch.threshold || configRef.current.threshold) > 2.5) patch.threshold = 2.0
     updateConfig(patch)
     if (onSceneModeChange) onSceneModeChange(next)
     const nextHasScript = !!(sceneScripts && sceneScripts[next])
@@ -1764,14 +1947,41 @@ export default function Console({
   const ollama = (llmInfo && llmInfo.ollama) || {}
   const modelChip = config.llm_mode === 'script'
     ? { text: '原句直提', ok: true }
-    : (ollama.available
-      ? { text: `本地 ${ollama.model || 'qwen'}${ollama.warming ? ' · 预热中' : ''}`, ok: true }
-      : { text: '原句兜底', ok: false })
+    : config.llm_mode === 'brain'
+      ? (ollama.available
+        ? { text: `灵魂搭档 · ${ollama.model || 'qwen'}`, ok: true }
+        : ((llmInfo && llmInfo.api && llmInfo.api.available)
+          ? { text: '灵魂搭档 · 云端 API', ok: true }
+          : { text: '灵魂搭档 · 要点兜底', ok: false }))
+      : config.llm_mode === 'condensed'
+      ? (ollama.available
+        ? { text: `关键词提词 · ${ollama.model || 'qwen'}`, ok: true }
+        : ((llmInfo && llmInfo.api && llmInfo.api.available)
+          ? { text: `关键词提词 · ${llmInfo.api.model || 'API'}`, ok: true }
+          : { text: '关键词提词 · 原句保底', ok: false }))
+      : (ollama.available
+        ? { text: `本地 ${ollama.model || 'qwen'}${ollama.warming ? ' · 预热中' : ''}`, ok: true }
+        : { text: '原句兜底', ok: false })
 
   // ---------- 面板 ----------
+  const selfTestActive = !defenseMode && !reciteMode && !!(session.self_test && session.self_test.enabled)
+  const stOutlineScript = useMemo(() => {
+    if (!selfTestActive || !script) return script
+    const map = session.self_test?.items || []
+    return {
+      ...script,
+      cues: (script.cues || []).map((c, idx) => {
+        const m = map.find((x) => x.index === idx) || map[idx]
+        const label = m?.outline || '（论点大纲）'
+        const extra = m?.stalls > 0 ? `  [卡壳${m.stalls}]` : ''
+        return { ...c, text: `${label}${extra}`, norm: label }
+      }),
+    }
+  }, [selfTestActive, script, session.self_test])
+
   const leftPanel = (
     <CueList
-      script={script}
+      script={stOutlineScript}
       cueIndex={cueIndex}
       pos={align.pos || 0}
       overall={align.overall_progress || 0}
@@ -1902,6 +2112,9 @@ export default function Console({
             <Keyboard size={18} />
             <kbd className="icon-kbd">?</kbd>
           </button>
+          <button type="button" className="btn btn-sm btn-ghost top-review-btn" onClick={() => setReviewOpen(true)} title="脱稿自测纵向进步复盘（training.db）">
+            <BarChart3 size={15} /> 自测复盘
+          </button>
           <button type="button" className="icon-btn has-kbd" onClick={() => setSettingsOpen(true)} title="设置（Ctrl/⌘ + ,）" aria-label="设置">
             <Settings size={18} />
             <kbd className="icon-kbd icon-kbd-wide">Ctrl,</kbd>
@@ -1956,6 +2169,9 @@ export default function Console({
         <div className="col-left">{leftPanel}</div>
 
         <section className="col-center">
+          {selfTestActive ? (
+            <SelfTestStage script={script} session={session} selfTest={session.self_test} />
+          ) : (
           <StageCard
             script={script}
             session={session}
@@ -1981,6 +2197,7 @@ export default function Console({
             onOpenScriptPicker={openScriptPicker}
             onBackToLibrary={onBackToLibrary}
           />
+          )}
 
           {countdown ? (
             <div className="countdown-overlay" role="status" aria-live="assertive">
@@ -2066,6 +2283,7 @@ export default function Console({
           updateUiPrefs={updateUiPrefs}
           health={health}
           speakerState={session.speaker}
+          brainStatus={session.brain_status || null}
           sessionStarted={session.started && !session.finished}
           onRefreshLlm={refreshLlm}
           onRefreshHealth={refreshHealth}
@@ -2095,12 +2313,17 @@ export default function Console({
           stats={session.stats}
           elapsedSeconds={elapsed}
           restarting={requesting}
+          reciteMode={normalizeSceneMode(config.scene_mode) === 'recite'}
+          reciteScoreState={reciteScoreState}
+          evalMode={config.recite_eval_mode || 'key_points'}
+          onRetryScore={handleRetryReciteScore}
           onRestart={() => startSession()}
           onLibrary={onBackToLibrary}
           onClose={() => setSummaryOpen(false)}
         />
       ) : null}
 
+      {reviewOpen ? <TrainingReviewModal onClose={() => setReviewOpen(false)} scriptId={script?.id || ''} notify={notify} /> : null}
       {shortcutsOpen ? <ShortcutHelp onClose={() => setShortcutsOpen(false)} /> : null}
 
       {scriptPickerOpen ? (
@@ -2613,13 +2836,16 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, reci
 
   let sourceLabel = '原稿原句直提'
   if (last) {
-    if (last.hint_mode === 'recite') {
+    if (last.provider === 'brain') {
+      sourceLabel = `提词大脑 · ${last.brain_label || '搭档提示'}${last.brain_llm ? '' : '（要点）'}`
+    } else if (last.hint_mode === 'recite') {
       const attempt = last.recite_attempt ? ` · 第 ${last.recite_attempt}/${last.recite_max_attempts || 2} 次` : ''
       sourceLabel = `背诵提示 · ${last.recite_label || '原句直提'}${attempt}`
     } else if (last.hint_mode === 'fixed') sourceLabel = `固定 ${last.hint_chars || 16} 字提示`
     else if (last.hint_mode === 'next_words') sourceLabel = `接下来 ${last.hint_units || last.hint_chars || 16} 词提示`
     else if (last.hint_mode === 'word_by_word') sourceLabel = `逐词提示 · 每次 ${last.hint_units || 2} 词`
     else if (last.hint_mode === 'adaptive') sourceLabel = `语速自适应 · ${last.hint_units || last.hint_chars || 16} 词`
+    else if (last.provider === 'llm-condensed') sourceLabel = `关键词精炼提词${last.model ? ` · ${last.model}` : ''}`
     else if (last.provider === 'llm') sourceLabel = `Qwen 智能提句${last.model ? ` · ${last.model}` : ''}`
     else if (last.provider === 'script-fallback') sourceLabel = '原句兜底'
     else if (last.provider === 'script') sourceLabel = '原稿原句直提'
@@ -2673,7 +2899,9 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, reci
           <span className="whisper-eyebrow">
             {reciteMode
               ? (last.is_repeat ? '仍没想起，耳机里补充提示' : '耳机里轻轻提醒')
-              : (last.is_repeat ? '耳机里再次轻轻传来' : '耳机里轻轻传来')}
+              : last.provider === 'brain'
+                ? (last.brain_kind === 'rescue' ? '搭档帮你把冷场圆回来' : '搭档在你耳边递了一句')
+                : (last.is_repeat ? '耳机里再次轻轻传来' : '耳机里轻轻传来')}
           </span>
           <p className="whisper-text">“{last.text}”</p>
           <div className="whisper-tags">
@@ -2684,6 +2912,9 @@ function WhisperCard({ session, status, threshold, resumeInfo, playerState, reci
                 : `停顿 ${fmtSeconds(last.stall_seconds)}s 后开口 · 判定→出声 ${last.decision_ms} ms`}
             </span>
           </div>
+          {last.provider === 'brain' && last.brain_note ? (
+            <p className="whisper-brain-note"><Sparkles size={12} /> <span>{last.brain_note}</span></p>
+          ) : null}
           {last.fallback && last.fallback_reason ? (
             <p className="whisper-fallback"><Info size={12} /> {last.fallback_reason}</p>
           ) : null}

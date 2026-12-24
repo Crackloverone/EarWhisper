@@ -59,6 +59,21 @@ export const api = {
   },
   refreshLlm: () => request('/api/llm/refresh', { method: 'POST' }),
 
+  // 背诵记忆教练：整篇评分与历史趋势
+  reciteScore: (sessionId, startedAt = null) => {
+    const q = startedAt != null && Number.isFinite(Number(startedAt)) ? `?started_at=${encodeURIComponent(Number(startedAt))}` : ''
+    return request(`/api/recite/sessions/${encodeURIComponent(sessionId)}/score${q}`)
+  },
+  triggerReciteScore: (sessionId, startedAt = null, force = false) => {
+    const params = new URLSearchParams()
+    if (startedAt != null && Number.isFinite(Number(startedAt))) params.set('started_at', String(Number(startedAt)))
+    if (force) params.set('force', 'true')
+    const qs = params.toString()
+    return request(`/api/recite/sessions/${encodeURIComponent(sessionId)}/score${qs ? `?${qs}` : ''}`, { method: 'POST' })
+  },
+  reciteScoreHistory: (scriptId = '', limit = 8) =>
+    request(`/api/recite/scores?script_id=${encodeURIComponent(scriptId)}&limit=${encodeURIComponent(limit)}`),
+
   // 答辩模式：会话与录音
   defenseSessions: () => request('/api/defense/sessions'),
   defenseSession: (id) => request(`/api/defense/sessions/${encodeURIComponent(id)}`),
@@ -134,6 +149,21 @@ export const api = {
   offlineGetReview: (runId, reviewRunId = '') =>
     request(`/api/offline/runs/${encodeURIComponent(runId)}/review${reviewRunId ? `?review_run_id=${encodeURIComponent(reviewRunId)}` : ''}`),
   offlineListReviews: (runId) => request(`/api/offline/runs/${encodeURIComponent(runId)}/reviews`),
+  // 脱稿自测训练档案与纵向进步复盘（独立 training.db）
+  trainingProgress: (scriptId = '', limit = 20) =>
+    request(`/api/training/progress?script_id=${encodeURIComponent(scriptId)}&limit=${encodeURIComponent(limit)}`),
+  trainingSessions: (params = {}) => {
+    const qs = new URLSearchParams()
+    if (params.scriptId) qs.set('script_id', params.scriptId)
+    if (params.mode) qs.set('mode', params.mode)
+    if (params.limit) qs.set('limit', String(params.limit))
+    return request(`/api/training/sessions${qs.toString() ? `?${qs}` : ''}`)
+  },
+  trainingSessionDetail: (id) => request(`/api/training/sessions/${encodeURIComponent(id)}`),
+  trainingMastery: (scriptId) => request(`/api/training/mastery/${encodeURIComponent(scriptId)}`),
+  trainingBenchmarks: (limit = 20) => request(`/api/training/benchmarks?limit=${encodeURIComponent(limit)}`),
+  submitTermFeedback: (wrong, right) =>
+    request('/api/training/terms/feedback', { method: 'POST', body: JSON.stringify({ wrong, right }) }),
   reviewGetByRunId: (reviewRunId) => request(`/api/review/runs/${encodeURIComponent(reviewRunId)}`),
   reviewUpdateItem: (reviewRunId, itemId, payload) =>
     request(`/api/review/runs/${encodeURIComponent(reviewRunId)}/items/${encodeURIComponent(itemId)}`, {
@@ -150,6 +180,35 @@ export const api = {
     }
     return res.blob()
   },
+
+  // ---------------------------------------------------------------- v2.0 四大极简场景
+  coachTemplates: () => request('/api/coach/templates'),
+  coachTemplateDetail: (id) => request(`/api/coach/templates/${encodeURIComponent(id)}`),
+  coachQuizDeck: (payload) => request('/api/coach/quiz/deck', { method: 'POST', body: JSON.stringify(payload) }),
+  coachQuizItems: (params = {}) => {
+    const qs = new URLSearchParams()
+    if (params.ids) qs.set('ids', Array.isArray(params.ids) ? params.ids.join(',') : params.ids)
+    if (params.deckId) qs.set('deck_id', params.deckId)
+    return request(`/api/coach/quiz/items?${qs.toString()}`)
+  },
+  coachQuizPreview: (itemId, answerText) =>
+    request('/api/coach/quiz/preview', { method: 'POST', body: JSON.stringify({ item_id: itemId, answer_text: answerText }) }),
+  coachQuizEvaluate: (payload) => request('/api/coach/quiz/evaluate', { method: 'POST', body: JSON.stringify(payload) }),
+  coachMemoryDebt: () => request('/api/coach/memory/debt'),
+  coachWrongBook: (deckId = '') => request(`/api/coach/wrong-book?deck_id=${encodeURIComponent(deckId)}`),
+  coachClinicAnalyze: (payload) => request('/api/coach/clinic/analyze', { method: 'POST', body: JSON.stringify(payload) }),
+  coachClinicCompress: (payload) => request('/api/coach/clinic/compress', { method: 'POST', body: JSON.stringify(payload) }),
+  coachChallengeTopics: () => request('/api/coach/challenge/topics'),
+  coachChallengeEvaluate: (payload) => request('/api/coach/challenge/evaluate', { method: 'POST', body: JSON.stringify(payload) }),
+  coachInterviewStart: (payload) => request('/api/coach/interview/start', { method: 'POST', body: JSON.stringify(payload) }),
+  coachInterviewTurn: (payload) => request('/api/coach/interview/turn', { method: 'POST', body: JSON.stringify(payload) }),
+  coachInterviewFinish: (sessionId) =>
+    request('/api/coach/interview/finish', { method: 'POST', body: JSON.stringify({ session_id: sessionId }) }),
+}
+
+export function coachDictateWsUrl() {
+  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${proto}://${window.location.host}/ws/coach-dictate`
 }
 
 export function wsUrl(scriptId) {

@@ -1,0 +1,268 @@
+{
+  "experiment": "LoRA 领域微调留出集对比评测（0.5B CPU 先导实验）",
+  "data_note": "训练标签为本地 3B 教师蒸馏与规则生成并经现有护栏校验的合成样本（非真人语料）；留出稿本在训练时完全未出现。",
+  "created_models": [],
+  "benchmark_scripts_cues": 14,
+  "sample_heldout_cues": 26,
+  "condense": {
+    "benchmark_script_texts": {
+      "qwen2.5:3b 原基线": {
+        "model": "qwen2.5:3b",
+        "cues": 14,
+        "accepted": 8,
+        "coverage": 0.5714,
+        "mean_compression_ratio": 0.4537,
+        "total_seconds": 2.6,
+        "seconds_per_cue": 0.184,
+        "rows": [
+          {
+            "script_id": "zh_lecture",
+            "cues": 3,
+            "accepted": 3,
+            "coverage": 1.0,
+            "compression_ratio": 0.4395,
+            "seconds": 0.67,
+            "error": ""
+          },
+          {
+            "script_id": "zh_defense",
+            "cues": 4,
+            "accepted": 4,
+            "coverage": 1.0,
+            "compression_ratio": 0.4732,
+            "seconds": 0.71,
+            "error": ""
+          },
+          {
+            "script_id": "en_speech",
+            "cues": 4,
+            "accepted": 1,
+            "coverage": 0.25,
+            "compression_ratio": 0.4182,
+            "seconds": 0.56,
+            "error": ""
+          },
+          {
+            "script_id": "mixed_tech",
+            "cues": 3,
+            "accepted": 0,
+            "coverage": 0.0,
+            "compression_ratio": null,
+            "seconds": 0.63,
+            "error": ""
+          }
+        ]
+      },
+      "0.5B 未微调基座": {
+        "model": "earwhisper-05b-base",
+        "cues": 14,
+        "accepted": 4,
+        "coverage": 0.2857,
+        "mean_compression_ratio": 0.3764,
+        "total_seconds": 2.0,
+        "seconds_per_cue": 0.145,
+        "rows": [
+          {
+            "script_id": "zh_lecture",
+            "cues": 3,
+            "accepted": 0,
+            "coverage": 0.0,
+            "compression_ratio": null,
+            "seconds": 1.46,
+            "error": ""
+          },
+          {
+            "script_id": "zh_defense",
+            "cues": 4,
+            "accepted": 1,
+            "coverage": 0.25,
+            "compression_ratio": 0.6,
+            "seconds": 0.2,
+            "error": ""
+          },
+          {
+            "script_id": "en_speech",
+            "cues": 4,
+            "accepted": 2,
+            "coverage": 0.5,
+            "compression_ratio": 0.2861,
+            "seconds": 0.24,
+            "error": ""
+          },
+          {
+            "script_id": "mixed_tech",
+            "cues": 3,
+            "accepted": 1,
+            "coverage": 0.3333,
+            "compression_ratio": 0.3333,
+            "seconds": 0.12,
+            "error": ""
+          }
+        ]
+      },
+      "0.5B + LoRA": {
+        "model": "earwhisper-lora",
+        "cues": 14,
+        "accepted": 8,
+        "coverage": 0.5714,
+        "mean_compression_ratio": 0.4637,
+        "total_seconds": 5.5,
+        "seconds_per_cue": 0.393,
+        "rows": [
+          {
+            "script_id": "zh_lecture",
+            "cues": 3,
+            "accepted": 3,
+            "coverage": 1.0,
+            "compression_ratio": 0.3435,
+            "seconds": 1.64,
+            "error": ""
+          },
+          {
+            "script_id": "zh_defense",
+            "cues": 4,
+            "accepted": 1,
+            "coverage": 0.25,
+            "compression_ratio": 0.4,
+            "seconds": 0.69,
+            "error": ""
+          },
+          {
+            "script_id": "en_speech",
+            "cues": 4,
+            "accepted": 3,
+            "coverage": 0.75,
+            "compression_ratio": 0.6438,
+            "seconds": 1.62,
+            "error": ""
+          },
+          {
+            "script_id": "mixed_tech",
+            "cues": 3,
+            "accepted": 1,
+            "coverage": 0.3333,
+            "compression_ratio": 0.3478,
+            "seconds": 1.56,
+            "error": ""
+          }
+        ]
+      }
+    },
+    "heldout_sample_scripts": {
+      "qwen2.5:3b 原基线": {
+        "model": "qwen2.5:3b",
+        "cues": 26,
+        "accepted": 13,
+        "coverage": 0.5,
+        "mean_compression_ratio": 0.318,
+        "total_seconds": 2.0,
+        "seconds_per_cue": 0.077,
+        "rows": [
+          {
+            "script_id": "婚礼致辞 · 致最好的朋友",
+            "cues": 8,
+            "accepted": 1,
+            "coverage": 0.125,
+            "compression_ratio": 0.7143,
+            "seconds": 0.39,
+            "error": ""
+          },
+          {
+            "script_id": "面试 · 一分钟自我介绍",
+            "cues": 9,
+            "accepted": 6,
+            "coverage": 0.6667,
+            "compression_ratio": 0.4028,
+            "seconds": 1.03,
+            "error": ""
+          },
+          {
+            "script_id": "演讲 · 理想与信念",
+            "cues": 9,
+            "accepted": 6,
+            "coverage": 0.6667,
+            "compression_ratio": 0.167,
+            "seconds": 0.58,
+            "error": ""
+          }
+        ]
+      },
+      "0.5B 未微调基座": {
+        "model": "earwhisper-05b-base",
+        "cues": 26,
+        "accepted": 0,
+        "coverage": 0.0,
+        "mean_compression_ratio": null,
+        "total_seconds": 0.7,
+        "seconds_per_cue": 0.029,
+        "rows": [
+          {
+            "script_id": "婚礼致辞 · 致最好的朋友",
+            "cues": 8,
+            "accepted": 0,
+            "coverage": 0.0,
+            "compression_ratio": null,
+            "seconds": 0.22,
+            "error": ""
+          },
+          {
+            "script_id": "面试 · 一分钟自我介绍",
+            "cues": 9,
+            "accepted": 0,
+            "coverage": 0.0,
+            "compression_ratio": null,
+            "seconds": 0.31,
+            "error": ""
+          },
+          {
+            "script_id": "演讲 · 理想与信念",
+            "cues": 9,
+            "accepted": 0,
+            "coverage": 0.0,
+            "compression_ratio": null,
+            "seconds": 0.22,
+            "error": ""
+          }
+        ]
+      },
+      "0.5B + LoRA": {
+        "model": "earwhisper-lora",
+        "cues": 26,
+        "accepted": 7,
+        "coverage": 0.2692,
+        "mean_compression_ratio": 0.3504,
+        "total_seconds": 14.8,
+        "seconds_per_cue": 0.571,
+        "rows": [
+          {
+            "script_id": "婚礼致辞 · 致最好的朋友",
+            "cues": 8,
+            "accepted": 1,
+            "coverage": 0.125,
+            "compression_ratio": 0.7143,
+            "seconds": 4.89,
+            "error": ""
+          },
+          {
+            "script_id": "面试 · 一分钟自我介绍",
+            "cues": 9,
+            "accepted": 3,
+            "coverage": 0.3333,
+            "compression_ratio": 0.3461,
+            "seconds": 5.24,
+            "error": ""
+          },
+          {
+            "script_id": "演讲 · 理想与信念",
+            "cues": 9,
+            "accepted": 3,
+            "coverage": 0.3333,
+            "compression_ratio": 0.2335,
+            "seconds": 4.71,
+            "error": ""
+          }
+        ]
+      }
+    }
+  }
+}

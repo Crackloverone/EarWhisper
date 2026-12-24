@@ -330,6 +330,34 @@ class SettingsDialog(QDialog):
         g.addLayout(reminder_row)
         self.recite_reminder_desc = _hint("")
         g.addWidget(self.recite_reminder_desc)
+
+        strategy_row = QHBoxLayout()
+        strategy_row.addWidget(_hint("背诵提示策略", "CardTitle", wrap=False))
+        strategy_row.addStretch(1)
+        self.recite_strategy_combo = QComboBox()
+        self.recite_strategy_combo.addItem("记忆教练 · 语义线索→首字→完整句", "coach")
+        self.recite_strategy_combo.addItem("经典直提 · 3字→8字→完整句", "legacy")
+        self.recite_strategy_combo.currentIndexChanged.connect(self._on_recite_strategy_changed)
+        self.recite_strategy_combo.setMinimumWidth(280)
+        strategy_row.addWidget(self.recite_strategy_combo)
+        g.addLayout(strategy_row)
+        self.recite_strategy_desc = _hint("")
+        g.addWidget(self.recite_strategy_desc)
+
+        eval_row = QHBoxLayout()
+        eval_row.addWidget(_hint("背诵评测标准", "CardTitle", wrap=False))
+        eval_row.addStretch(1)
+        self.recite_eval_combo = QComboBox()
+        self.recite_eval_combo.addItem("语义得分点（允许换说法）", "key_points")
+        self.recite_eval_combo.addItem("严格逐字（按原句吻合度）", "strict")
+        self.recite_eval_combo.currentIndexChanged.connect(self._on_recite_eval_changed)
+        self.recite_eval_combo.setMinimumWidth(280)
+        eval_row.addWidget(self.recite_eval_combo)
+        g.addLayout(eval_row)
+        self.recite_llm_score_cb = QCheckBox("背诵结束后由本地大模型阅读整篇实际转写生成综合评分（总分+四维小分+重背建议）")
+        self.recite_llm_score_cb.toggled.connect(self._on_recite_llm_score_toggled)
+        g.addWidget(self.recite_llm_score_cb)
+
         self.scene_speech.toggled.connect(self._on_scene_toggled)
         self.scene_recite.toggled.connect(self._on_scene_toggled)
         self.scene_defense.toggled.connect(self._on_scene_toggled)
@@ -559,6 +587,52 @@ class SettingsDialog(QDialog):
         g.addWidget(self.enroll_status)
         layout.addWidget(group)
 
+        st_group = QGroupBox("脱稿自测 · 演讲场景耳返教练（训练戴耳返，正式上场脱稿）")
+        sg = QVBoxLayout(st_group)
+        sg.setSpacing(8)
+        self.self_test_cb = QCheckBox("开启脱稿自测：隐藏原句只给论点大纲，卡壳按「大纲→关键词→桥接」递进提示，并把结果写入训练档案")
+        self.self_test_cb.toggled.connect(lambda v: self._emit_config({"self_test": bool(v)}))
+        sg.addWidget(self.self_test_cb)
+        for attr, text, key, tip in (
+            ("self_test_ladder_cb", "防依赖提示阶梯：优先给思路大纲与关键词，实在接不上再逐级给短桥接", "self_test_ladder", "避免一上来就念原稿造成依赖"),
+            ("self_test_teacher_close_cb", "老师/非讲者说话自动闭耳语：声纹拒绝时停耳语、不推进进度，并把提问离线转写为问答资产", "self_test_teacher_close", "需声纹门控开启"),
+            ("self_test_policy_cb", "提示策略自学习：根据接回成功率自动选择更有效的提示策略（ε-greedy 小比例探索）", "self_test_auto_policy", "自学习数据仅存本地 training.db"),
+            ("barge_in_cb", "本人开口插话立即停播报：正在播耳语时你直接接话，耳语马上停，讲的内容继续录入对齐", "barge_in_enabled", "推荐开启"),
+            ("align_strict_cb", "对齐防误跳二次确认：跨句跳段需新语音证据二次确认，减少相似句误跳", "align_strict_jump", "自测模式下默认开启"),
+            ("local_hw_cb", "游标局部滑动热词：只向解码器注入当前句附近术语，降低远处无关热词干扰", "local_hotwords", "推荐开启"),
+            ("kws_enabled_cb", "KWS 独立关键词快通道：不依赖转写文本直接声学识别「我的演讲到此结束」等收束语", "kws_enabled", "并行通道 · 播报时也可触发"),
+            ("stall_fusion_cb", "声学-文本融合卡壳：F0/能量/音节特征 + 容错水词 + 停滞信号联合判定", "stall_fusion_enabled", "脱稿自测第四补充信号"),
+            ("overlap_guard_cb", "重叠语音保护：pyannote 检测师生同时说话/多人抢话时自动保护耳语", "overlap_guard_enabled", "pyannote 3.0 后验"),
+            ("sensevoice_cb", "SenseVoice 情绪/事件参考：记录情绪与语音事件标签作为复盘与语速软参考", "sensevoice_enabled", "粗粒度参考 · 不硬触发"),
+        ):
+            cb = QCheckBox(text)
+            cb.setToolTip(tip)
+            cb.toggled.connect(lambda v, k=key: self._emit_config({k: bool(v)}))
+            sg.addWidget(cb)
+            setattr(self, attr, cb)
+        self.kws_kw_edit = QLineEdit()
+        self.kws_kw_edit.setPlaceholderText("可选自定义口令，建议4字及以上（如：重来一次,跳过这句），逗号分隔")
+        self.kws_kw_edit.setToolTip("KWS 开放词表自定义口令。实测 2 字极短词检出率偏低，建议 4 字及以上；失焦保存，留空只用内置口令。")
+        self.kws_kw_edit.editingFinished.connect(
+            lambda: self._emit_config({"kws_custom_keywords": self.kws_kw_edit.text().strip()})
+        )
+        sg.addWidget(self.kws_kw_edit)
+        st_kw_hint = QLabel("自定义 KWS 口令建议 4 字及以上（留空恢复内置「我的演讲到此结束 / 小爱同学」）；桌面端回声消除默认 WebRTC AEC3，下方音色区可选 Kokoro 高自然度音色。")
+        st_kw_hint.setWordWrap(True)
+        st_kw_hint.setStyleSheet("color:#8b867d; font-size:11px;")
+        sg.addWidget(st_kw_hint)
+        st_th_row = QHBoxLayout()
+        st_th_row.addWidget(_hint("自测卡壳触发阈值（含语义卡壳：水词/绕圈）", "CardTitle", wrap=False))
+        st_th_row.addStretch(1)
+        self.st_th_val = QLabel("1.6s")
+        sg.addLayout(st_th_row)
+        st_th_row.addWidget(self.st_th_val)
+        self.st_th_slider = QSlider(Qt.Horizontal)
+        self.st_th_slider.setRange(10, 40)
+        self.st_th_slider.valueChanged.connect(self._on_st_th_changed)
+        sg.addWidget(self.st_th_slider)
+        layout.addWidget(st_group)
+
         group = QGroupBox("提词大脑")
         g = QVBoxLayout(group)
         g.setSpacing(8)
@@ -566,12 +640,14 @@ class SettingsDialog(QDialog):
         brain_row.addWidget(_hint("提示句生成方式", "CardTitle", wrap=False))
         brain_row.addStretch(1)
         self.llm_combo = QComboBox()
+        self.llm_combo.addItem("灵魂搭档 · 有灵魂的私人提词（不照念原稿）", "brain")
         self.llm_combo.addItem("自动（优先本地 LLM，失败原句直提）", "auto")
+        self.llm_combo.addItem("精炼关键词（LLM 提前生成，随讲停止）", "condensed")
         self.llm_combo.addItem("本地 Ollama", "ollama")
         self.llm_combo.addItem("云端 API", "api")
         self.llm_combo.addItem("原句直提（最快）", "script")
         self.llm_combo.currentIndexChanged.connect(self._on_llm_changed)
-        self.llm_combo.setMinimumWidth(250)
+        self.llm_combo.setMinimumWidth(280)
         brain_row.addWidget(self.llm_combo)
         self.refresh_llm_btn = _button("重新检测本地模型", None, "sm")
         self.refresh_llm_btn.clicked.connect(self._refresh_llm)
@@ -579,6 +655,32 @@ class SettingsDialog(QDialog):
         g.addLayout(brain_row)
         self.llm_status_label = _hint("", "SmallMuted")
         g.addWidget(self.llm_status_label)
+        self.brain_sub_panel = QWidget()
+        bp = QVBoxLayout(self.brain_sub_panel)
+        bp.setContentsMargins(0, 2, 0, 0)
+        bp.setSpacing(6)
+        bp_row = QHBoxLayout()
+        bp_row.addWidget(_hint("搭档人设", "CardTitle", wrap=False))
+        self.brain_persona_combo = QComboBox()
+        self.brain_persona_combo.addItem("温暖搭档（先递画面钩子，鼓励你自己想起）", "warm")
+        self.brain_persona_combo.addItem("导演点拨（点逻辑走向，干脆犀利）", "coach")
+        self.brain_persona_combo.addItem("金句灵感（给顺口有感染力的说法）", "eloquent")
+        self.brain_persona_combo.currentIndexChanged.connect(self._on_brain_persona_changed)
+        self.brain_persona_combo.setMinimumWidth(260)
+        bp_row.addWidget(self.brain_persona_combo)
+        bp_row.addStretch(1)
+        bp.addLayout(bp_row)
+        self.brain_persona_desc = _hint("", "SmallMuted")
+        bp.addWidget(self.brain_persona_desc)
+        self.brain_para_cb = QCheckBox("允许口语同义接话（意思与原稿一致，不死磕原文字）")
+        self.brain_para_cb.toggled.connect(lambda v: self._emit_config({"brain_paraphrase_ok": bool(v)}))
+        bp.addWidget(self.brain_para_cb)
+        self.brain_rescue_cb = QCheckBox("冷场救场句（连续卡壳或主动喊提示时，给过渡话帮你圆回台上）")
+        self.brain_rescue_cb.toggled.connect(lambda v: self._emit_config({"brain_rescue_ok": bool(v)}))
+        bp.addWidget(self.brain_rescue_cb)
+        self.brain_prep_label = _hint("开讲即后台备课并预合成语音；演讲与背诵均生效（背诵模式下同样给画面线索与思路点拨，不蹦 3 字原句）。", "SmallMuted")
+        bp.addWidget(self.brain_prep_label)
+        g.addWidget(self.brain_sub_panel)
         layout.addWidget(group)
 
         group = QGroupBox("本地链路与模型状态")
@@ -627,6 +729,16 @@ class SettingsDialog(QDialog):
         self.echo_guard_cb.setToolTip("播报时不再把麦克风整段静音，而是用本地参考回声抑制抵消耳返漏音，讲者开口即可被打断和识别")
         self.echo_guard_cb.toggled.connect(lambda v: self._emit_ui({"echo_guard": bool(v)}))
         g.addWidget(self.echo_guard_cb)
+        em_row = QHBoxLayout()
+        em_row.addWidget(QLabel("回声消除引擎："))
+        self.echo_mode_combo = QComboBox()
+        self.echo_mode_combo.addItem("WebRTC AEC3 + 双讲检测（推荐：播报时插话不被吞）", "aec3")
+        self.echo_mode_combo.addItem("NLMS 自适应滤波（兼容模式）", "nlms")
+        self.echo_mode_combo.currentIndexChanged.connect(
+            lambda _i: self._emit_ui({"echo_mode": str(self.echo_mode_combo.currentData() or "aec3")})
+        )
+        em_row.addWidget(self.echo_mode_combo, 1)
+        g.addLayout(em_row)
         layout.addWidget(group)
 
         group = QGroupBox("演示与本地数据")
@@ -700,9 +812,21 @@ class SettingsDialog(QDialog):
         ridx = self.recite_reminder_combo.findData(reminder)
         self.recite_reminder_combo.setCurrentIndex(ridx if ridx >= 0 else 0)
         self.recite_reminder_combo.setEnabled(scene == "recite")
+        strategy = str(c.get("recite_strategy") or "coach")
+        sidx_rs = self.recite_strategy_combo.findData(strategy)
+        self.recite_strategy_combo.setCurrentIndex(sidx_rs if sidx_rs >= 0 else 0)
+        self.recite_strategy_combo.setEnabled(scene == "recite")
+        emode = str(c.get("recite_eval_mode") or "key_points")
+        eidx = self.recite_eval_combo.findData(emode)
+        self.recite_eval_combo.setCurrentIndex(eidx if eidx >= 0 else 0)
+        coach_on = scene == "recite" and strategy != "legacy"
+        self.recite_eval_combo.setEnabled(coach_on)
+        self.recite_llm_score_cb.setChecked(bool(c.get("recite_llm_score", True)))
+        self.recite_llm_score_cb.setEnabled(coach_on)
         self._update_recite_reminder_desc()
         self.threshold_slider.setValue(int(round(float(c.get("threshold") or 2.0) * 10)))
         self.threshold_value.setText(f"{float(c.get('threshold') or 2.0):.1f} s")
+        self._sync_threshold_range()
         cd = max(0, min(10, int(round(float(u.get("start_countdown", 3) or 0)))))
         self.countdown_slider.setValue(cd)
         self.countdown_value.setText(f"{cd} 秒")
@@ -727,13 +851,38 @@ class SettingsDialog(QDialog):
         self.pan_combo.setCurrentIndex(pidx if pidx >= 0 else 1)
         self.speaker_enable_cb.setChecked(bool(c.get("speaker_enabled", True)))
         self.speaker_threshold_slider.setValue(int(round(float(c.get("speaker_threshold") or 0.36) * 100)))
+        if hasattr(self, "self_test_cb"):
+            self.self_test_cb.setChecked(bool(c.get("self_test", False)))
+            self.self_test_ladder_cb.setChecked(bool(c.get("self_test_ladder", True)))
+            self.self_test_teacher_close_cb.setChecked(bool(c.get("self_test_teacher_close", True)))
+            self.self_test_policy_cb.setChecked(bool(c.get("self_test_auto_policy", True)))
+            self.barge_in_cb.setChecked(bool(c.get("barge_in_enabled", True)))
+            self.align_strict_cb.setChecked(bool(c.get("align_strict_jump", False)))
+            self.local_hw_cb.setChecked(bool(c.get("local_hotwords", False)))
+            for _attr, _key in (("kws_enabled_cb", "kws_enabled"), ("stall_fusion_cb", "stall_fusion_enabled"),
+                                ("overlap_guard_cb", "overlap_guard_enabled"), ("sensevoice_cb", "sensevoice_enabled")):
+                if hasattr(self, _attr):
+                    getattr(self, _attr).setChecked(bool(c.get(_key, True)))
+            if hasattr(self, "kws_kw_edit") and not self.kws_kw_edit.hasFocus():
+                self.kws_kw_edit.setText(str(c.get("kws_custom_keywords", "") or ""))
+            th_st = float(c.get("self_test_stall_threshold") or 1.6)
+            self.st_th_slider.setValue(int(round(th_st * 10)))
+            self.st_th_val.setText(f"{th_st:.1f}s")
         self.speaker_threshold_value.setText(f"{float(c.get('speaker_threshold') or 0.36):.2f}")
         lidx = self.llm_combo.findData(str(c.get("llm_mode") or "auto"))
         self.llm_combo.setCurrentIndex(lidx if lidx >= 0 else 0)
+        bp_idx = self.brain_persona_combo.findData(str(c.get("brain_persona") or "warm"))
+        self.brain_persona_combo.setCurrentIndex(bp_idx if bp_idx >= 0 else 0)
+        self.brain_para_cb.setChecked(bool(c.get("brain_paraphrase_ok", True)))
+        self.brain_rescue_cb.setChecked(bool(c.get("brain_rescue_ok", True)))
         self.demo_mode_cb.setChecked(bool(u.get("demo_mode", False)))
         if hasattr(self, "echo_guard_cb"):
             self.echo_guard_cb.setChecked(bool(u.get("echo_guard", True)))
+        if hasattr(self, "echo_mode_combo"):
+            em_idx = self.echo_mode_combo.findData(str(u.get("echo_mode") or "aec3"))
+            self.echo_mode_combo.setCurrentIndex(em_idx if em_idx >= 0 else 0)
         self._updating = False
+        self._update_brain_sub_panel()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -773,6 +922,8 @@ class SettingsDialog(QDialog):
         if mode == "recite":
             if int(self.config.get("repeat_limit") or 2) == 2:
                 patch["repeat_limit"] = 3
+        elif float(self.config.get("threshold") or 2.0) > 2.5:
+            patch["threshold"] = 2.0
         self.config.update(patch)
         self.configChanged.emit(dict(patch))
         self.recite_veil_cb.setEnabled(mode == "recite")
@@ -780,13 +931,58 @@ class SettingsDialog(QDialog):
         self._sync_controls()
         self._update_scene_desc()
         self._update_recite_reminder_desc()
+        self._update_recite_strategy_desc()
         self._update_hint_controls()
+
+    def _sync_threshold_range(self) -> None:
+        scene = str(self.config.get("scene_mode") or "speech")
+        coach_on = scene == "recite" and str(self.config.get("recite_strategy") or "coach") != "legacy"
+        self.threshold_slider.blockSignals(True)
+        self.threshold_slider.setRange(10, 60 if coach_on else 40)
+        val = int(round(float(self.config.get("threshold") or 2.0) * 10))
+        self.threshold_slider.setValue(max(self.threshold_slider.minimum(), min(self.threshold_slider.maximum(), val)))
+        self.threshold_slider.blockSignals(False)
+        self.threshold_value.setText(f"{self.threshold_slider.value() / 10.0:.1f} s")
+
+    def _update_recite_strategy_desc(self) -> None:
+        if not hasattr(self, "recite_strategy_desc"):
+            return
+        strategy = str(self.recite_strategy_combo.currentData() or "coach")
+        if strategy == "legacy":
+            self.recite_strategy_desc.setText("经典直提：按「首字引子 → 补充更多 → 完整句」固定字数递进提示，适合只想快速看字的场景。")
+        else:
+            self.recite_strategy_desc.setText(
+                "记忆教练：先给思考保护时间（说「嗯/那个」等犹豫词自动延长），卡壳时第 1 次只给意思线索不露原词，"
+                "第 2 次给首字引子，最后才给完整句，避免形成提示依赖。"
+            )
+
+    def _on_recite_strategy_changed(self, index: int) -> None:
+        if self._updating or index < 0:
+            return
+        strategy = str(self.recite_strategy_combo.itemData(index) or "coach")
+        self._emit_config({"recite_strategy": strategy})
+        self._sync_controls()
+        self._update_recite_strategy_desc()
+
+    def _on_recite_eval_changed(self, index: int) -> None:
+        if self._updating or index < 0:
+            return
+        mode = str(self.recite_eval_combo.itemData(index) or "key_points")
+        self._emit_config({"recite_eval_mode": mode})
+
+    def _on_recite_llm_score_toggled(self, checked: bool) -> None:
+        if self._updating:
+            return
+        self._emit_config({"recite_llm_score": bool(checked)})
 
     def _update_scene_desc(self) -> None:
         if self.scene_defense.isChecked():
             self.scene_desc.setText("答辩模式：一键开始全程录音，结束时自动离线转写、声纹区分学生与评委，并结合答辩稿生成结构化答辩纪要。")
         elif self.scene_recite.isChecked():
-            self.scene_desc.setText("遮稿背诵：按「3 字 → 8 字 → 完整句子」递进提示，第三次提醒补齐当前句。")
+            if str(self.config.get("recite_strategy") or "coach") != "legacy":
+                self.scene_desc.setText("记忆教练背诵：思考保护 → 语义线索 → 首字引子 → 完整句递进提示；整篇结束后按实际背诵转写由大模型综合评分。")
+            else:
+                self.scene_desc.setText("经典直提背诵：按「首字引子 → 补充更多 → 完整句子」递进提示，第三次提醒补齐当前句。")
         else:
             self.scene_desc.setText("看稿跟读：实时对齐稿件，停顿超过阈值时轻声提示下一句，重新开口后自动收起耳语。")
 
@@ -926,6 +1122,60 @@ class SettingsDialog(QDialog):
         if self._updating or index < 0:
             return
         self._emit_config({"llm_mode": str(self.llm_combo.currentData() or "auto")})
+        self._update_brain_sub_panel()
+
+    def _on_st_th_changed(self, value: int) -> None:
+        if getattr(self, "_updating", False):
+            return
+        th = round(int(value) / 10.0, 2)
+        if hasattr(self, "st_th_val"):
+            self.st_th_val.setText(f"{th:.1f}s")
+        self._emit_config({"self_test_stall_threshold": th})
+
+    def _on_brain_persona_changed(self, index: int) -> None:
+        if self._updating or index < 0:
+            return
+        self._emit_config({"brain_persona": str(self.brain_persona_combo.currentData() or "warm")})
+        self._update_brain_sub_panel()
+
+    def _update_brain_sub_panel(self) -> None:
+        if not hasattr(self, "brain_sub_panel"):
+            return
+        mode = str(self.llm_combo.currentData() or "auto")
+        self.brain_sub_panel.setVisible(mode == "brain")
+        descs = {
+            "warm": "像懂你脾气的同桌：刚卡住时递画面钩子让你自己想起来，不替你念字。",
+            "coach": "像舞台导演：只点逻辑走向和转折，干脆犀利，把表达留给你。",
+            "eloquent": "像文案搭档：给你更顺口、更有感染力的说法引子。",
+        }
+        p = str(self.brain_persona_combo.currentData() or "warm")
+        self.brain_persona_desc.setText(descs.get(p, descs["warm"]) + "（切换人设即时生效，无需重新备课）")
+        st = (self.health or {}).get("brain_status") or {}
+        total = int(st.get("total") or 0)
+        ready = int(st.get("ready") or 0)
+        if total > 0 and ready > 0:
+            self.brain_prep_label.setText(f"搭档提词卡状态：{ready}/{total} 句已由 {st.get('model') or 'Qwen'} 生成并缓存，卡顿时直接取用。")
+        else:
+            self.brain_prep_label.setText("开讲即后台备课搭档提词卡并预合成语音；演讲与背诵均生效（选中即由搭档接管卡壳提醒，不再退回 3 字原句引子）。")
+        self._update_llm_mode_hint()
+
+    def _update_llm_mode_hint(self) -> None:
+        if not hasattr(self, "llm_status_label"):
+            return
+        mode = str(self.llm_combo.currentData() or "auto")
+        ollama = (((self.health or {}).get("models") or {}).get("llm") or {}).get("ollama") or {}
+        if mode == "brain":
+            self.llm_status_label.setText(
+                "灵魂搭档已启用：Qwen 提前把每句加工成画面线索、思路引子、口语接话和救场圆场句，并预合成语音；卡顿时像真人搭档在耳边递话，不再照念原稿。"
+                if ollama.get("available")
+                else "未检测到本地 Ollama：灵魂搭档暂用本地非逐字要点搭档卡兜底；连上模型后点「重新检测本地模型」即可升级为 Qwen 备课。"
+            )
+        else:
+            self.llm_status_label.setText(
+                "本地 Ollama 已就绪：可选「灵魂搭档」体验像人一样递话提醒，或用「精炼关键词」提前按段落压缩提示；其他模式卡顿时只补紧接其后的原稿。"
+                if ollama.get("available")
+                else "未检测到可用的 Ollama 模型：当前将使用原句直提（本地、零延迟）；灵魂搭档/精炼关键词会先用本地规则提示兜底。可点「重新检测本地模型」。"
+            )
 
     # ------------------------------------------------------------------ 声纹
     def _speaker_model(self) -> dict[str, Any]:
@@ -1071,11 +1321,7 @@ class SettingsDialog(QDialog):
             self.model_grid.addWidget(v, idx // 2, (idx % 2) * 2 + 1)
         self.model_grid.setColumnStretch(1, 1)
         self.model_grid.setColumnStretch(3, 1)
-        self.llm_status_label.setText(
-            "本地 Ollama 已就绪，可生成更自然的提示句；不可用时自动使用原句直提，不影响实时性。"
-            if ollama.get("available")
-            else "未检测到可用的 Ollama 模型：当前将使用原句直提（本地、零延迟）。可点「重新检测本地模型」。"
-        )
+        self._update_llm_mode_hint()
 
     def _update_voice_summary(self) -> None:
         # 保留当前选择；仅当健康信息提供了新音色列表且当前列表为空时补全
@@ -1305,24 +1551,56 @@ def format_ms(value: Any) -> str:
 
 
 class SummaryDialog(QDialog):
-    """本次提词结算小结。"""
+    """提词/背诵结算小结；背诵模式支持实时展示整篇大模型综合评分报告。"""
 
     def __init__(self, stats: dict[str, Any], script_title: str, scene_mode: str,
                  parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.restart_requested = False
-        self.setWindowTitle("本次提词回顾 · EarWhisper")
-        self.resize(680, 560)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(14)
-        kicker = _hint("SESSION SUMMARY", "Kicker", wrap=False)
+        self.scene_mode = scene_mode
+        self._eval_mode = "key_points"
+        self._on_retry_callback: Optional[Callable[[], None]] = None
+        self._retry_btn: Optional[QPushButton] = None
+        self._cues_detail_box: Optional[QWidget] = None
+        self.setWindowTitle("背诵评分报告 · EarWhisper" if scene_mode == "recite" else "本次提词回顾 · EarWhisper")
+        self.resize(780, 740 if scene_mode == "recite" else 580)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 18)
+        outer.setSpacing(10)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        root = QVBoxLayout(body)
+        root.setContentsMargins(4, 2, 8, 8)
+        root.setSpacing(12)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+        kicker = _hint("RECITATION REPORT" if scene_mode == "recite" else "SESSION SUMMARY", "Kicker", wrap=False)
         root.addWidget(kicker)
-        title = QLabel("本次提词回顾")
+        title = QLabel("本次背诵评分报告" if scene_mode == "recite" else "本次提词回顾")
         title.setStyleSheet("font-size: 22px; font-weight: 700;")
         root.addWidget(title)
-        sub = {"recite": "背诵助记", "defense": "答辩模式"}.get(scene_mode, "演讲提词")
-        root.addWidget(_hint(f"《{script_title}》 · {sub} · 最后一句已结束，耳语自动收起。"))
+        sub = {"recite": "记忆教练背诵", "defense": "答辩模式"}.get(scene_mode, "演讲提词")
+        sub_text = (
+            f"《{script_title}》 · {sub} · 评分依据你整篇实际说出的转写、要点覆盖与提示依赖"
+            if scene_mode == "recite"
+            else f"《{script_title}》 · {sub} · 最后一句已结束，耳语自动收起。"
+        )
+        root.addWidget(_hint(sub_text))
+
+        self.recite_score_card = QFrame()
+        self.recite_score_card.setObjectName("Card")
+        self.recite_score_lay = QVBoxLayout(self.recite_score_card)
+        self.recite_score_lay.setContentsMargins(16, 14, 16, 14)
+        self.recite_score_lay.setSpacing(10)
+        if scene_mode == "recite":
+            root.addWidget(self.recite_score_card)
+            self.apply_recite_score("pending")
+        else:
+            self.recite_score_card.setVisible(False)
 
         card = QFrame()
         card.setObjectName("Card")
@@ -1334,12 +1612,12 @@ class SummaryDialog(QDialog):
         mins, secs = divmod(int(round(dur)), 60)
         progress = float(stats.get("progress") or 0.0)
         items = [
-            ("讲解时长", f"{mins:02d}:{secs:02d}"),
+            ("背诵用时" if scene_mode == "recite" else "讲解时长", f"{mins:02d}:{secs:02d}"),
             ("完成进度", f"{progress * 100:.0f}%"),
             ("完成句数", f"{int(stats.get('cues_completed') or 0)} / {int(stats.get('total_cues') or 0)}"),
             ("触发耳语", f"{int(stats.get('whisper_count') or 0)} 次"),
             ("重新接话", f"{int(stats.get('resume_count') or 0)} 次"),
-            ("总卡顿时长", f"{float(stats.get('total_stalled_seconds') or 0.0):.1f} s"),
+            ("总停顿时长" if scene_mode == "recite" else "总卡顿时长", f"{float(stats.get('total_stalled_seconds') or 0.0):.1f} s"),
             ("判定→出声（平均）", format_ms(stats.get("avg_response_ms"))),
             ("接话恢复（平均）", format_ms(stats.get("avg_resume_ms"))),
             ("结束恢复（最快）", format_ms(stats.get("fastest_resume_ms"))),
@@ -1359,17 +1637,196 @@ class SummaryDialog(QDialog):
         root.addWidget(card)
         root.addStretch(1)
 
-        hint = _hint("本次回顾不包含录音，只统计对齐、耳语与响应指标。")
-        root.addWidget(hint)
+        hint = _hint(
+            "评分为整篇结束后由本地大模型综合生成；若大模型离线会明确标注规则兜底。下方统计为过程客观指标。"
+            if scene_mode == "recite"
+            else "本次回顾不包含录音，只统计对齐、耳语与响应指标。"
+        )
+        outer.addWidget(hint)
         btns = QHBoxLayout()
         btns.addStretch(1)
         close_btn = _button("关闭")
         close_btn.clicked.connect(self.accept)
-        again_btn = _button("从头再讲一遍", "primary")
+        again_btn = _button("再背一遍" if scene_mode == "recite" else "从头再讲一遍", "primary")
         again_btn.clicked.connect(self._again)
         btns.addWidget(close_btn)
         btns.addWidget(again_btn)
-        root.addLayout(btns)
+        outer.addLayout(btns)
+
+    def set_retry_handler(self, fn: Optional[Callable[[], None]]) -> None:
+        self._on_retry_callback = fn
+        if self._retry_btn is not None:
+            try:
+                self._retry_btn.clicked.disconnect()
+            except Exception:
+                pass
+            self._retry_btn.clicked.connect(lambda: fn and fn())
+
+    @staticmethod
+    def _clear_layout(lay) -> None:
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout() is not None:
+                SummaryDialog._clear_layout(item.layout())
+
+    def apply_recite_score(self, status: str, report: Optional[dict[str, Any]] = None,
+                           history: Optional[list[dict[str, Any]]] = None, message: str = "",
+                           eval_mode: str = "key_points") -> None:
+        if self.scene_mode != "recite":
+            return
+        self._eval_mode = (report or {}).get("eval_mode") or eval_mode or self._eval_mode
+        self._cues_detail_box = None
+        self._clear_layout(self.recite_score_lay)
+        lay = self.recite_score_lay
+
+        if status != "done" or not report:
+            bar = QProgressBar()
+            bar.setRange(0, 0)
+            bar.setFixedHeight(8)
+            lay.addWidget(bar)
+            title = "本地大模型正在给你的整篇背诵打分…" if status != "error" else "评分生成遇到问题"
+            lbl = QLabel(title)
+            lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #1f1b16;")
+            lay.addWidget(lbl)
+            desc = (
+                message or "评分服务暂时未返回结果，可点击下方重试。"
+                if status == "error"
+                else "正在汇总你整篇实际说出的转写、要点命中与提示依赖，交给本地 Qwen 进行综合评分（通常需要 10–40 秒），完成后会自动显示在这里。"
+            )
+            lay.addWidget(_hint(desc))
+            if status == "error" and self._on_retry_callback is not None:
+                b = _button("重新生成大模型评分")
+                b.clicked.connect(lambda: self._on_retry_callback and self._on_retry_callback())
+                lay.addWidget(b, 0, Qt.AlignLeft)
+            return
+
+        is_fb = bool(report.get("fallback"))
+        mode_label = "严格逐字评测" if self._eval_mode == "strict" else "语义得分点评测"
+        top = QHBoxLayout()
+        score_lbl = QLabel(f"{report.get('score', 0)}")
+        score_lbl.setStyleSheet(
+            "font-size: 40px; font-weight: 800; color: #7a5a16;" if is_fb else "font-size: 40px; font-weight: 800; color: #cf411b;"
+        )
+        top.addWidget(score_lbl)
+        meta_col = QVBoxLayout()
+        meta_col.setSpacing(3)
+        grade_lbl = QLabel(f"满分 100 · {report.get('grade') or '已评级'}")
+        grade_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #1f1b16;")
+        meta_col.addWidget(grade_lbl)
+        if is_fb:
+            src_text = f"规则兜底评分（大模型未成功参与） · {mode_label}"
+            src_color = "#9a6b16"
+        elif report.get("provider") == "rule":
+            src_text = f"本地客观规则评分（未启用大模型） · {mode_label}"
+            src_color = "#5c5549"
+        else:
+            src_text = f"Qwen 大模型综合评分 · {report.get('model') or '本地模型'} · {mode_label}"
+            src_color = "#2f7a4d"
+        src_lbl = QLabel(src_text)
+        src_lbl.setStyleSheet(f"font-size: 11.5px; font-weight: 600; color: {src_color};")
+        meta_col.addWidget(src_lbl)
+        top.addLayout(meta_col, 1)
+
+        # 历次趋势摘要
+        hist = [h for h in (history or []) if h and h.get("score") is not None]
+        if hist:
+            prev = int(round(float(hist[-1]["score"])))
+            cur = int(round(float(report.get("score") or 0)))
+            diff = cur - prev
+            diff_txt = f"较上次（{prev} 分）{'进步 +' + str(diff) if diff >= 0 else '变化 ' + str(diff)} 分"
+            trend = QLabel(diff_txt)
+            trend.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {'#2f7a4d' if diff >= 0 else '#cf411b'};")
+            meta_col.addWidget(trend)
+        lay.addLayout(top)
+
+        summary_lbl = _hint(str(report.get("summary") or ""))
+        summary_lbl.setStyleSheet("font-size: 13px; color: #2a2620; line-height: 1.6;")
+        lay.addWidget(summary_lbl)
+        if is_fb and report.get("fallback_reason"):
+            lay.addWidget(_hint(f"原因说明：{str(report['fallback_reason'])[:120]}（已按本地客观规则评分）"))
+
+        dims = report.get("dimensions") or {}
+        dgrid = QGridLayout()
+        dgrid.setHorizontalSpacing(12)
+        for col, (k, name) in enumerate([("coverage", "内容覆盖"), ("accuracy", "字词准确"), ("fluency", "流畅程度"), ("independence", "脱稿独立")]):
+            box = QFrame()
+            box.setObjectName("SoftCard")
+            vb = QVBoxLayout(box)
+            vb.setContentsMargins(10, 8, 10, 8)
+            vb.setSpacing(4)
+            val = int(round(float(dims.get(k) or 0)))
+            t = QLabel(f"{name}  {val}")
+            t.setStyleSheet("font-size: 12px; font-weight: 700; color: #1f1b16;")
+            pb = QProgressBar()
+            pb.setRange(0, 100)
+            pb.setValue(max(0, min(100, val)))
+            pb.setTextVisible(False)
+            pb.setFixedHeight(6)
+            vb.addWidget(t)
+            vb.addWidget(pb)
+            dgrid.addWidget(box, 0, col)
+        lay.addLayout(dgrid)
+
+        strengths = [str(s) for s in (report.get("strengths") or []) if s][:3]
+        if strengths:
+            lay.addWidget(_hint("亮点：" + " ｜ ".join(strengths)))
+
+        lay.addWidget(_hint("优先重背这几句", "CardTitle", wrap=False))
+        priority = report.get("priority_items") or []
+        if priority:
+            for p in priority[:5]:
+                pbox = QFrame()
+                pbox.setObjectName("SoftCard")
+                pv = QVBoxLayout(pbox)
+                pv.setContentsMargins(12, 8, 12, 8)
+                pv.setSpacing(3)
+                ci = int(p.get("cue_index") or 0) + 1
+                ptext = QLabel(f"第 {ci} 句  |  {p.get('text') or ''}")
+                ptext.setWordWrap(True)
+                ptext.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #1f1b16;")
+                pv.addWidget(ptext)
+                issue = str(p.get("issue") or (p.get("reason") or "").split("；")[0] or "这一句掌握还不够牢")
+                sug = str(p.get("suggestion") or "")
+                detail = issue + (f"  ·  建议：{sug}" if sug else "")
+                pv.addWidget(_hint(detail, "SmallMuted"))
+                lay.addWidget(pbox)
+        else:
+            lay.addWidget(_hint("本次各句掌握较均衡，没有特别薄弱、急需优先重背的句子。"))
+
+        cue_details = report.get("cue_details") or []
+        if cue_details:
+            toggle = _button(f"展开 / 收起逐句背诵对照（共 {len(cue_details)} 句）")
+            detail_box = QWidget()
+            dv = QVBoxLayout(detail_box)
+            dv.setContentsMargins(0, 6, 0, 0)
+            dv.setSpacing(6)
+            for r in cue_details[:60]:
+                line = (
+                    f"#{int(r.get('cue_index') or 0) + 1}（覆盖 {int(round(float(r.get('coverage') or 0) * 100))}% / "
+                    f"最深提示：{r.get('max_stage_label') or '无'}）原稿：{r.get('text') or ''}"
+                )
+                if r.get("spoken"):
+                    line += f"\n   你说：{r.get('spoken')}"
+                dv.addWidget(_hint(line))
+            detail_box.setVisible(False)
+            toggle.clicked.connect(lambda _checked=False, w=detail_box: w.setVisible(not w.isVisible()))
+            lay.addWidget(toggle, 0, Qt.AlignLeft)
+            lay.addWidget(detail_box)
+            self._cues_detail_box = detail_box
+
+        retry_row = QHBoxLayout()
+        self._retry_btn = _button("重新调用大模型评分")
+        self._retry_btn.setEnabled(self._on_retry_callback is not None)
+        if self._on_retry_callback is not None:
+            self._retry_btn.clicked.connect(lambda: self._on_retry_callback and self._on_retry_callback())
+        retry_row.addWidget(self._retry_btn)
+        retry_row.addStretch(1)
+        retry_row.addWidget(_hint(f"依据你的真实转写 {int(report.get('transcript_chars') or 0)} 字", "SmallMuted", wrap=False))
+        lay.addLayout(retry_row)
 
     def _again(self) -> None:
         self.restart_requested = True

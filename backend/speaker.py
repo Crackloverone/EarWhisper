@@ -241,6 +241,13 @@ class SpeakerGate:
         self.enroll_target = max(int(SAMPLE_RATE * 0.5), int(SAMPLE_RATE * self.enroll_seconds))
         self.probe_target = max(int(SAMPLE_RATE * 0.35), int(SAMPLE_RATE * self.probe_seconds))
         self._pre_match_cap = int(SAMPLE_RATE * 0.45)
+        self.relative_margin: float = 0.0          # >0 时开启相对裕量：与旁人参照质心比较，防“像本人的旁人”混入
+        self.progress_gated_update: bool = False   # True 时仅在对齐推进信任窗内做高置信质心 EMA
+        self.progress_trust_until: float = 0.0
+        self.other_centroids: list[np.ndarray] = []
+        self.margin_rejects: int = 0
+        self.blocked_ema_updates: int = 0
+        self._reset_other_centroids()
         self.reset()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -352,6 +359,44 @@ class SpeakerGate:
         else:
             self.status = "waiting_script" if self.require_script_match else "enrolling"
 
+    def _reset_other_centroids(self) -> None:
+        self.other_centroids = []
+
+    def set_relative_margin(self, margin: float) -> None:
+        self.relative_margin = max(0.0, min(0.35, float(margin)))
+
+    def set_progress_gated_update(self, enabled: bool) -> None:
+        self.progress_gated_update = bool(enabled)
+        if not enabled:
+            self.progress_trust_until = 0.0
+
+    def note_progress(self) -> None:
+        """对齐游标真实推进：证明当前说话的正是讲者本人在讲稿，打开 4 秒质心更新信任窗。"""
+        self.progress_trust_until = __import__("time").monotonic() + 4.0
+
+    def note_playback(self) -> None:
+        """耳语/TTS 播报期间关闭质心更新信任窗，防止耳语残余回声或学生接话污染模型。"""
+        self.progress_trust_until = 0.0
+
+    def _record_other_centroid(self, emb: Optional[np.ndarray]) -> None:
+        if emb is None:
+            return
+        arr = np.asarray(emb, dtype=np.float32).reshape(-1)
+        nrm = float(np.linalg.norm(arr))
+        if nrm < 1e-8:
+            return
+        arr = arr / nrm
+        for i, old in enumerate(self.other_centroids):
+            if SpeakerVerifier.similarity(old, arr) >= 0.72:
+                merged = 0.8 * old + 0.2 * arr
+                m = float(np.linalg.norm(merged))
+                if m > 1e-8:
+                    self.other_centroids[i] = merged / m
+                return
+        self.other_centroids.append(arr)
+        if len(self.other_centroids) > 6:
+            self.other_centroids.pop(0)
+
     def clear_probe(self) -> None:
         """暂停/手动跳转后清空当前校验窗口，但保留已记住的声纹。"""
         self.probe_buf = []
@@ -438,9 +483,28 @@ class SpeakerGate:
         emb = self.verifier.embed(window) if self.verifier is not None else None
         sim = SpeakerVerifier.similarity(self.voiceprint, emb) if emb is not None else 0.0
         self.last_similarity = round(float(sim), 3)
-        if sim >= self.threshold:
-            # 高置信度命中本人时做轻微 EMA 自适应，缓解长时间演讲变声或离麦距离变化
-            if emb is not None and sim >= max(0.62, self.threshold + 0.18) and self.voiceprint is not None:
+        other_sim = 0.0
+        if self.relative_margin > 0 and self.other_centroids and emb is not None:
+            other_sim = max(SpeakerVerifier.similarity(c, emb) for c in self.other_centroids)
+        # 相对裕量判定：若存在声纹与“旁人参照”更接近且本人匹配并非铁证（< threshold+0.12），判为旁人
+        margin_fail = (
+            self.relative_margin > 0
+            and bool(self.other_centroids)
+            and (sim - other_sim) < self.relative_margin
+            and sim < self.threshold + 0.12
+        )
+        if sim >= self.threshold and not margin_fail:
+            # 高置信度命中本人时做轻微 EMA 自适应；开启 progress_gated_update 时须处于对齐推进信任窗且相对裕量合格
+            trust_ok = (
+                not self.progress_gated_update
+                or (
+                    __import__("time").monotonic() < self.progress_trust_until
+                    and (not self.other_centroids or (sim - other_sim) >= max(self.relative_margin, 0.08))
+                )
+            )
+            if not trust_ok:
+                self.blocked_ema_updates += 1
+            if trust_ok and emb is not None and sim >= max(0.62, self.threshold + 0.18) and self.voiceprint is not None:
                 blended = 0.94 * self.voiceprint + 0.06 * emb
                 nrm = float(np.linalg.norm(blended))
                 if nrm > 1e-8:
@@ -451,12 +515,25 @@ class SpeakerGate:
             self.status = "verified"
             return {"action": "pass", "samples": x, "event": "window_ok", "similarity": self.last_similarity}
 
+        # 相对裕量不达标（虽过原阈值但更像旁人参照）：必须在 soft_cut 放行之前拦截，不能落入 uncertain
+        if margin_fail and sim >= self.threshold:
+            self.margin_rejects += 1
+            self._record_other_centroid(emb)
+            if self.status == "rejected":
+                return {"action": "drop", "samples": np.zeros(0, dtype=np.float32), "event": None, "similarity": self.last_similarity}
+            self.status = "rejected"
+            self.rejected_count += 1
+            return {"action": "reject", "samples": np.zeros(0, dtype=np.float32), "event": "rejected", "similarity": self.last_similarity}
+
         # 擦边相似（阈值*soft_ratio 以上但未达阈值）：不判成别人、不回滚已读进度，只当当前半句不确定
         soft_cut = self.threshold * self.soft_ratio
         if sim >= soft_cut and self.status != "rejected":
             self.status = "verified"
             return {"action": "pass", "samples": x, "event": "uncertain", "similarity": self.last_similarity}
 
+        if margin_fail and sim >= self.threshold:
+            self.margin_rejects += 1
+        self._record_other_centroid(emb)
         if self.status == "rejected":
             return {"action": "drop", "samples": np.zeros(0, dtype=np.float32), "event": None, "similarity": self.last_similarity}
         self.status = "rejected"
@@ -487,6 +564,8 @@ class SpeakerGate:
             "language": self.language,
             "last_similarity": self.last_similarity,
             "rejected_count": int(self.rejected_count),
+            "relative_margin": round(float(self.relative_margin), 3),
+            "margin_rejects": int(self.margin_rejects),
             "enroll_seconds": round(self.enroll_seconds, 2),
             "probe_seconds": round(self.probe_seconds, 2),
         }

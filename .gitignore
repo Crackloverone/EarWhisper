@@ -5,6 +5,7 @@ __pycache__/
 
 # 本地配置与运行数据
 .env
+data/
 data/audio/
 data/cache/
 data/scripts.json

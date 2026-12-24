@@ -345,3 +345,126 @@ class DesktopEchoSuppressor:
     def _reset_filter_keep_delay(self) -> None:
         self._h = np.zeros(self._taps, dtype=np.float32)
         self._ref_hist = np.zeros(self._taps - 1, dtype=np.float32)
+
+
+class DesktopAEC3Suppressor(DesktopEchoSuppressor):
+    """WebRTC AEC3 回声消除 + 双讲（Double-Talk）检测版桌面防回声。
+
+    与旧 NLMS 的区别：
+    - 使用 pywebrtc-audio 的 AEC3 非线性回声模型，在 10ms 粒度上消除非线性扬声器回声；
+    - 用 VoiceDetector 语音概率联合判断双讲，插话时**绝不把麦克风硬清零**；
+    - 未锁定参考或未开启时原样透传，缺失 pywebrtc-audio 时 available=False 自动回退 NLMS。
+    """
+
+    def __init__(self, sample_rate: int = SAMPLE_RATE) -> None:
+        self.available = False
+        self._ec = None
+        self._vd = None
+        self._default_delay = int(0.04 * sample_rate)
+        self._dt_hold = 0
+        self.last_double_talk = False
+        self.last_speech_prob = 0.0
+        self.erle_db = 0.0
+        super().__init__(sample_rate)
+        try:
+            from pywebrtc_audio import EchoCanceller, VoiceDetector
+
+            self._ec = EchoCanceller(sample_rate=self.sample_rate, num_channels=1, stream_delay_ms=0)
+            self._vd = VoiceDetector()
+            self.available = True
+        except Exception:
+            self.available = False
+
+    def _reset(self) -> None:
+        super()._reset()
+        self.last_double_talk = False
+        self.last_speech_prob = 0.0
+        self.erle_db = 0.0
+
+    def process(self, pcm: bytes, now: float, reference: Optional[tuple[Any, ...]]) -> bytes:
+        if not self.available or not pcm or len(pcm) < 2:
+            return pcm
+        mono = _pcm_to_float(pcm)
+        if mono.size == 0:
+            return pcm
+        in_rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+        ref = self._normalize_reference(reference)
+        if ref is None or in_rms < 0.0012:
+            return pcm
+        ref_mono, started_at, playing, item_id = ref
+        if started_at <= 0.0 or ref_mono.size < CHUNK_SAMPLES or item_id != self._item_id:
+            self._reset()
+            self._item_id = item_id
+            if started_at <= 0.0 or ref_mono.size < CHUNK_SAMPLES:
+                return pcm
+
+        chunk_start_t = now - (mono.size / float(self.sample_rate))
+        nominal = int(round((chunk_start_t - started_at) * self.sample_rate))
+        if nominal >= ref_mono.size + 2:
+            return pcm
+
+        # 延迟粗锁定：利用互相关找到真实扬声器到麦克风的声学延迟（含设备输出缓冲）
+        matched = self._find_alignment(mono, ref_mono, nominal)
+        delay = self._delay_samples if self._delay_samples is not None else self._default_delay
+        if matched is not None:
+            idx_m, corr = matched
+            if abs(corr) >= 0.40:
+                cand_delay = nominal - idx_m
+                if self._delay_samples is None or abs(cand_delay - delay) <= 240:
+                    delay = cand_delay
+                    self._delay_samples = delay
+        use_idx = nominal - delay
+        r = self._ref_slice(ref_mono, use_idx, mono.size)
+        far_rms = float(np.sqrt(np.mean(r.astype(np.float64) ** 2)))
+
+        # 10ms（160 样本）分帧调用 AEC3
+        out = np.empty_like(mono)
+        frame = 160
+        sp_probs: list[float] = []
+        for s in range(0, mono.size, frame):
+            e = min(mono.size, s + frame)
+            nb = mono[s:e]
+            fb = r[s:e]
+            if nb.size < frame:
+                nb = np.pad(nb, (0, frame - nb.size))
+                fb = np.pad(fb, (0, frame - fb.size))
+            try:
+                yb = np.asarray(self._ec.process(nb.astype(np.float32), fb.astype(np.float32)), dtype=np.float32)[:e - s]
+            except Exception:
+                yb = mono[s:e].copy()
+            out[s:e] = yb
+            if self._vd is not None:
+                try:
+                    sp_probs.append(float(self._vd.process(nb.astype(np.float32))))
+                except Exception:
+                    pass
+        speech_prob = max(sp_probs) if sp_probs else 0.0
+        self.last_speech_prob = speech_prob
+        out_rms = float(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+        # 双讲判定：播报（far_rms 明显）时，残余里仍有明显不被播放信号解释的人声能量
+        double_talk = bool(
+            far_rms > 0.006 and in_rms > 0.012 and speech_prob >= 0.42
+            and (out_rms > far_rms * 0.30 or out_rms > in_rms * 0.38)
+        )
+        if double_talk:
+            self._dt_hold = 5  # 保持 5 个块（200ms）防吞字保护
+        elif self._dt_hold > 0:
+            self._dt_hold -= 1
+        self.last_double_talk = double_talk or self._dt_hold > 0
+
+        if self.last_double_talk:
+            # 双讲保护：AEC3 若把近端人声过度压掉，掺入受限的原始近端分量，保证指令可识别
+            y_rms = float(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+            if y_rms < in_rms * 0.20:
+                out = np.clip(out * 0.5 + mono * 0.45, -1.0, 1.0).astype(np.float32)
+                out_rms = float(np.sqrt(np.mean(out.astype(np.float64) ** 2)))
+        elif far_rms > 0.006 and in_rms > 0.004:
+            erle = 20.0 * np.log10(max(in_rms, 1e-9) / max(out_rms, 1e-9))
+            self.erle_db = 0.85 * self.erle_db + 0.15 * max(0.0, min(45.0, erle))
+
+        self.echo_detected = bool(far_rms > 0.006 and abs(self.last_corr) >= 0.15 or far_rms > 0.015)
+        if matched is not None:
+            self.last_corr = float(matched[1])
+        self.last_reduction_db = float(20.0 * np.log10(max(in_rms, 1e-9) / max(out_rms, 1e-9))) if in_rms > 0.004 else 0.0
+        # 关键：AEC3 模式永不硬清零麦克风输出（不再出现 out=np.zeros 吞掉“我的演讲到此结束”）
+        return _float_to_pcm16(out)

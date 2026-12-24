@@ -100,6 +100,32 @@ class ApiClient:
         payload = self._request("DELETE", f"/api/scripts/{quote(str(script_id), safe='')}")
         return bool(payload.get("ok"))
 
+    # ------------------------------------------------------------------ 背诵评分
+    def recite_score(self, session_id: str, started_at: Optional[float] = None) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if started_at is not None:
+            params["started_at"] = float(started_at)
+        return self._request(
+            "GET",
+            f"/api/recite/sessions/{quote(str(session_id), safe='')}/score",
+            params=params or None,
+            timeout=10.0,
+        )
+
+    def trigger_recite_score(self, session_id: str, started_at: Optional[float] = None,
+                             force: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if started_at is not None:
+            params["started_at"] = float(started_at)
+        if force:
+            params["force"] = "true"
+        return self._request(
+            "POST",
+            f"/api/recite/sessions/{quote(str(session_id), safe='')}/score",
+            params=params or None,
+            timeout=15.0,
+        )
+
     # ------------------------------------------------------------------ TTS
     def prewarm(self, script_id: str, voice: str, speed: int) -> dict[str, Any]:
         return self._request(

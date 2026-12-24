@@ -78,7 +78,7 @@ def test_resolve_seek_target_ordinal_paragraph_and_content():
 def test_recite_hint_stages_progressive(harness_factory):
     async def scene():
         script = sample_recitation()
-        h = harness_factory(config={"scene_mode": "recite", "threshold": 1.0, "repeat_limit": 3}, script=script)
+        h = harness_factory(config={"scene_mode": "recite", "recite_strategy": "legacy", "threshold": 1.0, "repeat_limit": 3}, script=script)
         s = h.session
         await s.start()
         s.whispered_in_excursion = False
@@ -117,7 +117,7 @@ def test_recite_mode_whisper_event_and_fixed_ignored(harness_factory):
     async def scene():
         script = sample_recitation()
         h = harness_factory(
-            config={"scene_mode": "recite", "threshold": 1.0, "repeat_limit": 3, "hint_mode": "fixed", "hint_chars": 20},
+            config={"scene_mode": "recite", "recite_strategy": "legacy", "threshold": 1.0, "repeat_limit": 3, "hint_mode": "fixed", "hint_chars": 20},
             script=script,
         )
         s = h.session

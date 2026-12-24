@@ -28,6 +28,8 @@ from .lang import is_english_dominant
 from .llm import get_llm
 from .offline import OfflineError, OfflineManager
 from .recorder import SessionRecorder
+from .recite_scoring import ReciteScoreService, ReciteScoreStore
+from .training_store import TrainingStore
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
 from .speaker import get_speaker
@@ -66,10 +68,18 @@ async def lifespan(app: FastAPI):
     app.state.llm = get_llm()
     app.state.semantic = get_semantic() if settings.semantic_enabled else None
     app.state.speaker = get_speaker() if settings.speaker_enabled else None
+    app.state.recite_scorer = ReciteScoreService(
+        llm=app.state.llm,
+        semantic=app.state.semantic,
+        store=ReciteScoreStore(Path(settings.data_dir) / "recite_scores.json"),
+    )
+    app.state.active_sessions = {}
     app.state.started_at = time.time()
     # 答辩模式：本地 SQLite 答辩会话 + 录音器注册表 + 离线转写/复盘任务队列
     app.state.defense_mgr = get_defense_manager()
     app.state.recorders = {}
+    app.state.training_db = TrainingStore(Path(settings.data_dir) / "training.db")
+    app.state.recite_scorer.training_db = app.state.training_db
 
     def _offline_realtime_active() -> bool:
         for rec in (getattr(app.state, "recorders", {}) or {}).values():
@@ -185,6 +195,12 @@ async def lifespan(app: FastAPI):
         app.state.tts.close()
     except Exception:
         pass
+    try:
+        tdb = getattr(app.state, "training_db", None)
+        if tdb is not None:
+            tdb.close()
+    except Exception:
+        pass
 
 
 app = FastAPI(title="耳语提词 EarWhisper", version=settings.version, lifespan=lifespan)
@@ -265,7 +281,7 @@ async def health():
                 ],
                 "bilingual_auto_voice": bool(settings.bilingual_auto_voice),
                 "engine": tts.engine_label if tts.available else "browser-fallback",
-                "model": "vits-piper-zh_CN-xiao_ya-medium + vits-melo-tts-zh_en + vits-piper-en_US-lessac-medium",
+                "model": "vits-piper（默认）+ melo（备选）+ kokoro-int8-multi-lang-v1_0（Kokoro 高自然度可选）",
                 "error": tts.error,
                 "speculative_lane": bool(getattr(tts, "supports_speculative", lambda v: False)(settings.default_voice)),
                 "cache": tts.cache_stats() if hasattr(tts, "cache_stats") else None,
@@ -294,11 +310,27 @@ async def health():
                 "alt_engine_on_demand": bool(settings.asr_ensemble_enabled),
                 "latency_dashboard": True,
                 "hint_mode": "resume_stop|fixed|next_words|word_by_word|adaptive",
+                "llm_modes": "auto|brain|condensed|ollama|api|script",
+                "condensed_hints": True,
+                "brain_copilot": True,
+                "brain_personas": "warm|coach|eloquent",
+                "webrtc_aec3_desktop_default": True,
+                "kws_enabled": bool(settings.kws_enabled),
+                "llm_json_schema": bool(settings.llm_json_schema_enabled),
+                "stall_fusion": bool(settings.stall_fusion_enabled),
+                "overlap_guard": bool(settings.overlap_guard_enabled),
+                "sensevoice_emotion": bool(settings.sensevoice_enabled),
+                "kokoro_voice_options": ["kokoro_xiaoxiao", "kokoro_heart"],
+                "lora_model_name": str(settings.lora_model_name or ""),
                 "fixed_hint_chars": True,
                 "keyboard_shortcuts": True,
                 "recite_mode": True,
                 "recite_hint_stages": "first_3|more_8|full_sentence",
                 "recite_reminder_modes": "passive|active",
+                "recite_strategies": "coach|legacy",
+                "recite_coach_ladder": "think_guard|semantic_cue|first_units|full_sentence",
+                "recite_eval_modes": "key_points|strict",
+                "recite_llm_score": True,
                 "voice_assistant": True,
                 "wake_word": "小爱同学",
                 "assistant_commands": "restart_all|restart_cue|seek_from|skip|prev|hint|pause|resume",
@@ -318,6 +350,12 @@ async def health():
             "hint_chars": max(4, min(30, int(settings.default_hint_chars))),
             "scene_mode": settings.default_scene_mode if settings.default_scene_mode in ("speech", "defense", "recite") else "speech",
             "recite_reminder_mode": "passive",
+            "recite_strategy": "coach",
+            "recite_eval_mode": "key_points",
+            "recite_llm_score": True,
+            "brain_persona": "warm",
+            "brain_paraphrase_ok": True,
+            "brain_rescue_ok": True,
             "llm_timeout_ms": settings.ollama_timeout_ms,
             "speaker_enabled": bool(settings.speaker_enabled),
             "speaker_threshold": float(settings.speaker_threshold),
@@ -989,6 +1027,11 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
         semantic=getattr(app.state, "semantic", None),
         speaker=getattr(app.state, "speaker", None),
     )
+    session.recite_scorer = getattr(app.state, "recite_scorer", None)
+    session.training_db = getattr(app.state, "training_db", None)
+    active_sessions = getattr(app.state, "active_sessions", None)
+    if active_sessions is not None:
+        active_sessions[session.id] = session
     defense_ctx["session"] = session
     session.start_ticker()
     session._schedule_lookahead(cue_index=0, force=True)
@@ -1065,7 +1108,43 @@ async def ws_session(websocket: WebSocket, script_id: str = ""):
             except Exception:
                 pass
         closed["v"] = True
+        if active_sessions is not None:
+            active_sessions.pop(session.id, None)
         session.close()
+
+
+# ------------------------------------------------------------------ 背诵评测与整篇大模型评分 REST
+@app.get("/api/recite/sessions/{session_id}/score")
+async def recite_session_score_get(session_id: str, started_at: Optional[float] = None):
+    scorer = getattr(app.state, "recite_scorer", None)
+    if scorer is None:
+        return {"status": "none", "session_id": session_id}
+    return scorer.session_status(session_id, started_at=started_at)
+
+
+@app.post("/api/recite/sessions/{session_id}/score")
+async def recite_session_score_trigger(session_id: str, started_at: Optional[float] = None, force: bool = False):
+    """兜底补触发或手动重算评分；同轮已有结果/进行中任务在非 force 时自动幂等。"""
+    scorer = getattr(app.state, "recite_scorer", None)
+    if scorer is None:
+        raise HTTPException(status_code=503, detail="评分服务未初始化")
+    status = scorer.session_status(session_id, started_at=started_at)
+    if status.get("status") != "none" and not force:
+        return status
+    active_sessions = getattr(app.state, "active_sessions", {}) or {}
+    session = active_sessions.get(session_id)
+    if session is None:
+        return {"status": "none", "session_id": session_id, "message": "会话已不在线且无本地评分记录"}
+    scorer.start_score(session, push=session._push_recite_score_event, force=bool(force))
+    return scorer.session_status(session_id, started_at=started_at)
+
+
+@app.get("/api/recite/scores")
+async def recite_scores_list(script_id: str = "", limit: int = 20):
+    scorer = getattr(app.state, "recite_scorer", None)
+    if scorer is None:
+        return {"reports": []}
+    return {"reports": scorer.store.list_reports(script_id=script_id, limit=max(1, min(100, int(limit))))}
 
 
 # ------------------------------------------------------------------ 答辩模式 REST（移植自 feat/defense-minutes）
@@ -1454,7 +1533,25 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
         await session.record_playback(
             str(data.get("whisper_id") or "") or None,
             data.get("client_ms") if isinstance(data.get("client_ms"), (int, float)) else None,
+            data.get("duration_ms") if isinstance(data.get("duration_ms"), (int, float)) else None,
         )
+        return
+    if mtype == "playback_end":
+        session._tts_playing_until = 0.0
+        return
+    if mtype == "term_feedback":
+        wrong = str(data.get("wrong") or "").strip()
+        right = str(data.get("right") or "").strip()
+        tdb = getattr(session, "training_db", None)
+        if wrong and right and len(wrong) >= 2:
+            try:
+                if tdb is not None:
+                    tdb.add_term_feedback(wrong, right)
+                    session._custom_terms_loaded_at = 0.0
+                    session._ensure_custom_terms_loaded(session._now() + 61.0)
+                await send_json({"type": "term_feedback_ok", "wrong": wrong, "right": right})
+            except Exception as exc:
+                await send_json({"type": "error", "message": f"纠错反哺保存失败：{exc}"})
         return
     if mtype == "sim":
         await session.sim_text(str(data.get("text", "")), bool(data.get("final", True)))
@@ -1488,6 +1585,112 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
             await send_json({"type": "error", "message": f"未知控制指令：{action}"})
         return
     await send_json({"type": "error", "message": f"未知消息类型：{mtype}"})
+
+
+
+# ------------------------------------------------------------------ 脱稿自测数据闭环与纵向复盘 API
+class TermFeedbackBody(BaseModel):
+    wrong: str = Field(..., min_length=1, max_length=64)
+    right: str = Field(..., min_length=1, max_length=64)
+
+
+def _training_db() -> TrainingStore:
+    tdb = getattr(app.state, "training_db", None)
+    if tdb is None:
+        raise HTTPException(status_code=503, detail="训练数据库尚未初始化")
+    return tdb
+
+
+@app.get("/api/training/progress")
+async def training_progress(script_id: str = "", limit: int = 20):
+    try:
+        return _training_db().progress_overview(script_id=script_id or None, limit=max(1, min(100, limit)))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取进步复盘失败：{exc}")
+
+
+@app.get("/api/training/sessions")
+async def training_sessions(script_id: str = "", mode: str = "", limit: int = 30):
+    try:
+        return {"sessions": _training_db().list_sessions(limit=limit, script_id=script_id or None, mode=mode or None)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取训练场次失败：{exc}")
+
+
+@app.get("/api/training/sessions/{session_id}")
+async def training_session_detail(session_id: str):
+    try:
+        detail = _training_db().get_session_detail(session_id)
+        if not detail.get("session"):
+            raise HTTPException(status_code=404, detail="训练场次不存在")
+        return detail
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取场次详情失败：{exc}")
+
+
+@app.get("/api/training/mastery/{script_id}")
+async def training_mastery(script_id: str):
+    try:
+        return {"items": _training_db().mastery_for_script(script_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取熟练度失败：{exc}")
+
+
+@app.get("/api/training/qa")
+async def training_qa(script_id: str = "", limit: int = 50):
+    try:
+        return {"items": _training_db().list_qa_items(script_id=script_id or None, limit=limit)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取问答资产失败：{exc}")
+
+
+@app.get("/api/training/benchmarks")
+async def training_benchmarks(limit: int = 20):
+    try:
+        return {"items": _training_db().list_benchmarks(limit=limit)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取评测记录失败：{exc}")
+
+
+@app.get("/api/training/policy")
+async def training_policy():
+    try:
+        tdb = _training_db()
+        return {"stats": tdb.policy_table(), "strategy_names": [
+            "ladder_keywords", "ladder_bridge", "brain", "condensed", "script_direct",
+        ]}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取策略统计失败：{exc}")
+
+
+@app.post("/api/training/terms/feedback")
+async def training_term_feedback(body: TermFeedbackBody):
+    wrong = (body.wrong or "").strip()
+    right = (body.right or "").strip()
+    if not wrong or not right or wrong == right:
+        raise HTTPException(status_code=400, detail="纠错原文与正确词不能为空且不能相同")
+    try:
+        tdb = _training_db()
+        tdb.add_term_feedback(wrong, right)
+        for sess in list((getattr(app.state, "active_sessions", {}) or {}).values()):
+            try:
+                sess._custom_terms_loaded_at = 0.0
+                sess._ensure_custom_terms_loaded(sess._now() + 61.0)
+            except Exception:
+                pass
+        return {"ok": True, "wrong": wrong, "right": right}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"保存术语纠错失败：{exc}")
+
+
+# ------------------------------------------------------------------ v2.0 四大场景路由（必须在 SPA 兜底之前注册）
+from .coach_api import register_coach_routes  # noqa: E402
+
+register_coach_routes(app)
 
 
 # ------------------------------------------------------------------ 静态资源

@@ -1,16 +1,24 @@
-import React, { useCallback, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowRight,
   ArrowUpRight,
+  BookOpen,
   Check,
   ChevronRight,
+  Clock3,
+  Database,
   Ear,
   EyeOff,
+  Flame,
   Headphones,
+  Lock,
+  Mic2,
   Play,
   Quote,
+  ShieldCheck,
   Sparkles,
   TimerReset,
+  UserCheck,
   Volume2,
   Waves,
   Mic,
@@ -20,6 +28,58 @@ import {
   Radio,
 } from 'lucide-react'
 import { Brand } from './Brand.jsx'
+import { api } from '../lib/api'
+import ChallengeModal from './coach/ChallengeModal'
+
+const V2_MAIN_SCENES = [
+  {
+    id: 'interview',
+    title: '模拟考官面试',
+    tagline: '考官念题、你开口答，Qwen 顺着你的回答往下追问。',
+    pain: '考研复试 / 求职 / 答辩前，先把最丢人的一次留给 AI。',
+    action: '让考官考考我',
+    icon: UserCheck,
+    tone: 'orange',
+    href: '#/coach?scene=interview',
+  },
+  {
+    id: 'quiz',
+    title: '期末合书刷题',
+    tagline: '自动拆得分点，漏了只递一个「钩子词」，想不起 15 秒后才给骨架。',
+    pain: '看十遍书不如合上书答一遍——提取练习才是记忆加速器。',
+    action: '开始合书闯关',
+    icon: BookOpen,
+    tone: 'rose',
+    href: '#/coach?scene=quiz',
+  },
+  {
+    id: 'clinic',
+    title: '5 分钟汇报急救',
+    tagline: '照着稿子念就行：超时审判、口水词时间戳、一键压成 4:40 稿。',
+    pain: '出一张能上热搜的急救成绩单，直接甩进小组群。',
+    action: '测测我会不会超时',
+    icon: Clock3,
+    tone: 'amber',
+    href: '#/coach?scene=clinic',
+  },
+  {
+    id: 'studio',
+    title: '传统提词与背诵',
+    tagline: '卡壳才在耳边补一句，提词大脑精炼关键词，小爱同学语音控制。',
+    pain: '正式上台 / 脱稿自测 / 长稿精背的专业提词台。',
+    action: '进入提词工作台',
+    icon: Mic2,
+    tone: 'sage',
+    href: '#/studio',
+  },
+]
+
+const V2_TPL_CARDS = [
+  { id: 'cs_kaoyan_20', scene: 'quiz', badge: '考研复试 · 20 题', title: '计算机考研复试高频 20 问', desc: '进程线程 / 死锁 / TCP / 索引事务，按得分点给分', tpl: 'cs_kaoyan_20' },
+  { id: 'maogai_must', scene: 'quiz', badge: '期末急救 · 12 题', title: '期末毛概 / 思政必背大题包', desc: '闭卷简答高频骨架，漏点先递 2~4 字钩子', tpl: 'maogai_must' },
+  { id: 'english_oral', scene: 'quiz', badge: '英语口语 · 8 题', title: '四六级 & 考研复试英语问答', desc: '考官用英文念题，你用英文答要点', tpl: 'english_oral' },
+  { id: 'report_5min', scene: 'clinic', badge: '5 分钟 · 现成模板', title: '课堂 5 分钟汇报万能结构', desc: '痛点—方案—实测数据—成效—展望，拿来就能试讲', tpl: 'report_5min' },
+]
 
 const SCENES = [
   {
@@ -283,9 +343,19 @@ function HeroVisual({ onTryWhisper, previewing }) {
 
 export default function Landing({ onOpenStudio, onTrySample }) {
   const [previewing, setPreviewing] = useState(false)
+  const [showChallenge, setShowChallenge] = useState(false)
+  const [memoryDebt, setMemoryDebt] = useState(null)
   const audioRef = useRef(null)
 
   const openStudio = useCallback(() => onOpenStudio(), [onOpenStudio])
+
+  useEffect(() => {
+    api.coachMemoryDebt()
+      .then((d) => setMemoryDebt(d))
+      .catch(() => {})
+  }, [])
+
+  const goHref = (href) => { window.location.hash = href }
 
   const scrollTo = (id) => {
     const el = document.getElementById(id)
@@ -322,9 +392,9 @@ export default function Landing({ onOpenStudio, onTrySample }) {
       <header className="site-nav">
         <Brand onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })} />
         <nav className="site-links" aria-label="页面导航">
-          <a href="#why" onClick={(e) => { e.preventDefault(); scrollTo('why') }}>为什么看了就想用</a>
-          <a href="#demo" onClick={(e) => { e.preventDefault(); scrollTo('demo') }}>60 秒现场</a>
-          <a href="#how" onClick={(e) => { e.preventDefault(); scrollTo('how') }}>怎么工作</a>
+          <a href="#v2-scenes" onClick={(e) => { e.preventDefault(); scrollTo('v2-scenes') }}>四大训练场景</a>
+          <a href="#v2-templates" onClick={(e) => { e.preventDefault(); scrollTo('v2-templates') }}>现成题库</a>
+          <a href="#how" onClick={(e) => { e.preventDefault(); scrollTo('how') }}>提词技术原理</a>
         </nav>
         <div className="site-actions">
           <span className="offline-chip"><i />本地离线可用</span>
@@ -351,22 +421,156 @@ export default function Landing({ onOpenStudio, onTrySample }) {
               <strong>你停顿超过 2 秒</strong>，才在耳边补上下一句。
             </p>
             <div className="hero-cta">
-              <button type="button" className="btn btn-primary btn-lg" onClick={openStudio}>
-                把稿子交给它 <ArrowRight size={18} />
+              <button type="button" className="btn btn-primary btn-lg v2-hero-mega-cta" onClick={() => setShowChallenge(true)}>
+                <Mic size={20} /> 不传稿 · 60 秒测口才 <ArrowRight size={18} />
               </button>
-              <button type="button" className="btn btn-ghost btn-lg" onClick={() => scrollTo('demo')}>
-                <span className="btn-play-dot"><Play size={13} fill="currentColor" /></span>
-                看 60 秒现场演示
+              <button type="button" className="btn btn-ghost btn-lg" onClick={() => scrollTo('v2-scenes')}>
+                四大场景直接开练 <ChevronRight size={17} />
+              </button>
+              <button type="button" className="v2-text-link-hero" onClick={openStudio}>
+                传统耳返提词台 <ArrowUpRight size={15} />
               </button>
             </div>
             <ul className="hero-meta">
-              <li><Check size={15} /> 打开就用，不用注册</li>
-              <li><Check size={15} /> 不训练声音</li>
+              <li><Check size={15} /> 不登录、不传稿也能直接测</li>
+              <li><Check size={15} /> 数据只存你电脑本地</li>
               <li><Check size={15} /> 普通有线 / 蓝牙耳机即可</li>
             </ul>
           </div>
           <HeroVisual onTryWhisper={handleTryWhisper} previewing={previewing} />
         </section>
+
+        {/* v2.0 大学生极简产品层 */}
+        <section className="v2-home-section" id="v2-scenes">
+          <div className="v2-home-banner">
+            <div className="v2-banner-left">
+              <span className="v2-banner-badge"><Flame size={14} /> 宿舍 / 图书馆都能玩 · 30 秒进入状态</span>
+              <h2>期末合不上书、汇报老超时、面试一追问就慌？</h2>
+              <p>不用准备复杂设置。选一个场景，点「开始」，开口说就行——专业算法开关已帮你调成最优并折叠收好。</p>
+            </div>
+            <button type="button" className="v2-banner-challenge-btn" onClick={() => setShowChallenge(true)}>
+              <span className="v2-ch-btn-icon"><Mic size={24} /></span>
+              <span>
+                <b>60 秒免传稿口才挑战</b>
+                <small>进来就测，出「口才体检卡」海报</small>
+              </span>
+              <ArrowRight size={20} />
+            </button>
+          </div>
+
+          {/* 今日记忆债：个人进步档案 */}
+          <div className="v2-debt-card">
+            <div className="v2-debt-left">
+              <div className="v2-debt-title">
+                <Database size={18} />
+                <b>今日记忆债 · 个人进步档案</b>
+                <span className="v2-privacy-pill"><Lock size={12} /> 纯本地存储 · 无账号 · 隐私不上传</span>
+              </div>
+              {memoryDebt && memoryDebt.due_count > 0 ? (
+                <>
+                  <h3 className="v2-debt-headline">{memoryDebt.headline}</h3>
+                  <p className="v2-debt-sub">掌握度圆环：绿 = 稳、黄 = 快忘了、红 = 卡壳重灾区。到期题按遗忘规律排好，点开直接重考。</p>
+                </>
+              ) : memoryDebt && memoryDebt.tracked_questions > 0 ? (
+                <>
+                  <h3 className="v2-debt-headline">{memoryDebt.headline}</h3>
+                  <p className="v2-debt-sub">右侧圆环实时显示最近练习的掌握度（红 = 卡壳重灾区、黄 = 快忘了、绿 = 稳过）；系统会在到期当天自动提醒重考。</p>
+                </>
+              ) : (
+                <>
+                  <h3 className="v2-debt-headline">纸质书不会告诉你，哪 11 道题其实你根本没背全。</h3>
+                  <p className="v2-debt-sub">每刷一道题，系统会在本地记下你的掌握度和遗忘曲线，到快忘的时候提醒你回来清「记忆债」。</p>
+                </>
+              )}
+              <div className="v2-debt-actions">
+                {memoryDebt && memoryDebt.due_count > 0 && (
+                  <button type="button" className="v2-btn v2-btn-primary" onClick={() => goHref('#/coach?scene=quiz&mode=debt')}>
+                    <Flame size={16} /> 一键清掉记忆债（约 {memoryDebt.estimated_minutes} 分钟）
+                  </button>
+                )}
+                {memoryDebt && memoryDebt.wrong_count > 0 && (
+                  <button type="button" className="v2-btn v2-btn-outline" onClick={() => goHref('#/coach?scene=quiz&mode=wrong')}>
+                    重考错题本（{memoryDebt.wrong_count} 道）
+                  </button>
+                )}
+                <button type="button" className="v2-btn v2-btn-sm v2-btn-ghost" onClick={() => goHref('#/coach?scene=quiz')}>
+                  去期末合书刷题 <ArrowRight size={14} />
+                </button>
+              </div>
+            </div>
+            {memoryDebt && (memoryDebt.rings || []).length > 0 && (
+              <div className="v2-rings-grid">
+                {memoryDebt.rings.slice(0, 6).map((r) => {
+                  const pct = Math.max(8, Math.min(100, Math.round(r.mastery)))
+                  const color = r.color === 'green' ? '#2f7d54' : (r.color === 'yellow' ? '#c2841a' : '#c8502c')
+                  const circ = 2 * Math.PI * 24
+                  return (
+                    <div key={r.item_id} className="v2-ring-item" title={r.question}>
+                      <div className="v2-mini-ring">
+                        <svg width="58" height="58" viewBox="0 0 58 58">
+                          <circle cx="29" cy="29" r="24" fill="none" stroke="#ece4d8" strokeWidth="6" />
+                          <circle
+                            cx="29" cy="29" r="24" fill="none" stroke={color} strokeWidth="6" strokeLinecap="round"
+                            strokeDasharray={circ} strokeDashoffset={circ * (1 - pct / 100)}
+                            transform="rotate(-90 29 29)"
+                          />
+                        </svg>
+                        <b style={{ color }}>{pct}</b>
+                      </div>
+                      <p>{r.question}</p>
+                      <small>{r.status_label} · {r.next_review_label}</small>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="v2-scenes-4-grid">
+            {V2_MAIN_SCENES.map((s) => {
+              const Icon = s.icon
+              return (
+                <article key={s.id} className={`v2-main-scene-card tone-${s.tone}`}>
+                  <div className="v2-msc-top">
+                    <span className="v2-msc-icon"><Icon size={24} /></span>
+                    <span className="v2-msc-tag">极简模式 · 一键开始</span>
+                  </div>
+                  <h3>{s.title}</h3>
+                  <p className="v2-msc-tagline">{s.tagline}</p>
+                  <p className="v2-msc-pain">{s.pain}</p>
+                  <button type="button" className="v2-msc-btn" onClick={() => goHref(s.href)}>
+                    {s.action} <ArrowRight size={17} />
+                  </button>
+                </article>
+              )
+            })}
+          </div>
+
+          {/* 一键即用题库模板 */}
+          <div id="v2-templates" className="v2-tpl-home-head">
+            <div>
+              <span className="section-kicker">不用自己找稿 · 点一下直接开练</span>
+              <h2>先把别人已经整理好的题库练起来。</h2>
+            </div>
+            <span className="v2-muted-line">也支持随时粘贴老师划的重点，自动生成专属题库</span>
+          </div>
+          <div className="v2-tpl-home-grid">
+            {V2_TPL_CARDS.map((t) => (
+              <div key={t.id} className="v2-home-tpl-card">
+                <span className="v2-chip">{t.badge}</span>
+                <h4>{t.title}</h4>
+                <p>{t.desc}</p>
+                <button
+                  type="button" className="v2-home-tpl-link"
+                  onClick={() => goHref(`#/coach?scene=${t.scene}&tpl=${t.tpl}`)}
+                >
+                  点一下直接开练 <ArrowRight size={15} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+        {/* v2.0 极简产品层结束 */}
 
         <section className="metrics-band" aria-label="核心指标">
           <div className="metric">
@@ -583,6 +787,7 @@ export default function Landing({ onOpenStudio, onTrySample }) {
           <small>© 2026 EarWhisper · 耳语提词</small>
         </div>
       </footer>
+      {showChallenge && <ChallengeModal onClose={() => setShowChallenge(false)} />}
     </div>
   )
 }

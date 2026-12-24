@@ -1,0 +1,1371 @@
+{
+  "generated_at": "2026-12-23T10:32:23",
+  "environment": {
+    "platform": "Windows-10-10.0.22621-SP0",
+    "python": "3.10.10"
+  },
+  "alignment": {
+    "scripts": 4,
+    "scenarios": [
+      {
+        "id": "zh_lecture:clean",
+        "script_id": "zh_lecture",
+        "type": "clean",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 24,
+            "actual_pos": 24,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 3.382
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 53,
+            "actual_pos": 53,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 5.657
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 73,
+            "actual_pos": 73,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 6.833
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_lecture:asr_noise",
+        "script_id": "zh_lecture",
+        "type": "asr_noise",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 24,
+            "actual_pos": 24,
+            "pos_error": 0,
+            "tol": 8,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.958,
+            "align_ms": 2.99
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 1,
+            "expected_pos": 53,
+            "actual_pos": 52,
+            "pos_error": 1,
+            "tol": 10,
+            "cue_ok": false,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.944,
+            "align_ms": 4.044
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 73,
+            "actual_pos": 73,
+            "pos_error": 0,
+            "tol": 7,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.935,
+            "align_ms": 6.617
+          }
+        ],
+        "cue_accuracy": 0.6667,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.333
+      },
+      {
+        "id": "zh_lecture:filler_repeat",
+        "script_id": "zh_lecture",
+        "type": "filler_repeat",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 24,
+            "actual_pos": 24,
+            "pos_error": 0,
+            "tol": 6,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.857,
+            "align_ms": 3.715
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 53,
+            "actual_pos": 53,
+            "pos_error": 0,
+            "tol": 7,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.806,
+            "align_ms": 4.61
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 73,
+            "actual_pos": 73,
+            "pos_error": 0,
+            "tol": 5,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.694,
+            "align_ms": 7.752
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_lecture:skip_cue",
+        "script_id": "zh_lecture",
+        "type": "skip_cue",
+        "steps": [
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 73,
+            "actual_pos": 73,
+            "pos_error": 0,
+            "tol": 4,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 4.47
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_lecture:backtrack_hold",
+        "script_id": "zh_lecture",
+        "type": "backtrack_hold",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 37,
+            "actual_pos": 37,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 5.275
+          },
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 37,
+            "actual_pos": 37,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "",
+            "confidence": 0.0,
+            "align_ms": 7.343
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_defense:clean",
+        "script_id": "zh_defense",
+        "type": "clean",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 25,
+            "actual_pos": 25,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 5.145
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 62,
+            "actual_pos": 62,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 6.18
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 88,
+            "actual_pos": 88,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 11.641
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 118,
+            "actual_pos": 118,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 16.185
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_defense:asr_noise",
+        "script_id": "zh_defense",
+        "type": "asr_noise",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 25,
+            "actual_pos": 25,
+            "pos_error": 0,
+            "tol": 8,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.946,
+            "align_ms": 5.395
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 62,
+            "actual_pos": 62,
+            "pos_error": 0,
+            "tol": 12,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.906,
+            "align_ms": 6.458
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 88,
+            "actual_pos": 88,
+            "pos_error": 0,
+            "tol": 9,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.943,
+            "align_ms": 10.739
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 118,
+            "actual_pos": 118,
+            "pos_error": 0,
+            "tol": 10,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.935,
+            "align_ms": 15.105
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_defense:filler_repeat",
+        "script_id": "zh_defense",
+        "type": "filler_repeat",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 25,
+            "actual_pos": 31,
+            "pos_error": 6,
+            "tol": 6,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.855,
+            "align_ms": 5.772
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 62,
+            "actual_pos": 68,
+            "pos_error": 6,
+            "tol": 9,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.907,
+            "align_ms": 12.262
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 88,
+            "actual_pos": 90,
+            "pos_error": 2,
+            "tol": 6,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.824,
+            "align_ms": 10.688
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 118,
+            "actual_pos": 118,
+            "pos_error": 0,
+            "tol": 7,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.833,
+            "align_ms": 15.733
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 3.5
+      },
+      {
+        "id": "zh_defense:skip_cue",
+        "script_id": "zh_defense",
+        "type": "skip_cue",
+        "steps": [
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 88,
+            "actual_pos": 88,
+            "pos_error": 0,
+            "tol": 5,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 0.929,
+            "align_ms": 6.964
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "zh_defense:backtrack_hold",
+        "script_id": "zh_defense",
+        "type": "backtrack_hold",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 41,
+            "actual_pos": 41,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 6.469
+          },
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 41,
+            "actual_pos": 41,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "",
+            "confidence": 0.0,
+            "align_ms": 11.428
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "en_speech:clean",
+        "script_id": "en_speech",
+        "type": "clean",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 19,
+            "actual_pos": 19,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 4.6
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 74,
+            "actual_pos": 74,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 9.78
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 141,
+            "actual_pos": 141,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 15.603
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 201,
+            "actual_pos": 201,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 13.028
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "en_speech:asr_noise",
+        "script_id": "en_speech",
+        "type": "asr_noise",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 19,
+            "actual_pos": 19,
+            "pos_error": 0,
+            "tol": 6,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 4.418
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 74,
+            "actual_pos": 74,
+            "pos_error": 0,
+            "tol": 19,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 8.707
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 141,
+            "actual_pos": 141,
+            "pos_error": 0,
+            "tol": 23,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 16.096
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 201,
+            "actual_pos": 201,
+            "pos_error": 0,
+            "tol": 21,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 14.458
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "en_speech:filler_repeat",
+        "script_id": "en_speech",
+        "type": "filler_repeat",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 19,
+            "actual_pos": 22,
+            "pos_error": 3,
+            "tol": 5,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.913,
+            "align_ms": 7.536
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 74,
+            "actual_pos": 75,
+            "pos_error": 1,
+            "tol": 13,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 0.917,
+            "align_ms": 11.62
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 141,
+            "actual_pos": 149,
+            "pos_error": 8,
+            "tol": 16,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 15.48
+          },
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 201,
+            "actual_pos": 201,
+            "pos_error": 0,
+            "tol": 15,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 0.889,
+            "align_ms": 12.357
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 3.0
+      },
+      {
+        "id": "en_speech:skip_cue",
+        "script_id": "en_speech",
+        "type": "skip_cue",
+        "steps": [
+          {
+            "expected_cue": 3,
+            "actual_cue": 3,
+            "expected_pos": 141,
+            "actual_pos": 141,
+            "pos_error": 0,
+            "tol": 13,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 8.479
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "en_speech:backtrack_hold",
+        "script_id": "en_speech",
+        "type": "backtrack_hold",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 43,
+            "actual_pos": 43,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 9.272
+          },
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 43,
+            "actual_pos": 43,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "",
+            "confidence": 0.0,
+            "align_ms": 17.43
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "mixed_tech:clean",
+        "script_id": "mixed_tech",
+        "type": "clean",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 39,
+            "actual_pos": 39,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 9.469
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 93,
+            "actual_pos": 93,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 14.7
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 116,
+            "actual_pos": 116,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 1.0,
+            "align_ms": 22.427
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "mixed_tech:asr_noise",
+        "script_id": "mixed_tech",
+        "type": "asr_noise",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 39,
+            "actual_pos": 39,
+            "pos_error": 0,
+            "tol": 13,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.94,
+            "align_ms": 7.67
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 93,
+            "actual_pos": 93,
+            "pos_error": 0,
+            "tol": 18,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 0.917,
+            "align_ms": 13.822
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 116,
+            "actual_pos": 116,
+            "pos_error": 0,
+            "tol": 8,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.944,
+            "align_ms": 17.629
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "mixed_tech:filler_repeat",
+        "script_id": "mixed_tech",
+        "type": "filler_repeat",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 39,
+            "actual_pos": 39,
+            "pos_error": 0,
+            "tol": 9,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.889,
+            "align_ms": 6.441
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 93,
+            "actual_pos": 93,
+            "pos_error": 0,
+            "tol": 13,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 0.889,
+            "align_ms": 11.828
+          },
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 116,
+            "actual_pos": 116,
+            "pos_error": 0,
+            "tol": 5,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "forward",
+            "confidence": 0.821,
+            "align_ms": 9.058
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "mixed_tech:skip_cue",
+        "script_id": "mixed_tech",
+        "type": "skip_cue",
+        "steps": [
+          {
+            "expected_cue": 2,
+            "actual_cue": 2,
+            "expected_pos": 116,
+            "actual_pos": 116,
+            "pos_error": 0,
+            "tol": 4,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 5.695
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0
+      },
+      {
+        "id": "mixed_tech:backtrack_hold",
+        "script_id": "mixed_tech",
+        "type": "backtrack_hold",
+        "steps": [
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 63,
+            "actual_pos": 63,
+            "pos_error": 0,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": true,
+            "jump": "skip",
+            "confidence": 1.0,
+            "align_ms": 5.808
+          },
+          {
+            "expected_cue": 1,
+            "actual_cue": 1,
+            "expected_pos": 63,
+            "actual_pos": 75,
+            "pos_error": 12,
+            "tol": 2,
+            "cue_ok": true,
+            "pos_ok": false,
+            "jump": "forward",
+            "confidence": 0.5,
+            "align_ms": 9.206
+          }
+        ],
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 0.5,
+        "pos_mae": 6.0
+      }
+    ],
+    "overall": {
+      "steps": 54,
+      "cue_accuracy": 0.9815,
+      "pos_accuracy": 0.9815,
+      "pos_mae": 0.722,
+      "align_ms_p50": 8.593,
+      "align_ms_p95": 16.621,
+      "scenario_count": 20
+    },
+    "by_type": {
+      "asr_noise": {
+        "steps": 14,
+        "cue_accuracy": 0.9286,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.071,
+        "align_ms_p50": 8.189,
+        "align_ms_p95": 16.633
+      },
+      "backtrack_hold": {
+        "steps": 8,
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 0.875,
+        "pos_mae": 1.5,
+        "align_ms_p50": 8.274,
+        "align_ms_p95": 15.329
+      },
+      "clean": {
+        "steps": 14,
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0,
+        "align_ms_p50": 9.624,
+        "align_ms_p95": 18.37
+      },
+      "filler_repeat": {
+        "steps": 14,
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 1.857,
+        "align_ms_p50": 9.873,
+        "align_ms_p95": 15.569
+      },
+      "skip_cue": {
+        "steps": 4,
+        "cue_accuracy": 1.0,
+        "pos_accuracy": 1.0,
+        "pos_mae": 0.0,
+        "align_ms_p50": 6.33,
+        "align_ms_p95": 8.252
+      }
+    }
+  },
+  "session": {
+    "cases": [
+      {
+        "kind": "fluent",
+        "expected_whispers": 0,
+        "observed_whispers": 0,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": null,
+        "note": "逐句顺读、句间停顿 0.5s（小于阈值 1.2s）不应触发耳语",
+        "id": "zh_lecture:fluent",
+        "script_id": "zh_lecture",
+        "threshold": 1.2,
+        "whisper_count": 0,
+        "session_whisper_count": 0
+      },
+      {
+        "kind": "stall_mid",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲到第 1 句约 8 字后停顿，应提示该句剩余内容",
+        "id": "zh_lecture:stall_mid",
+        "script_id": "zh_lecture",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "stall_after_cue",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲完第 1 句后停顿，应提示第 2 句",
+        "id": "zh_lecture:stall_after_cue",
+        "script_id": "zh_lecture",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "threshold_precision",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "阈值前 0.2s 不应触发，越过阈值后应立即触发",
+        "id": "zh_lecture:threshold_precision",
+        "script_id": "zh_lecture",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "repeat_limit",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "repeat_limit=1：同一轮停顿内提示一次后不应再次提醒",
+        "id": "zh_lecture:repeat_limit",
+        "script_id": "zh_lecture",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "resume_after_whisper",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "提示后讲者接上剩余内容，不应在同一场景重复触发",
+        "id": "zh_lecture:resume_after_whisper",
+        "script_id": "zh_lecture",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "stall_mid",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲到第 1 句约 8 字后停顿，应提示该句剩余内容",
+        "id": "zh_defense:stall_mid",
+        "script_id": "zh_defense",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "stall_after_cue",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲完第 1 句后停顿，应提示第 2 句",
+        "id": "zh_defense:stall_after_cue",
+        "script_id": "zh_defense",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "threshold_precision",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "阈值前 0.2s 不应触发，越过阈值后应立即触发",
+        "id": "zh_defense:threshold_precision",
+        "script_id": "zh_defense",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "repeat_limit",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "repeat_limit=1：同一轮停顿内提示一次后不应再次提醒",
+        "id": "zh_defense:repeat_limit",
+        "script_id": "zh_defense",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "resume_after_whisper",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "提示后讲者接上剩余内容，不应在同一场景重复触发",
+        "id": "zh_defense:resume_after_whisper",
+        "script_id": "zh_defense",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "skip_then_stall",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲完第 1 句后直接跳到第 3 句并停顿，应提示第 4 句",
+        "id": "zh_defense:skip_then_stall",
+        "script_id": "zh_defense",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "fluent",
+        "expected_whispers": 0,
+        "observed_whispers": 0,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": null,
+        "note": "逐句顺读、句间停顿 0.5s（小于阈值 1.2s）不应触发耳语",
+        "id": "en_speech:fluent",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 0,
+        "session_whisper_count": 0
+      },
+      {
+        "kind": "stall_mid",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲到第 1 句约 6 字后停顿，应提示该句剩余内容",
+        "id": "en_speech:stall_mid",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "stall_after_cue",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲完第 1 句后停顿，应提示第 2 句",
+        "id": "en_speech:stall_after_cue",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "threshold_precision",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "阈值前 0.2s 不应触发，越过阈值后应立即触发",
+        "id": "en_speech:threshold_precision",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "repeat_limit",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "repeat_limit=1：同一轮停顿内提示一次后不应再次提醒",
+        "id": "en_speech:repeat_limit",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "resume_after_whisper",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "提示后讲者接上剩余内容，不应在同一场景重复触发",
+        "id": "en_speech:resume_after_whisper",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "skip_then_stall",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲完第 1 句后直接跳到第 3 句并停顿，应提示第 4 句",
+        "id": "en_speech:skip_then_stall",
+        "script_id": "en_speech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "stall_mid",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲到第 1 句约 13 字后停顿，应提示该句剩余内容",
+        "id": "mixed_tech:stall_mid",
+        "script_id": "mixed_tech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "stall_after_cue",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "讲完第 1 句后停顿，应提示第 2 句",
+        "id": "mixed_tech:stall_after_cue",
+        "script_id": "mixed_tech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "threshold_precision",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "阈值前 0.2s 不应触发，越过阈值后应立即触发",
+        "id": "mixed_tech:threshold_precision",
+        "script_id": "mixed_tech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "repeat_limit",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "repeat_limit=1：同一轮停顿内提示一次后不应再次提醒",
+        "id": "mixed_tech:repeat_limit",
+        "script_id": "mixed_tech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      },
+      {
+        "kind": "resume_after_whisper",
+        "expected_whispers": 1,
+        "observed_whispers": 1,
+        "triggered_ok": true,
+        "target_ok": true,
+        "latency_ms": 1200.0,
+        "note": "提示后讲者接上剩余内容，不应在同一场景重复触发",
+        "id": "mixed_tech:resume_after_whisper",
+        "script_id": "mixed_tech",
+        "threshold": 1.2,
+        "whisper_count": 1,
+        "session_whisper_count": 1
+      }
+    ],
+    "overall": {
+      "case_count": 24,
+      "expected_trigger_cases": 22,
+      "no_whisper_cases": 2,
+      "false_whisper_cases": 0,
+      "false_whisper_rate": 0.0,
+      "stall_trigger_recall": 1.0,
+      "target_accuracy": 1.0,
+      "extra_whisper_cases": 0,
+      "trigger_latency_ms_p50": 1200.0,
+      "trigger_latency_ms_p95": 1200.0
+    }
+  },
+  "llm_condensed": {
+    "available": true,
+    "model_default": "qwen2.5:3b",
+    "rows": [
+      {
+        "script_id": "zh_lecture",
+        "cues": 3,
+        "accepted": 3,
+        "coverage": 1.0,
+        "compression_ratio": 0.4958,
+        "model": "qwen2.5:3b",
+        "seconds": 0.82,
+        "error": ""
+      },
+      {
+        "script_id": "zh_defense",
+        "cues": 4,
+        "accepted": 3,
+        "coverage": 0.75,
+        "compression_ratio": 0.4711,
+        "model": "qwen2.5:3b",
+        "seconds": 0.95,
+        "error": ""
+      },
+      {
+        "script_id": "en_speech",
+        "cues": 4,
+        "accepted": 2,
+        "coverage": 0.5,
+        "compression_ratio": 0.5008,
+        "model": "qwen2.5:3b",
+        "seconds": 0.8,
+        "error": ""
+      },
+      {
+        "script_id": "mixed_tech",
+        "cues": 3,
+        "accepted": 0,
+        "coverage": 0.0,
+        "compression_ratio": null,
+        "model": "",
+        "seconds": 0.73,
+        "error": ""
+      }
+    ],
+    "overall": {
+      "cues": 14,
+      "accepted": 8,
+      "coverage": 0.5714,
+      "mean_compression_ratio": 0.4878,
+      "total_seconds": 3.29,
+      "seconds_per_cue": 0.235
+    }
+  }
+}

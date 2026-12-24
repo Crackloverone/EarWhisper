@@ -82,6 +82,33 @@ VOICE_PROFILES = {
         "base_speed": 1.0,
         "threads": 4,
     },
+    # Kokoro-82M：82M 参数轻量神经语音，自然度显著高于 Piper；缺模型时自动回退 Piper
+    "kokoro_xiaoxiao": {
+        "id": "kokoro_xiaoxiao",
+        "name": "小晓 · Kokoro",
+        "style": "Kokoro 清甜女声",
+        "desc": "Kokoro-82M 新一代神经音色，语调更自然有温度；模型未就绪时自动回退小雅",
+        "engine": "kokoro",
+        "subdir": "kokoro-int8-multi-lang-v1_0",
+        "model_file": "model.int8.onnx",
+        "voice_name": "zf_xiaoxiao",
+        "speaker_id": 47,
+        "base_speed": 1.0,
+        "threads": 8,
+    },
+    "kokoro_heart": {
+        "id": "kokoro_heart",
+        "name": "Heart · Kokoro",
+        "style": "Kokoro 英文自然女声",
+        "desc": "Kokoro-82M 英文旗舰音色 af_heart，适合英文与双语演讲耳语",
+        "engine": "kokoro",
+        "subdir": "kokoro-int8-multi-lang-v1_0",
+        "model_file": "model.int8.onnx",
+        "voice_name": "af_heart",
+        "speaker_id": 3,
+        "base_speed": 1.0,
+        "threads": 4,
+    },
 }
 DEFAULT_VOICE = "xiaoya"
 
@@ -200,8 +227,61 @@ class Settings:
     openai_api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
     openai_model: str = field(default_factory=lambda: os.getenv("OPENAI_MODEL", ""))
 
+    # Ollama JSON Schema 结构化约束输出（第一层格式约束；语义护栏仍由业务解析器执行）
+    llm_json_schema_enabled: bool = field(default_factory=lambda: os.getenv("EAR_LLM_JSON_SCHEMA", "1") not in ("0", "false", "False"))
+
+    # P0-1 WebRTC AEC3 回声消除 + 双讲检测（桌面端外放耳语时保持收音并支持打断）
+    aec3_enabled: bool = field(default_factory=lambda: os.getenv("EAR_AEC3_ENABLED", "1") not in ("0", "false", "False"))
+    aec3_stream_delay_ms: int = field(default_factory=lambda: _env_int("EAR_AEC3_STREAM_DELAY_MS", 0))
+    aec3_double_talk_ratio: float = field(default_factory=lambda: _env_float("EAR_AEC3_DT_RATIO", 0.38))
+    aec3_min_speech_prob: float = field(default_factory=lambda: _env_float("EAR_AEC3_MIN_SPEECH_PROB", 0.45))
+
+    # P0-2 开放词表 KWS 独立关键词检测通道（不依赖流式 ASR 转写文本的命令快通道）
+    kws_enabled: bool = field(default_factory=lambda: os.getenv("EAR_KWS_ENABLED", "1") not in ("0", "false", "False"))
+    kws_model_dir: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_KWS_MODEL_DIR",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"),
+    )))
+    kws_custom_keywords: str = field(default_factory=lambda: os.getenv("EAR_KWS_CUSTOM_KEYWORDS", ""))
+    kws_num_threads: int = field(default_factory=lambda: max(1, _env_int("EAR_KWS_THREADS", 1)))
+    kws_keywords_threshold: float = field(default_factory=lambda: _env_float("EAR_KWS_THRESHOLD", 0.25))
+    kws_keywords_score: float = field(default_factory=lambda: _env_float("EAR_KWS_SCORE", 1.0))
+    kws_num_trailing_blanks: int = field(default_factory=lambda: max(1, _env_int("EAR_KWS_TRAILING_BLANKS", 1)))
+    kws_cooldown_s: float = field(default_factory=lambda: _env_float("EAR_KWS_COOLDOWN_S", 1.6))
+    kws_require_asr_confirm_en: bool = field(default_factory=lambda: os.getenv("EAR_KWS_CONFIRM_EN", "1") not in ("0", "false", "False"))
+
+    # P1-4 声学-文本多模态卡壳融合 + SenseVoice 情绪/事件特征
+    stall_fusion_enabled: bool = field(default_factory=lambda: os.getenv("EAR_STALL_FUSION", "1") not in ("0", "false", "False"))
+    stall_fusion_model_path: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_STALL_FUSION_MODEL",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "stall_fusion_clf.joblib"),
+    )))
+    stall_fusion_threshold: float = field(default_factory=lambda: _env_float("EAR_STALL_FUSION_THRESHOLD", 0.62))
+    sensevoice_enabled: bool = field(default_factory=lambda: os.getenv("EAR_SENSEVOICE_ENABLED", "1") not in ("0", "false", "False"))
+    sensevoice_model_dir: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_SENSEVOICE_MODEL_DIR",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "sense-voice-int8"),
+    )))
+    sensevoice_num_threads: int = field(default_factory=lambda: max(1, _env_int("EAR_SENSEVOICE_THREADS", 2)))
+
+    # P2-6 Kokoro-82M TTS 与 pyannote 重叠语音检测/说话人分离
+    tts_kokoro_dir: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_TTS_KOKORO_DIR",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "kokoro-int8-multi-lang-v1_0"),
+    )))
+    overlap_guard_enabled: bool = field(default_factory=lambda: os.getenv("EAR_OVERLAP_GUARD", "1") not in ("0", "false", "False"))
+    pyannote_model_path: Path = field(default_factory=lambda: Path(os.getenv(
+        "EAR_PYANNOTE_MODEL",
+        str(Path(os.getenv("EAR_MODELS_DIR", str(ROOT_DIR / "models"))) / "pyannote-segmentation-3-0" / "model.int8.onnx"),
+    )))
+    overlap_threshold: float = field(default_factory=lambda: _env_float("EAR_OVERLAP_THRESHOLD", 0.45))
+    overlap_window_ms: int = field(default_factory=lambda: _env_int("EAR_OVERLAP_WINDOW_MS", 4000))
+    # P1-5 LoRA 领域微调模型（在 Ollama 中注册的模型名，留空=不使用；不存在时自动回退默认模型）
+    lora_model_name: str = field(default_factory=lambda: os.getenv("EAR_LORA_MODEL", ""))
+    lora_tasks_enabled: bool = field(default_factory=lambda: os.getenv("EAR_LORA_TASKS_ENABLED", "1") not in ("0", "false", "False"))
+
     # 离线识别不可用时是否允许纯文本演示（仍会加载模型）
-    version: str = "1.6.5"
+    version: str = "2.0.0"
 
 
 settings = Settings()
