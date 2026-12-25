@@ -3,9 +3,10 @@ import {
   ArrowLeft, ArrowRight, Check, Clock, FileText, FileUp, Headphones, Layers, Pencil, Save, Scissors,
   Loader2, Mic, Sparkles, Trash2, Upload, Wand2, X,
 } from 'lucide-react'
-import { Brand } from './Brand'
 import Console from './Console'
+import MyAccountScripts from './MyAccountScripts'
 import { api } from '../lib/api'
+import { useAuth } from '../lib/auth'
 import { estimateFromText, fmtDate, fmtDuration } from '../lib/format'
 
 const SCENES = ['答辩', '演讲', '致辞', '面试', '汇报', '背诵', '自定义']
@@ -140,11 +141,10 @@ function loadSavedSceneMode() {
   return 'speech'
 }
 
-export default function Studio({ sampleId, onHome }) {
+export default function Studio({ sampleId, workTool = '', onHome }) {
   const [scripts, setScripts] = useState([])
   const [samples, setSamples] = useState([])
   const [booting, setBooting] = useState(true)
-  const [view, setView] = useState('console') // 'console' | 'library'
   const [sceneMode, setSceneMode] = useState(loadSavedSceneMode)
   const [sceneScripts, setSceneScripts] = useState({ speech: null, defense: null, recite: null })
   const [revision, setRevision] = useState(0)
@@ -182,7 +182,6 @@ export default function Studio({ sampleId, onHome }) {
     if (!script) return
     const mode = ['speech', 'defense', 'recite'].includes(targetMode) ? targetMode : sceneModeRef.current
     setSceneScripts((prev) => ({ ...prev, [mode]: script }))
-    setView('console')
   }, [])
 
   const clearSceneScript = useCallback((targetMode) => {
@@ -217,13 +216,28 @@ export default function Studio({ sampleId, onHome }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sampleId])
 
-  const backToLibrary = useCallback(async () => {
-    setView('library')
-    if (sampleId) {
-      window.location.hash = '#/studio'
+  // 账号登录/切换/退出后：立即刷新稿本列表，并清理不属于新账号的 usr_ 个人稿本引用，严格隔离
+  useEffect(() => {
+    const onAuthChanged = () => {
+      refreshLibrary().then((list) => {
+        const ids = new Set((list || []).map((m) => m.id))
+        setSceneScripts((prev) => {
+          const next = { ...prev }
+          for (const k of ['speech', 'defense', 'recite']) {
+            const cur = next[k]
+            if (cur && String(cur.id || '').startsWith('usr_') && !ids.has(cur.id)) next[k] = null
+          }
+          return next
+        })
+      })
     }
-    await refreshLibrary()
-  }, [refreshLibrary, sampleId])
+    window.addEventListener('ear-auth-changed', onAuthChanged)
+    return () => window.removeEventListener('ear-auth-changed', onAuthChanged)
+  }, [refreshLibrary])
+
+  const openLibraryInStudio = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('ear-open-studio-library'))
+  }, [])
 
   const selectScriptById = useCallback(async (id, targetMode) => {
     if (!id) {
@@ -254,75 +268,101 @@ export default function Studio({ sampleId, onHome }) {
         }
         return next
       })
-      setView('console')
     }
   }, [refreshLibrary])
 
   const activeScript = sceneScripts[sceneMode] || null
 
-  if (view === 'console') {
-    return (
-      <>
-        <Console
-          script={activeScript}
-          scriptRevision={revision}
-          scripts={scripts}
-          samples={samples}
-          sceneScripts={sceneScripts}
-          onHome={onHome}
-          onBackToLibrary={backToLibrary}
-          onSelectScript={selectScriptById}
-          onClearScript={clearSceneScript}
-          onRefreshLibrary={refreshLibrary}
-          onSceneModeChange={setSceneMode}
-          onScriptSaved={handleSavedNew}
-          notify={notify}
-        />
-        {toast && (
-          <div className={`toast toast-${toast.tone}`} key={toast.id}>
-            {toast.tone === 'error' ? <X size={15} /> : <Check size={15} />}
-            <span>{toast.text}</span>
-          </div>
-        )}
-      </>
-    )
-  }
-
   return (
-    <div className="picker">
-      <header className="picker-nav">
-        <Brand onClick={onHome} />
-        <div className="picker-nav-right">
-          <span className="picker-nav-note">本地离线运行 · 不用注册</span>
-          <button type="button" className="btn btn-soft btn-sm" onClick={() => setView('console')}>
-            返回提词台 <ArrowRight size={15} />
-          </button>
-          <button type="button" className="btn btn-quiet btn-sm" onClick={onHome}>
-            <ArrowLeft size={15} /> 返回介绍
-          </button>
-        </div>
-      </header>
-
-      {booting ? (
-        <div className="picker-loading">
-          <Loader2 size={26} className="spin" />
-          <span>正在打开你的稿本…</span>
-        </div>
-      ) : (
-        <Importer
-          scripts={scripts}
-          samples={samples}
-          refreshLibrary={refreshLibrary}
-          openScript={openScript}
-          notify={notify}
-        />
-      )}
-
+    <>
+      <Console
+        script={activeScript}
+        scriptRevision={revision}
+        scripts={scripts}
+        samples={samples}
+        sceneScripts={sceneScripts}
+        onHome={onHome}
+        onBackToLibrary={openLibraryInStudio}
+        onSelectScript={selectScriptById}
+        onClearScript={clearSceneScript}
+        onRefreshLibrary={refreshLibrary}
+        onSceneModeChange={setSceneMode}
+        onScriptSaved={handleSavedNew}
+        notify={notify}
+        workTool={workTool}
+        renderLibraryView={({ close, openTool }) => (
+          <LibraryWorkspace
+            close={close}
+            openTool={openTool}
+            scripts={scripts}
+            samples={samples}
+            booting={booting}
+            refreshLibrary={refreshLibrary}
+            openScript={openScript}
+            notify={notify}
+          />
+        )}
+      />
       {toast && (
         <div className={`toast toast-${toast.tone}`} key={toast.id}>
           {toast.tone === 'error' ? <X size={15} /> : <Check size={15} />}
           <span>{toast.text}</span>
         </div>
+      )}
+    </>
+  )
+}
+
+// 演讲台内嵌稿本库工作区（不脱离演讲台顶栏，可通过顶栏两组胶囊随时切换）
+function LibraryWorkspace({ close, openTool, scripts, samples, booting, refreshLibrary, openScript, notify }) {
+  const { user } = useAuth()
+  const [tab, setTab] = useState(() => {
+    try {
+      const hint = sessionStorage.getItem('ear_library_tab_hint') || ''
+      sessionStorage.removeItem('ear_library_tab_hint')
+      return hint === 'account' ? 'account' : 'local'
+    } catch (e) { return 'local' }
+  })
+
+  useEffect(() => {
+    const onOpenAccountTab = (e) => {
+      if (e.detail === 'account') setTab('account')
+      else setTab('local')
+    }
+    window.addEventListener('ear-open-library-tab', onOpenAccountTab)
+    return () => window.removeEventListener('ear-open-library-tab', onOpenAccountTab)
+  }, [])
+
+  return (
+    <div className="embedded-library-host">
+      <div className="lib-subbar">
+        <div className="lib-subtabs" role="tablist">
+          <button type="button" className={tab === 'local' ? 'is-on' : ''} onClick={() => setTab('local')}>本机稿本与导入</button>
+          <button type="button" className={tab === 'account' ? 'is-on' : ''} onClick={() => setTab('account')}>
+            我的个人稿本库 {user ? <span className="lib-user-pill">{user.username}</span> : <span className="lib-user-pill is-guest">登录可用</span>}
+          </button>
+        </div>
+        <button type="button" className="v2-btn v2-btn-sm v2-btn-outline" onClick={close}>返回提词台</button>
+      </div>
+      {tab === 'local' ? (
+        booting ? (
+          <div className="picker-loading"><Loader2 size={26} className="spin" /><span>正在打开稿本…</span></div>
+        ) : (
+          <Importer
+            scripts={scripts}
+            samples={samples}
+            refreshLibrary={refreshLibrary}
+            openScript={(s, mode) => { openScript(s, mode); close() }}
+            notify={notify}
+          />
+        )
+      ) : (
+        <MyAccountScripts
+          localScripts={scripts}
+          onRefreshShared={refreshLibrary}
+          notify={notify}
+          onUseScript={(s) => { openScript(s); close() }}
+        />
       )}
     </div>
   )

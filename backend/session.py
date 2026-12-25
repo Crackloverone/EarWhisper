@@ -606,6 +606,7 @@ class CoachSession:
         speaker: Optional[SpeakerVerifier] = None,
     ):
         self.id = uuid.uuid4().hex[:12]
+        self.user_id = ""  # 当前会话绑定的登录用户 id（由 start 消息携带的有效 token 解析，匿名则为空）
         self.script = script
         self.script_language = detect_script_language(getattr(script, "raw_text", "") or getattr(script, "norm", ""))
         # 英文/中英双语稿自动走双语流式模型；纯中文稿继续走轻量中文 Zipformer
@@ -1177,7 +1178,7 @@ class CoachSession:
                 ("self_test" if self._self_test_active() else scene),
                 str(self.config.get("llm_mode") or "script"),
                 wall_now,
-                len(self.script.cues), slot_total,
+                len(self.script.cues), slot_total, user_id=str(getattr(self, "user_id", "") or ""),
             )
             self._training_started_for = self.started_at
             self._training_finalized_for = None
@@ -1393,36 +1394,63 @@ class CoachSession:
                 "score": score,
                 "summary": summary,
             })
-            # 句级熟练度更新（自测更新完整槽位掌握度；非自测三场景按卡壳/耳语记录句级薄弱点）
+            # 句级熟练度更新（自测更新完整槽位掌握度；演讲/答辩/背诵有效练习均按句级卡壳/耳语更新记忆债与间隔）
+            try:
+                from .training_store import FOCUS_META as _FOCUS_META
+            except Exception:
+                _FOCUS_META = {}
+            fmeta = _FOCUS_META.get(str(self.script.id or ""))
+            uid_val = str(getattr(self, "user_id", "") or "")
+            out_sid = str(self.script.id or "")
+            idx_map = None
+            if fmeta:
+                if uid_val and fmeta.get("user_id") and uid_val != str(fmeta.get("user_id")):
+                    fmeta = None
+                else:
+                    out_sid = str(fmeta.get("origin_script_id") or out_sid)
+                    idx_map = fmeta.get("idx_map") or {}
+
+            def _remap(d_in: dict) -> dict:
+                if idx_map is None:
+                    return {int(k): v for k, v in d_in.items() if 0 <= int(k) <= reached_cue}
+                out = {}
+                for k, v in d_in.items():
+                    ki = int(k)
+                    if 0 <= ki <= reached_cue and ki in idx_map:
+                        out[int(idx_map[ki])] = v
+                return out
+
             if st_active:
                 cue_previews = {i: o["outline"] for i, o in enumerate(self._st_outlines)}
                 cue_stalls = {i: int(v.get("stalls", 0)) for i, v in self._st_cue_stats.items()}
                 cue_hints = {i: int(v.get("whispers", 0)) for i, v in self._st_cue_stats.items()}
                 cue_sh = {i: len(v) for i, v in self._st_covered.items()}
                 cue_st = {i: len(self._st_outlines[i]["slots"]) for i in range(len(self._st_outlines))}
-                touched = {i: 1 for i in range(reached_cue + 1)}
+                touched = {i: 1 for i in range(max(0, reached_cue + 1))}
                 self.training_db.update_mastery_for_session(
-                    str(self.script.id or ""),
-                    {i: cue_previews.get(i, "") for i in touched},
-                    {i: cue_sh.get(i, 0) for i in touched},
-                    {i: cue_st.get(i, 0) for i in touched},
-                    {i: cue_stalls.get(i, 0) for i in touched},
-                    {i: cue_hints.get(i, 0) for i in touched},
-                    {i: 0 for i in touched},
+                    out_sid,
+                    _remap({i: cue_previews.get(i, "") for i in touched}),
+                    _remap({i: cue_sh.get(i, 0) for i in touched}),
+                    _remap({i: cue_st.get(i, 0) for i in touched}),
+                    _remap({i: cue_stalls.get(i, 0) for i in touched}),
+                    _remap({i: cue_hints.get(i, 0) for i in touched}),
+                    {int(k): 0 for k in _remap({i: 0 for i in touched}).keys()},
+                    user_id=uid_val,
                 )
-            elif whisper_cnt > 0 or int(self._st_self_recoveries or 0) > 0:
-                cue_previews = {i: str(getattr(c, "text", "") or "")[:40] for i, c in enumerate(self.script.cues[: reached_cue + 1])}
+            elif reached_cue >= 0 and float(dur or 0.0) >= 5.0:
+                cue_previews = {i: str(getattr(c, "text", "") or "")[:80] for i, c in enumerate(self.script.cues[: reached_cue + 1])}
                 cue_stalls = {i: int(v.get("stalls", 0)) for i, v in self._st_cue_stats.items()}
                 cue_hints = {i: int(v.get("whispers", 0)) for i, v in self._st_cue_stats.items()}
                 touched = {i: 1 for i in range(reached_cue + 1)}
                 self.training_db.update_mastery_for_session(
-                    str(self.script.id or ""),
-                    cue_previews,
-                    {i: 0 for i in touched},
-                    {i: 0 for i in touched},
-                    {i: cue_stalls.get(i, 0) for i in touched},
-                    {i: cue_hints.get(i, 0) for i in touched},
-                    {i: 0 for i in touched},
+                    out_sid,
+                    _remap(cue_previews),
+                    _remap({i: 0 for i in touched}),
+                    _remap({i: 0 for i in touched}),
+                    _remap({i: cue_stalls.get(i, 0) for i in touched}),
+                    _remap({i: cue_hints.get(i, 0) for i in touched}),
+                    {int(k): 0 for k in _remap({i: 0 for i in touched}).keys()},
+                    user_id=uid_val,
                 )
             self._training_finalized_for = start_at
         except Exception as exc:

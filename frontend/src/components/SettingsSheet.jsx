@@ -10,11 +10,11 @@ import { cx } from '../lib/format'
 import { whisperPlayer } from '../lib/player'
 
 const VOICES = [
-  { id: 'xiaoya', name: '小雅', style: '清柔女声', desc: '快速神经语音，自然清晰，卡顿时几乎立刻开口' },
-  { id: 'xiaoyu', name: '小语', style: '自然女声', desc: 'MeloTTS 神经语音，语气更细腻；配合滑动前瞻预合成也能秒级开口' },
-  { id: 'en_lessac', name: 'Lessac', style: '英文自然女声', desc: 'English Piper 神经语音，朗读英文地道自然；双语稿英文句会自动切换' },
-  { id: 'kokoro_xiaoxiao', name: 'Kokoro 晓晓', style: '温暖自然女声', desc: 'Kokoro-82M 高自然度音色；CPU 合成较慢，由前瞻预合成与缓存隐藏延迟' },
-  { id: 'kokoro_heart', name: 'Kokoro Heart', style: '亲和女声', desc: 'Kokoro af_heart 自然音色，适合轻松脱稿演讲与搭档式提醒' },
+  { id: 'xiaoya', name: '小雅', style: '清柔女声', desc: '轻快清晰，开口快' },
+  { id: 'xiaoyu', name: '小语', style: '自然女声', desc: '语气细腻自然' },
+  { id: 'en_lessac', name: 'Lessac', style: '英文自然女声', desc: '地道英文，双语自动切换' },
+  { id: 'kokoro_xiaoxiao', name: 'Kokoro 晓晓', style: '温暖自然女声', desc: '高自然度，预合成加速' },
+  { id: 'kokoro_heart', name: 'Kokoro Heart', style: '亲和女声', desc: '温暖亲和，适合搭档提醒' },
 ]
 
 const SPEEDS = [
@@ -30,14 +30,14 @@ const PANS = [
 ]
 
 const BRAIN_PERSONAS = [
-  { id: 'warm', label: '温暖搭档', desc: '像懂你脾气的同桌：刚卡住时递一个画面钩子（比如“想想国难当头时…”），让你自己想起原句，而不是替你念字。' },
-  { id: 'coach', label: '导演点拨', desc: '像舞台导演：不念台词，只点逻辑走向（比如“顺着风雨，讲到有人扛起国家”），干脆利落，把表达留给你。' },
-  { id: 'eloquent', label: '金句灵感', desc: '像文案搭档：给你一句更顺口、更有感染力的说法引子，接住就能往下讲。' },
+  { id: 'warm', label: '温暖搭档', desc: '递画面钩子点你回忆，不替你念字。' },
+  { id: 'coach', label: '导演点拨', desc: '只点逻辑走向，表达留给你。' },
+  { id: 'eloquent', label: '金句灵感', desc: '给更顺口的说法引子。' },
 ]
 
 const HINT_MODE_LIST = [
-  { id: 'resume_stop', label: '随讲停止', short: '随讲停止', desc: '随讲停止：重新开口后立刻停止当前提示（当前方案）', slider: null },
-  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '固定提示字数：你已经重新开口，也会把这一小段读完', slider: true, sliderTitle: '固定提示字数', sliderHint: '每次提示从卡住的位置起，按原稿顺序念满设定字数；中文按字、英文按词。字数可拖动滑块或直接输入（1–60）。即使你重新开口，也会先把这一段读完再停。' },
+  { id: 'resume_stop', label: '随讲停止', short: '随讲停止', desc: '重新开口立刻停播提示', slider: null },
+  { id: 'fixed', label: '固定字数', short: '固定字数', desc: '每次念满设定字数再停', slider: true, sliderTitle: '固定提示字数', sliderHint: '中文按字、英文按词（1–60），重新开口也念完这段。' },
 ]
 const HINT_MODE_IDS = HINT_MODE_LIST.map((m) => m.id)
 
@@ -285,12 +285,12 @@ export default function SettingsSheet({
   const speakerStatusText = !speakerAvailable
     ? (speakerModel.error || '声纹模型未就绪')
     : !config.speaker_enabled
-      ? '已关闭：所有人的声音都会进入识别'
+      ? '已关闭：所有人的声音都会识别'
       : speakerProfile.has_profile
-        ? `已预录本人声纹（${speakerProfile.duration_seconds || 3}s），开场直接锁定，防主持人误录`
+        ? `已预录声纹（${speakerProfile.duration_seconds || 3}s），开场直接锁定`
         : speakerState && speakerState.enrolled
           ? '本场已自动锁定你的声纹'
-          : '未预录：已开启防开场误录，等你读到稿件正文后才会锁定声纹'
+          : '未预录：读到正文后自动锁定声纹'
 
   return (
     <div className="sheet-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}>
@@ -312,8 +312,8 @@ export default function SettingsSheet({
                 <b>{proMode ? '专业调参模式' : '简洁模式（推荐普通同学）'}</b>
                 <span>
                   {proMode
-                    ? '已展开全部底层算法参数：KWS、声学融合、Schema、声纹阈值、重叠保护等均可调'
-                    : '只保留场景、提醒节奏、音色与提词大脑。KWS / AEC3 / 声纹阈值 / 声学开关已自动收好'}
+                    ? '已展开全部算法参数（KWS、声纹、融合判定等）'
+                    : '只留常用项，底层算法已用推荐配置并收进专业调参'}
                 </span>
               </div>
               <div className="ss-mode-pills" role="group" aria-label="设置显示模式">
@@ -338,7 +338,6 @@ export default function SettingsSheet({
               <span>使用场景</span>
               <b>{sceneMode === 'defense' ? '答辩模式' : sceneMode === 'recite' ? '背诵助记' : '演讲提词'}</b>
             </div>
-            <p className="sheet-hint">演讲提词适合看稿讲、卡顿补下一句；背诵助记会收起稿件，可按被动卡顿或主动语音方式递进提醒；答辩模式一键全程录音，结束后自动离线转写、声纹区分学生与评委，并结合答辩稿生成纠错后的结构化答辩纪要。</p>
             <div className="scene-mode-grid">
               <button
                 type="button"
@@ -354,7 +353,7 @@ export default function SettingsSheet({
                 onClick={() => changeSceneMode('defense')}
               >
                 <b>答辩模式</b>
-                <span>全程录音、离线转写、声纹区分、智能纪要</span>
+                <span>录音转写、声纹区分、智能纪要</span>
               </button>
               <button
                 type="button"
@@ -369,8 +368,8 @@ export default function SettingsSheet({
               <>
                 <div className="sheet-row">
                   <div>
-                    <b>脱稿自测模式（演讲耳返教练）</b>
-                    <span>{config.self_test ? '已开启：隐藏原句只给论点大纲，三信号识别卡壳并逐级提示，训练档案写入本地 training.db' : '关闭：常规跟读提词。开启后训练戴耳返自测，正式上场凭真本事脱稿'}</span>
+                    <b>脱稿自测模式</b>
+                    <span>遮稿看大纲，三信号判卡壳逐级提示</span>
                   </div>
                   <div className="seg-control">
                     <button type="button" className={cx(!config.self_test && 'is-on')} onClick={() => updateConfig({ self_test: false })}>关闭</button>
@@ -380,7 +379,7 @@ export default function SettingsSheet({
                 {config.self_test ? (
                   <>
                     <div className="sheet-row">
-                      <div><b>自测卡壳触发阈值</b><span>三信号（静音 / 水词填充 / 绕圈重复）达到该时长后给提示（水词与绕圈不受静音条件限制）</span></div>
+                      <div><b>自测卡壳阈值</b><span>静音、水词或重复达此时长即提示</span></div>
                       <div className="seg-control">
                         {[1.2, 1.6, 2.2, 3.0].map((v) => (
                           <button key={v} type="button" className={cx(Math.abs(Number(config.self_test_stall_threshold || 1.6) - v) < 0.01 && 'is-on')} onClick={() => updateConfig({ self_test_stall_threshold: v })}>{v}s</button>
@@ -388,21 +387,21 @@ export default function SettingsSheet({
                       </div>
                     </div>
                     <div className="sheet-row">
-                      <div><b>防依赖提示阶梯</b><span>先思路大纲 → 关键词槽位 → 短桥接 → 半句骨架 → 原句兜底，配合策略自学习</span></div>
+                      <div><b>防依赖提示阶梯</b><span>大纲 → 关键词 → 短句逐级给</span></div>
                       <div className="seg-control">
                         <button type="button" className={cx(config.self_test_ladder !== false && 'is-on')} onClick={() => updateConfig({ self_test_ladder: true })}>开启</button>
                         <button type="button" className={cx(config.self_test_ladder === false && 'is-on')} onClick={() => updateConfig({ self_test_ladder: false })}>关闭</button>
                       </div>
                     </div>
                     <div className="sheet-row">
-                      <div><b>老师/非讲者说话自动闭耳语</b><span>声纹判定非本人时立即停耳语、不推进稿本，并把提问离线转写进问答资产</span></div>
+                      <div><b>旁人说话自动闭耳语</b><span>非本人发声即停播，并记录提问</span></div>
                       <div className="seg-control">
                         <button type="button" className={cx(config.self_test_teacher_close !== false && 'is-on')} onClick={() => updateConfig({ self_test_teacher_close: true })}>开启</button>
                         <button type="button" className={cx(config.self_test_teacher_close === false && 'is-on')} onClick={() => updateConfig({ self_test_teacher_close: false })}>关闭</button>
                       </div>
                     </div>
                     <div className="sheet-row">
-                      <div><b>提示策略自学习</b><span>根据历史接回成功率自动偏好更有效的提示方式（ε-greedy 少量探索）</span></div>
+                      <div><b>提示策略自学习</b><span>自动偏好更有效的提示方式</span></div>
                       <div className="seg-control">
                         <button type="button" className={cx(config.self_test_auto_policy !== false && 'is-on')} onClick={() => updateConfig({ self_test_auto_policy: true })}>开启</button>
                         <button type="button" className={cx(config.self_test_auto_policy === false && 'is-on')} onClick={() => updateConfig({ self_test_auto_policy: false })}>关闭</button>
@@ -411,21 +410,21 @@ export default function SettingsSheet({
                   </>
                 ) : null}
                 <div className="sheet-row">
-                  <div><b>本人开口插话即停（barge-in）</b><span>耳语播报中你直接接话时立即停播并继续录入对齐，同时自动防耳语回声自打断</span></div>
+                  <div><b>本人开口插话即停</b><span>你一接话就停耳语，继续跟稿</span></div>
                   <div className="seg-control">
                     <button type="button" className={cx(config.barge_in_enabled !== false && 'is-on')} onClick={() => updateConfig({ barge_in_enabled: true })}>开启</button>
                     <button type="button" className={cx(config.barge_in_enabled === false && 'is-on')} onClick={() => updateConfig({ barge_in_enabled: false })}>关闭</button>
                   </div>
                 </div>
                 <div className="sheet-row">
-                  <div><b>局部滑动解码热词</b><span>只向 ASR 解码注入当前句附近术语与人工纠错词，减少远处无关热词干扰</span></div>
+                  <div><b>局部解码热词</b><span>只偏置当前句附近术语</span></div>
                   <div className="seg-control">
                     <button type="button" className={cx(!!config.local_hotwords && 'is-on')} onClick={() => updateConfig({ local_hotwords: true })}>开启</button>
                     <button type="button" className={cx(!config.local_hotwords && 'is-on')} onClick={() => updateConfig({ local_hotwords: false })}>关闭</button>
                   </div>
                 </div>
                 <div className="sheet-row">
-                  <div><b>对齐防误跳二次确认</b><span>跨句跳段须新语音证据二次确认并输出候选置信差，降低相似句误跳</span></div>
+                  <div><b>防误跳二次确认</b><span>跨句跳段须二次确认</span></div>
                   <div className="seg-control">
                     <button type="button" className={cx(!!config.align_strict_jump && 'is-on')} onClick={() => updateConfig({ align_strict_jump: true })}>开启</button>
                     <button type="button" className={cx(!config.align_strict_jump && 'is-on')} onClick={() => updateConfig({ align_strict_jump: false })}>关闭</button>
@@ -440,8 +439,8 @@ export default function SettingsSheet({
                     <b>背诵提醒方式</b>
                     <span>
                       {reciteActiveReminder
-                        ? '主动提醒：停顿时不自动出声，只有说「小爱同学，提醒」才提示接下来未背诵的部分'
-                        : '被动提醒：停顿超过阈值自动递进提示，也可说「小爱同学，提醒」'}
+                        ? '停顿不自动出声，说「小爱同学，提醒」才提示'
+                        : '超时自动递进提示，也可语音喊提醒'}
                     </span>
                   </div>
                   <div className="seg-control">
@@ -466,8 +465,8 @@ export default function SettingsSheet({
                     <b>提示策略</b>
                     <span>
                       {reciteStrategy === 'coach'
-                        ? '记忆教练：先留思考时间逼大脑回忆，卡壳再按「语义线索 → 首字引子 → 完整句」逐级给，不直接报答案'
-                        : '经典直提：按固定字数给字词引子（首字引子 → 补充更多 → 完整句）'}
+                        ? '先逼自己回忆，再按线索 → 首字 → 全句逐级给'
+                        : '按固定字数给字词引子'}
                     </span>
                   </div>
                   <div className="seg-control">
@@ -494,8 +493,8 @@ export default function SettingsSheet({
                         <b>评测标准</b>
                         <span>
                           {reciteEvalMode === 'strict'
-                            ? '严格逐字：按原句字句吻合度评分，适合古诗词、法条、定义原文'
-                            : '语义得分点：允许换说法，按关键意思要点是否讲到评分，适合思政与专业课'}
+                            ? '按字句吻合度评分，适合原文'
+                            : '按意思要点给分，允许换说法'}
                         </span>
                       </div>
                       <div className="seg-control">
@@ -518,7 +517,7 @@ export default function SettingsSheet({
                     <div className="sheet-row">
                       <div>
                         <b>结束后大模型综合评分</b>
-                        <span>整篇背诵结束后，由本地 Qwen 阅读你实际说出的整篇转写，给出总分、四维小分、总评与优先重背清单</span>
+                        <span>背完由 Qwen 给总分与重背建议</span>
                       </div>
                       <Switch
                         checked={config.recite_llm_score !== false}
@@ -530,7 +529,7 @@ export default function SettingsSheet({
                 <div className="sheet-row">
                   <div>
                     <b>背诵时遮住稿件</b>
-                    <span>提词台与左侧稿本会模糊遮住，按记忆往下背；需要看稿可随时点「显示稿件」</span>
+                    <span>模糊遮稿，可随时点「显示稿件」</span>
                   </div>
                   <Switch checked={uiPrefs.reciteVeil !== false} onChange={(v) => updateUiPrefs({ reciteVeil: v })} />
                 </div>
@@ -540,7 +539,7 @@ export default function SettingsSheet({
             <div className="sheet-row" style={{ marginTop: 14 }}>
               <div>
                 <b>首次开讲倒计时</b>
-                <span>点击开始后先显示并语音播报倒计时，再自动开启麦克风；每次重新开讲都会生效，0 秒为立即开始（倒计时中可按 Esc 取消）</span>
+                <span>开讲前语音倒计时，Esc 可取消</span>
               </div>
               <b>{startCountdown} 秒</b>
             </div>
@@ -555,9 +554,9 @@ export default function SettingsSheet({
               aria-label="首次开讲倒计时"
             />
             <div className="range-ticks">
-              <span>0 秒 立即开始</span>
-              <span>3 秒 推荐</span>
-              <span>10 秒 从容准备</span>
+              <span>0s 立即</span>
+              <span>3s 推荐</span>
+              <span>10s</span>
             </div>
           </section>
 
@@ -573,10 +572,10 @@ export default function SettingsSheet({
             </div>
             <p className="sheet-hint">
               {reciteActiveReminder
-                ? '主动提醒已开启：停顿时不会自动出声；只有说「小爱同学，提醒」才会提示接下来未背诵的部分。阈值在切回被动提醒后生效。'
+                ? '停顿不自动出声，说「小爱同学，提醒」才提示。'
                 : reciteCoachActive
-                  ? '停顿时先留出这段思考时间让你主动回忆（说「嗯 / 那个 / 怎么说」等犹豫词还会自动延长保护），仍接不上再按提示策略递进耳语。'
-                  : '连续这么久没有匹配到新词，才判定为卡壳。讲者故意停顿可以点头停一下，不会被打扰。'}
+                  ? '停顿先留思考时间，说犹豫词自动延长保护。'
+                  : '无匹配新词持续该时长才判卡壳，故意停顿不打扰。'}
             </p>
             <input
               type="range"
@@ -609,7 +608,7 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>提示模式{sceneMode === 'recite' ? '（仅演讲提词）' : ''}</b>
-                <span>{sceneMode === 'recite' ? '背诵模式使用专属递进提示，这里的选择会在切回演讲时生效' : hintModeMeta.desc}</span>
+                <span>{sceneMode === 'recite' ? '切回演讲模式时生效' : hintModeMeta.desc}</span>
               </div>
             </div>
             <div className={cx('hint-mode-grid', sceneMode === 'recite' && 'is-dimmed')}>
@@ -671,17 +670,17 @@ export default function SettingsSheet({
                 <span>
                   {reciteCoachActive
                     ? (Number(config.repeat_limit) <= 1
-                      ? '记忆教练：思考保护后首次卡壳直接给首字引子'
+                      ? '首次卡壳给首字'
                       : Number(config.repeat_limit) === 2
-                        ? '记忆教练：第 1 次给语义线索，第 2 次给完整句兜底'
-                        : '记忆教练：语义线索（意思提示不露原词）→ 首字引子 → 完整句（推荐）')
+                        ? '线索 → 完整句'
+                        : '线索 → 首字 → 全句（推荐）')
                     : sceneMode === 'recite'
                       ? (Number(config.repeat_limit) <= 1
-                        ? '背诵：直接提示完整句'
+                        ? '直接给完整句'
                         : Number(config.repeat_limit) === 2
-                          ? '背诵：第 1 次给首字引子，第 2 次补完整句'
-                          : '背诵：首字引子 → 补充更多 → 完整句')
-                      : '超过次数后，等你自己接上或说「跳过」'}
+                          ? '首字 → 完整句'
+                          : '首字 → 补充 → 全句')
+                      : '超过后等你自己接上'}
                 </span>
               </div>
               <div className="seg-control">
@@ -701,14 +700,14 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>允许耳语提示</b>
-                <span>关掉后只跟踪讲述、不出声，适合先彩排走位</span>
+                <span>只跟踪不出声</span>
               </div>
               <Switch checked={!!config.whisper_enabled} onChange={(v) => updateConfig({ whisper_enabled: v })} />
             </div>
             <div className="sheet-row">
               <div>
                 <b>自动播放耳语</b>
-                <span>关掉后只在右侧显示提示文字，点重播才出声</span>
+                <span>只出文字，手动重播</span>
               </div>
               <Switch checked={!!uiPrefs.autoWhisper} onChange={(v) => updateUiPrefs({ autoWhisper: v })} />
             </div>
@@ -719,15 +718,13 @@ export default function SettingsSheet({
             <div className="sheet-section-title">
               <Gauge size={15} />
               <span>声学与大模型底层增强</span>
-              <b>v2.0.0</b>
+              <b>v2.1.0</b>
             </div>
-            <p className="sheet-hint">
-              WebRTC AEC3（桌面端）消除外放回声并支持双讲插话；KWS 独立声学通道不依赖 ASR 文本即可命中口令；重叠保护在老师/多人同讲时自动闭耳语；情绪与融合特征只作参考，不做硬触发。
-            </p>
+            <p className="sheet-hint">底层算法增强，默认已按最优配置开启。</p>
             <div className="sheet-row">
               <div>
                 <b>KWS 独立关键词快通道</b>
-                <span>旁路 ASR 直检「我的演讲到此结束」「小爱同学」，边播报边识别也不漏触发</span>
+                <span>不依赖转写直检口令，边播边识别</span>
               </div>
               <Switch checked={config.kws_enabled !== false} onChange={(v) => updateConfig({ kws_enabled: v })} />
             </div>
@@ -735,7 +732,7 @@ export default function SettingsSheet({
               <input
                 type="text"
                 value={kwsDraft}
-                placeholder="自定义口令（建议4字以上，逗号分隔）：重来一次,跳过这句"
+                placeholder="自定义口令，如：重来一次,跳过这句"
                 onChange={(e) => setKwsDraft(e.target.value)}
                 onBlur={() => updateConfig({ kws_custom_keywords: kwsDraft.trim() })}
                 onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
@@ -743,35 +740,29 @@ export default function SettingsSheet({
                 aria-label="自定义KWS关键词"
               />
               <small style={{ display: 'block', marginTop: 4, color: 'rgba(0,0,0,.52)' }}>
-                2 字极短词在开放词表 KWS 中检出率偏低，建议 4 字及以上；失焦或回车保存
+                建议 4 字以上，逗号分隔，回车保存
               </small>
             </div>
             <div className="sheet-row">
               <div>
                 <b>声学-文本融合卡壳判定</b>
-                <span>融合语气迟疑、停顿比与容错水词分析，降低把「那个/就是」误判为正常讲述的概率</span>
+                <span>结合语气迟疑与水词降低误判</span>
               </div>
               <Switch checked={config.stall_fusion_enabled !== false} onChange={(v) => updateConfig({ stall_fusion_enabled: v })} />
             </div>
             <div className="sheet-row">
               <div>
-                <b>重叠语音保护（师生同讲闭耳语）</b>
-                <span>pyannote 检测两人同时说话立即闭耳语并优先收录老师提问</span>
+                <b>重叠语音保护</b>
+                <span>师生同讲时立即闭耳语</span>
               </div>
               <Switch checked={config.overlap_guard_enabled !== false} onChange={(v) => updateConfig({ overlap_guard_enabled: v })} />
             </div>
             <div className="sheet-row">
               <div>
                 <b>SenseVoice 情绪与事件参考</b>
-                <span>离线声学识别语气情绪与语速软参考，在脱稿自测舞台显示（粗粒度参考不作硬触发）</span>
+                <span>识别语气情绪，仅作展示参考</span>
               </div>
               <Switch checked={config.sensevoice_enabled !== false} onChange={(v) => updateConfig({ sensevoice_enabled: v })} />
-            </div>
-            <div className="sheet-row">
-              <div>
-                <b>大模型输出与回声</b>
-                <span>精炼关键词 / 搭档卡 / 复盘建议 / 整篇评分已启用 Ollama JSON Schema 约束解码 + 语义护栏双层校验；桌面端回声模式默认 WebRTC AEC3（设置「回声消除」中可切回 NLMS）</span>
-              </div>
             </div>
           </section>
           )}
@@ -815,7 +806,7 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>语速</b>
-                <span>耳语版通常比正常语速略慢一点更清楚</span>
+                <span>略慢更清楚</span>
               </div>
               <div className="seg-control">
                 {SPEEDS.map((s) => (
@@ -850,8 +841,8 @@ export default function SettingsSheet({
 
             <div className="sheet-row">
               <div>
-                <b>声道分配（单耳耳返）</b>
-                <span>戴双耳时可只让一只耳听提词，另一只耳听现场</span>
+                <b>声道分配</b>
+                <span>可只让单耳听提词</span>
               </div>
               <div className="seg-control">
                 {PANS.map((p) => (
@@ -882,8 +873,8 @@ export default function SettingsSheet({
               </div>
               <p className="sheet-hint" style={{ margin: '0 0 8px' }}>
                 {devices.hasLabels
-                  ? `已检测到 ${devices.inputs.length} 个本地麦克风；切换后即时生效（正在收音时自动无缝热切换），普通演讲、背诵和答辩模式共用此选择。`
-                  : '浏览器首次需点击右上角「授权读取本地麦克风」后才能列出本机全部麦克风名称并自由指定。'}
+                  ? `已检测到 ${devices.inputs.length} 个麦克风，切换即时生效`
+                  : '点右上角授权后，可指定麦克风与耳机'}
               </p>
               <label className="sheet-select-field">
                 <span><Mic size={12} /> 收音麦克风</span>
@@ -943,7 +934,7 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>只听讲者本人（过滤旁人/评委）</b>
-                <span>非讲者声音不会推进进度，避免插话误触发</span>
+                <span>旁人插话不推进进度</span>
               </div>
               <Switch
                 checked={!!config.speaker_enabled && speakerAvailable}
@@ -978,13 +969,13 @@ export default function SettingsSheet({
 
                 <div className="speaker-enroll-card">
                   <div className="speaker-enroll-copy">
-                    <b>上台前预录 3 秒本人声纹（防开场误录主持人）</b>
+                    <b>上台前预录 3 秒声纹</b>
                     <span>
                       {enrolling
-                        ? '请对着耳机正常朗读：「各位老师好，下面开始我的汇报……」'
+                        ? '正常朗读「各位老师好，下面开始我的汇报…」'
                         : (speakerProfile.has_profile
-                          ? '已保存在本机 data/speaker_profile.json，开场即刻生效'
-                          : '不预录也能用：系统会等你读到稿件正文后再自动锁定本人声纹')}
+                          ? '已保存在本机，开场即刻生效'
+                          : '不预录则开场自动锁定本人声纹')}
                     </span>
                   </div>
                   {enrolling ? (
@@ -1059,7 +1050,6 @@ export default function SettingsSheet({
                 刷新状态
               </button>
             </div>
-            <p className="sheet-hint">选「灵魂搭档」后，核心提词不再照念原稿：大模型提前把每句加工成画面线索、思路引子、口语接话和救场圆场句并预合成语音；卡顿时像真人搭档一样根据你卡了几次、讲到哪了在耳边递话。「智能提句 / 精炼关键词 / 原句直提」保留原逻辑。</p>
 
             <div className="brain-list">
               <button
@@ -1069,11 +1059,11 @@ export default function SettingsSheet({
               >
                 <span className="brain-icon"><HeartHandshake size={16} /></span>
                 <span className="brain-copy">
-                  <b>提词大脑 · 灵魂搭档（不照念原稿 · 有灵魂的提醒）</b>
+                  <b>提词大脑 · 灵魂搭档</b>
                   <small>
                     {llmReady
-                      ? '像懂你的搭档在耳边递话：忘词给画面钩子、卡壳顺思路、反复接不上帮你圆场；提前备课并预合成语音，卡顿即说零等待'
-                      : '未检测到本地大模型：先用非逐字要点搭档卡兜底，模型上线后自动升级为 Qwen 备课'}
+                      ? '提前备课预合成：忘词给画面钩子，反复卡壳帮你圆场'
+                      : '模型离线先用要点卡兜底，上线自动升级'}
                   </small>
                 </span>
                 <span className={cx('brain-dot', llmReady && 'is-ready')} />
@@ -1088,7 +1078,7 @@ export default function SettingsSheet({
                   <b>智能提句（Ollama · {ollama.model || 'qwen2.5:3b'}）</b>
                   <small>
                     {ollama.available
-                      ? (ollama.warming ? '模型正在预热中，热身后约 200ms 出声' : (llmPrewarmed ? '本地模型已就绪并预热，断网也能用' : '本地模型在线，首次调用会稍慢'))
+                      ? (ollama.warming ? '模型预热中' : (llmPrewarmed ? '已预热就绪，断网可用' : '模型在线，首句稍慢'))
                       : '未检测到 Ollama，将自动使用原句直提'}
                   </small>
                 </span>
@@ -1101,11 +1091,11 @@ export default function SettingsSheet({
               >
                 <span className="brain-icon"><Sparkles size={16} /></span>
                 <span className="brain-copy">
-                  <b>精炼关键词（LLM 提前按段落生成）</b>
+                  <b>精炼关键词</b>
                   <small>
                     {llmReady
-                      ? '开讲前把每句压成关键词，例如「山河破碎，仁人志士，义无反顾」；卡顿时直接提示，未生成时回退原句'
-                      : '未检测到可用模型，将自动回退原句直提'}
+                      ? '开讲前把每句压成短关键词，卡顿时直接提示'
+                      : '未检测到模型，自动回退原句'}
                   </small>
                 </span>
                 <span className={cx('brain-dot', llmReady && 'is-ready')} />
@@ -1119,7 +1109,7 @@ export default function SettingsSheet({
                   <span className="brain-icon"><CloudIcon /></span>
                   <span className="brain-copy">
                     <b>云端 API 模型（{llm.api.model || 'OpenAI 兼容'}）</b>
-                    <small>已在 .env 中配置，按配置的接口调用</small>
+                    <small>按 .env 接口配置调用</small>
                   </span>
                   <span className="brain-dot is-ready" />
                 </button>
@@ -1131,16 +1121,16 @@ export default function SettingsSheet({
               >
                 <span className="brain-icon"><Zap size={16} /></span>
                 <span className="brain-copy">
-                  <b>原句直提（不经过大模型）</b>
-                  <small>直接从原稿里截出紧接其后的文字，配合前瞻缓存 &lt;50ms 出声</small>
+                  <b>原句直提</b>
+                  <small>不经过大模型，直接截原稿后续文字</small>
                 </span>
               </button>
             </div>
             {config.llm_mode === 'brain' ? (
               <div className="brain-subpanel">
                 <div className="brain-sub-head">
-                  <b>搭档人设 · 决定你刚卡壳时怎么点你</b>
-                  <span>切换即时生效，不用重新备课</span>
+                  <b>搭档人设</b>
+                  <span>切换即时生效</span>
                 </div>
                 <div className="seg-control brain-persona-seg">
                   {BRAIN_PERSONAS.map((p) => (
@@ -1159,8 +1149,8 @@ export default function SettingsSheet({
                 </p>
                 <div className="sheet-row">
                   <div>
-                    <b>允许「意思到了就行」的口语接话</b>
-                    <span>第二次还没接上时，给一句意思与原稿一致、但更好说出口的表达，不死磕原文字</span>
+                    <b>允许口语化接话</b>
+                    <span>第二次接不上时给更好说的说法</span>
                   </div>
                   <Switch
                     checked={config.brain_paraphrase_ok !== false}
@@ -1170,7 +1160,7 @@ export default function SettingsSheet({
                 <div className="sheet-row">
                   <div>
                     <b>冷场救场圆场句</b>
-                    <span>同一句反复接不上或手动喊「提示一下」时，给一句自然过渡话，把冷场变成刻意的停顿强调</span>
+                    <span>反复卡壳时给一句自然过渡话</span>
                   </div>
                   <Switch
                     checked={config.brain_rescue_ok !== false}
@@ -1180,18 +1170,17 @@ export default function SettingsSheet({
                 <div className="brain-prep-status">
                   {brainStatus && Number(brainStatus.total) > 0
                     ? (brainStatus.running
-                      ? `搭档备课中：已写好 ${brainStatus.ready || 0}/${brainStatus.total} 句（${brainStatus.model || 'Qwen'}），已备好的句子即刻生效`
+                      ? `搭档备课中：${brainStatus.ready || 0}/${brainStatus.total} 句已写好，即刻生效`
                       : (Number(brainStatus.ready) > 0
-                        ? `搭档提词卡已就绪 ${brainStatus.ready}/${brainStatus.total}（${brainStatus.model || 'Qwen'}），其余句用要点提示补位` 
-                        : '搭档提词卡备课中：当前先用本地非逐字要点卡兜底，Qwen 写好后自动替换并预合成'))
-                    : '开讲后自动后台备课搭档提词卡，并把常用提示提前合成好语音'}
+                        ? `搭档卡已就绪 ${brainStatus.ready}/${brainStatus.total} 句`
+                        : '先用本地要点卡兜底，备课好自动替换'))
+                    : '开讲后自动后台备课并预合成语音'}
                 </div>
                 {sceneMode === 'recite' ? (
                   <p className="brain-boundary-hint" style={{ color: '#c2410c', fontWeight: 600 }}>
-                    当前为背诵模式：灵魂搭档已接管卡壳提醒，忘词时给画面线索与思路点拨，不再蹦「前 3 字原句」。若想用「首字引子→完整句」记忆阶梯，可切回上方其他提词方式。
+                    背诵模式下搭档给画面线索与思路点拨，不报原句前几个字。
                   </p>
                 ) : null}
-                <p className="brain-boundary-hint">搭档会判断：这句是否已讲了大半（只接后半句落点）、你是否顺着意思跳到了后面（直接顺接新位置）、卡了几次（决定轻点还是救场）。适用范围：演讲、陈述与背诵均生效（显式选中即接管核心提词）。</p>
               </div>
             ) : null}
           </section>
@@ -1202,17 +1191,17 @@ export default function SettingsSheet({
               <span>语音助手「小爱同学」</span>
               <b>唤醒词</b>
             </div>
-            <p className="sheet-hint">开口说「小爱同学 + 指令」，助手会口头回应并自动定位。不需要唤醒词的老指令（跳过 / 重来 / 停）仍然兼容。</p>
+            <p className="sheet-hint">说「小爱同学 + 指令」或直接说「跳过 / 重来 / 停」。</p>
             <div className="assistant-cmd-grid">
-              <span><b>重新开始</b>从第一句重新讲 / 背</span>
-              <span><b>从第二段开始</b>按段落序号定位</span>
-              <span><b>从「研究背景」开始</b>按内容关键词定位</span>
-              <span><b>提示一下 / 提醒</b>立刻提示接下来未背诵的部分；背诵主动模式下唯一语音触发方式</span>
-              <span><b>下一句 / 上一句</b>手动跳过或回退</span>
-              <span><b>重来这句</b>回到当前句开头</span>
-              <span><b>暂停</b>暂停监听并收起耳语</span>
+              <span><b>重新开始</b>从头讲 / 背</span>
+              <span><b>从第二段开始</b>按序号定位</span>
+              <span><b>从「研究背景」开始</b>按词定位</span>
+              <span><b>提示一下</b>立即提示下一句</span>
+              <span><b>下一句 / 上一句</b>跳转进度</span>
+              <span><b>重来这句</b>回句首</span>
+              <span><b>暂停</b>收起耳语</span>
             </div>
-            <p className="sheet-hint">用「小爱同学，暂停」暂停后麦克风保持待机监听，说「小爱同学，继续」「小爱同学，从第三段开始」或「小爱同学，提示一下」会自动恢复；手动按空格 / 点「暂停」才会真正关闭麦克风，需要用空格或按钮恢复。</p>
+            <p className="sheet-hint">语音暂停保持待机，说「继续」即恢复；空格暂停需手动恢复。</p>
           </section>
 
           <section className="sheet-section">
@@ -1223,14 +1212,14 @@ export default function SettingsSheet({
             <div className="sheet-row">
               <div>
                 <b>演示模式（不占用麦克风）</b>
-                <span>在提词台注入「讲一句 / 跳稿 / 改口 / 语音指令」，模拟真实收音。答辩彩排与投屏演示时打开</span>
+                <span>注入模拟语句，不占用麦克风</span>
               </div>
               <Switch checked={!!uiPrefs.demoMode} onChange={(v) => updateUiPrefs({ demoMode: v })} />
             </div>
             {uiPrefs.demoMode ? (
               <div className="sheet-callout">
                 <Cpu size={15} />
-                <p>演示模式下不会请求麦克风权限，音频采集不会启动；切回真实模式后重新点「开始提词」即可。</p>
+                <p>当前不启用真实麦克风，切回后重新点「开始提词」。</p>
               </div>
             ) : null}
           </section>
@@ -1287,7 +1276,7 @@ export default function SettingsSheet({
 
             <div className="cache-bar">
               <div className="cache-bar-copy">
-                <b><HardDrive size={13} /> 耳语音频缓存（LRU 自动淘汰）</b>
+                <b><HardDrive size={13} /> 耳语音频缓存</b>
                 <span>
                   {cache
                     ? `已缓存 ${cache.files} 条 · ${cache.total_mb} MB（上限 ${cache.max_files} 条 / ${cache.max_mb} MB）`

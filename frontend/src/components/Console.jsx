@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, AudioLines, BarChart3, BookOpen, Check, Cpu, Eye, EyeOff, FastForward, FileText, Hand, Headphones, Info,
-  Keyboard, Library, ListChecks, ListMusic, Loader2, MessageSquareText, Mic, MicOff,
+  ArrowLeft, AudioLines, BarChart3, BookOpen, Check, ChevronDown, Cpu, Eye, EyeOff, FastForward, FileText, Hand, Headphones, Info,
+  Keyboard, LayoutDashboard, Library, ListChecks, ListMusic, Loader2, LogOut, MessageSquareText, Mic, MicOff,
   Pause, Pencil, Play, RefreshCw, Repeat2, RotateCcw, Settings, SkipForward, Sparkles, Square,
-  Wand2, X,
+  User, Wand2, X,
 } from 'lucide-react'
 import { Brand } from './Brand'
 import SettingsSheet from './SettingsSheet'
 import ScriptEditorModal from './ScriptEditorModal'
 import SummaryModal from './SummaryModal'
 import SelfTestStage from './SelfTestStage'
-import TrainingReviewModal from './TrainingReviewModal'
 import DefenseMode from './DefenseMode'
 import TranscriptWorkbench from './TranscriptWorkbench'
+import InterviewArena from './coach/InterviewArena.jsx'
+import ClinicArena from './coach/ClinicArena.jsx'
+import ClinicCompareModal from './coach/ClinicCompareModal.jsx'
+import UserDashboard from './UserDashboard'
 import { api, wsUrl } from '../lib/api'
+import { getAuthToken, useAuth } from '../lib/auth'
 import { AudioCapture } from '../lib/audio'
 import { whisperPlayer } from '../lib/player'
 import { clamp, cx, fmtClock, fmtDuration, fmtMs, fmtSeconds, progressText } from '../lib/format'
@@ -243,10 +247,12 @@ function useWhisperPlayer() {
   return state
 }
 
+const WORK_TOOL_TABS = ['interview', 'clinic', 'library', 'dashboard']
+
 export default function Console({
   script, scriptRevision = 0, scripts = [], samples = [], sceneScripts = {},
-  onHome, onBackToLibrary, onSelectScript, onClearScript, onRefreshLibrary,
-  onSceneModeChange, notify, onScriptSaved,
+  onHome, onBackToLibrary: onBackToLibraryProp, onSelectScript, onClearScript, onRefreshLibrary,
+  onSceneModeChange, notify, onScriptSaved, workTool = '', renderLibraryView,
 }) {
   const cues = (script && script.cues) || []
   const totalCues = cues.length
@@ -270,12 +276,19 @@ export default function Console({
   const [summaryOpen, setSummaryOpen] = useState(false)
   const [reciteScoreState, setReciteScoreState] = useState({ status: 'idle', report: null, history: [], message: '' })
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [reviewOpen, setReviewOpen] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
   const [drawer, setDrawer] = useState(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [defenseWorkbenchOpen, setDefenseWorkbenchOpen] = useState(false)
   const [scriptPickerOpen, setScriptPickerOpen] = useState(false)
+  const [activeTool, setActiveTool] = useState(WORK_TOOL_TABS.includes(workTool) ? workTool : '')
+  const { user, openAuth, logout } = useAuth()
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const [interviewRetryIds, setInterviewRetryIds] = useState([])
+  const [interviewArenaKey, setInterviewArenaKey] = useState(0)
+  const [clinicCompareCtx, setClinicCompareCtx] = useState(null)
+  const [clinicCompareAfter, setClinicCompareAfter] = useState({})
+  const [clinicCompareOpen, setClinicCompareOpen] = useState(false)
   const [pickingScriptId, setPickingScriptId] = useState('')
   const [defense, setDefense] = useState(() => ({
     sid: '', phase: 'presentation', presenter: null,
@@ -303,6 +316,8 @@ export default function Console({
   const countdownVoiceRef = useRef({ gen: 0, seq: 0, cache: new Map(), current: null })
   const prevMicDeviceIdRef = useRef(uiPrefs.micDeviceId || '')
   const sceneSwitchGuardUntilRef = useRef(0)
+  const activeToolRef = useRef(activeTool)
+  useEffect(() => { activeToolRef.current = activeTool }, [activeTool])
   const sessionIdRef = useRef('')
   const roundStartedAtRef = useRef(null)
   const reciteScoreTriggerSentRef = useRef(false)
@@ -1155,7 +1170,7 @@ export default function Console({
       pausedRef.current = false
       standbyRef.current = false
       setSession((prev) => ({ ...prev, started: true, finished: false, paused: false, holding: false }))
-      sendWs({ type: 'start', config: pickServerConfig(configRef.current) })
+      sendWs({ type: 'start', token: getAuthToken(), config: pickServerConfig(configRef.current) })
       return
     }
     setRequesting(true)
@@ -1185,7 +1200,7 @@ export default function Console({
           title: `${(script && script.title) || '未命名稿件'} · 答辩`,
         })
       } else {
-        ok = sendWs({ type: 'start', config: pickServerConfig(configRef.current) })
+        ok = sendWs({ type: 'start', token: getAuthToken(), config: pickServerConfig(configRef.current) })
       }
       if (!ok) {
         stopCapture()
@@ -1630,13 +1645,107 @@ export default function Console({
     }
   }, [cancelCountdown, ensureReciteStandby, notify, onSceneModeChange, sceneScripts, script, sendWs, stopCapture, updateConfig])
 
+  // 进入「面试 / 急救」标签前：安全停掉提词收音、倒计时、待机监听与播报，防止与听写 WS 抢麦
+  const haltTeleprompterForTool = useCallback(() => {
+    if (countdownTimerRef.current) cancelCountdown(true)
+    const prevMode = normalizeSceneMode(configRef.current.scene_mode)
+    const d = defenseRef.current
+    const defenseRunning = prevMode === 'defense' && d.startAt > 0 && !d.ended
+    const sessionRunning = (startedRef.current && !finishedRef.current) || defenseRunning
+    const hadStandby = standbyRef.current
+
+    stopCapture()
+    setMicLevel(0)
+    whisperPlayer.stop()
+    if (defenseRunning) {
+      sendWs({ type: 'defense_session', action: 'end', reset: true })
+      const idleDefense = { sid: '', phase: 'presentation', presenter: null, ended: false, endedInfo: null, autoNotice: '', startAt: 0 }
+      defenseRef.current = idleDefense
+      setDefense(idleDefense)
+    } else if (sessionRunning) {
+      sendWs({ type: 'stop', reset: true })
+    } else if (hadStandby) {
+      sendWs({ type: 'standby', on: false })
+    }
+
+    sceneSwitchGuardUntilRef.current = Date.now() + 1500
+    startedRef.current = false
+    pausedRef.current = false
+    standbyRef.current = false
+    finishedRef.current = false
+    holdingRef.current = false
+    setSummaryOpen(false)
+    resetReciteScore()
+    setResumeInfo(null)
+    setSession((prev) => ({ ...buildInitialSession(script), speaker: prev.speaker, events: prev.events }))
+    setTick({ status: 'idle', stall_seconds: 0, vad: false, elapsed_seconds: 0, hold_seconds: 0, whisper_pending: false, ready_for_prompt: false, perf: {} })
+  }, [cancelCountdown, script, sendWs, stopCapture])
+
+  const openToolTab = useCallback((tool) => {
+    if (!WORK_TOOL_TABS.includes(tool)) return
+    if (activeToolRef.current !== tool) {
+      haltTeleprompterForTool()
+      setDefenseWorkbenchOpen(false)
+      setDrawer(null)
+      setScriptPickerOpen(false)
+    }
+    activeToolRef.current = tool
+    setActiveTool(tool)
+    setUserMenuOpen(false)
+    try {
+      const hash = `#/studio?tool=${tool}`
+      if (window.location.hash !== hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search + hash)
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      }
+    } catch (e) { /* ignore */ }
+  }, [haltTeleprompterForTool])
+
+  const exitToolTab = useCallback(() => {
+    activeToolRef.current = ''
+    setActiveTool('')
+    try {
+      const hash = '#/studio'
+      if (window.location.hash !== hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search + hash)
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      }
+    } catch (e) { /* ignore */ }
+  }, [])
+
+  useEffect(() => {
+    const cur = activeToolRef.current || ''
+    const target = WORK_TOOL_TABS.includes(workTool) ? workTool : ''
+    if (target === cur) return
+    if (target) openToolTab(target)
+    else exitToolTab()
+  }, [workTool, openToolTab, exitToolTab])
+
+  // 稿本库与数据看板均在演讲台内切换，不再跳转独立页面
+  const onBackToLibrary = useCallback(() => openToolTab('library'), [openToolTab])
+
+  useEffect(() => {
+    const onOpenLib = () => openToolTab('library')
+    window.addEventListener('ear-open-studio-library', onOpenLib)
+    return () => window.removeEventListener('ear-open-studio-library', onOpenLib)
+  }, [openToolTab])
+
+  useEffect(() => {
+    if (!userMenuOpen) return undefined
+    const closeMenu = (e) => {
+      if (!e.target.closest('.top-user-wrap')) setUserMenuOpen(false)
+    }
+    document.addEventListener('mousedown', closeMenu)
+    return () => document.removeEventListener('mousedown', closeMenu)
+  }, [userMenuOpen])
+
   const openScriptPicker = useCallback(() => {
     if (onRefreshLibrary) void onRefreshLibrary()
     setScriptPickerOpen(true)
   }, [onRefreshLibrary])
 
-  const handlePickScript = useCallback(async (id) => {
-    const curMode = normalizeSceneMode(configRef.current.scene_mode)
+  const handlePickScript = useCallback(async (id, targetModeOverride = '') => {
+    const curMode = normalizeSceneMode(targetModeOverride || configRef.current.scene_mode)
     if (countdownTimerRef.current) cancelCountdown(true)
     const d = defenseRef.current
     if (curMode === 'defense' && d.startAt > 0 && !d.ended) {
@@ -1659,6 +1768,7 @@ export default function Console({
         if (onClearScript) onClearScript(curMode)
         setScriptPickerOpen(false)
         notify('已清空当前场景稿件', 'info')
+        return true
       } else if (onSelectScript) {
         const loaded = await onSelectScript(id, curMode)
         if (loaded) {
@@ -1666,11 +1776,97 @@ export default function Console({
           const modeName = curMode === 'recite' ? '背诵模式' : curMode === 'defense' ? '答辩模式' : '演讲模式'
           notify(`已为${modeName}载入「${loaded.title}」`, 'ok')
         }
+        return loaded || null
       }
     } finally {
       setPickingScriptId('')
     }
   }, [cancelCountdown, notify, onClearScript, onSelectScript, sendWs, stopCapture])
+
+  // ---------- P0-1 急救压稿 → 提词台实战 → 前后对比闭环 ----------
+  const handlePracticeCompressed = useCallback(async ({ text, title, baseline, keywords }) => {
+    const payload = { title: (title || '急救精修稿').slice(0, 80), text, scene: '自定义' }
+    const created = user ? await api.createMyScript(payload) : await api.createScript(payload)
+    const newId = created?.script?.id
+    if (!newId) throw new Error('创建精修稿失败')
+    setClinicCompareCtx(null)
+    setClinicCompareOpen(false)
+    // 切换提词策略为精炼关键词（condensed），并退出工具页回到演讲提词台
+    updateConfig({ llm_mode: 'condensed' })
+    exitToolTab()
+    switchSceneMode('speech')
+    await handlePickScript(newId, 'speech')
+    setClinicCompareAfter({})
+    setClinicCompareCtx({
+      scriptId: newId,
+      scriptTitle: created.script.title || payload.title,
+      baseline: baseline || {},
+      keywords: keywords || [],
+      startedAt: Date.now(),
+    })
+    notify('已载入精修稿并切换为「精炼关键词」提词，点「开始提词」实战演练，讲完后自动生成急救前后对比单', 'ok')
+  }, [exitToolTab, handlePickScript, notify, updateConfig, user])
+
+  const fetchClinicAfter = useCallback(async () => {
+    if (!clinicCompareCtx) return null
+    const sinceMs = Number(clinicCompareCtx.startedAt || 0) - 8000
+    try {
+      const r = await api.trainingSessions({ scriptId: clinicCompareCtx.scriptId, limit: 8 })
+      const list = Array.isArray(r?.sessions) ? r.sessions : []
+      const fresh = list.find((s) => Number(s.started_at || 0) * 1000 >= sinceMs)
+      if (fresh) return fresh
+    } catch (e) { /* 走本地统计兜底 */ }
+    if (session.finished && Number(session.stats?.duration_seconds || 0) > 0) {
+      return {
+        duration_s: Number(session.stats?.duration_seconds || 0),
+        whisper_count: Number(session.stats?.whisper_count || 0),
+        stall_count: Number(session.stats?.stall_count || 0),
+        self_recoveries: Number(session.stats?.self_recoveries || 0),
+        progress_ratio: Number(session.stats?.progress_ratio ?? session.progress ?? 1) || 0,
+      }
+    }
+    return null
+  }, [clinicCompareCtx, session.finished, session.stats, session.progress])
+
+  const openClinicCompareNow = useCallback(async () => {
+    if (!clinicCompareCtx) return
+    const after = await fetchClinicAfter()
+    setClinicCompareAfter(after)
+    setClinicCompareOpen(true)
+  }, [clinicCompareCtx, fetchClinicAfter])
+
+  useEffect(() => {
+    if (!clinicCompareCtx || !session.finished || summaryOpen) return undefined
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      const after = await fetchClinicAfter()
+      if (!cancelled) {
+        setClinicCompareAfter(after)
+        setClinicCompareOpen(true)
+      }
+    }, 1500)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clinicCompareCtx, session.finished, summaryOpen])
+
+  // ---------- P0-3 薄弱句专练载入提词台（临时稿不落持久稿本库，句序自动映射回原稿） ----------
+  const handleStartFocus = useCallback(async (originScriptId, itemKeys = []) => {
+    const res = await api.trainingMasteryFocus({
+      script_id: originScriptId, item_keys: itemKeys || [], limit: 8,
+    })
+    if (!res || !res.ok || !res.script_id) {
+      notify((res && res.reason) || '这篇稿子当前没有薄弱句，先完整练一轮吧', 'info')
+      return
+    }
+    exitToolTab()
+    switchSceneMode('speech')
+    const loaded = await handlePickScript(res.script_id, 'speech')
+    if (loaded) {
+      notify(`已载入薄弱句专练（${res.count} 句），练完后自动更新原稿《${res.origin_title}》的记忆债`, 'ok')
+    } else {
+      notify('专练稿载入失败，请重试', 'error')
+    }
+  }, [exitToolTab, handlePickScript, notify])
 
   // ---------- 全局快捷键 ----------
   useEffect(() => {
@@ -1707,6 +1903,7 @@ export default function Console({
         return
       }
       if (settingsOpen || drawer) return
+      if (activeToolRef.current) return
 
       if (mod && key === 'Enter') {
         e.preventDefault()
@@ -2040,57 +2237,57 @@ export default function Console({
       <header className="console-top">
         <div className="top-left">
           <Brand size={30} onClick={onHome} />
-          <span className="top-divider" />
-          <div className="top-title">
-            <h1 title={hasScript ? script.title : '当前场景尚未选择稿件'}>
-              {hasScript ? script.title : '未选择稿件'}
-            </h1>
-            <span className="top-sub">
-              <i className="top-scene">{defenseMode ? '答辩' : reciteMode ? '背诵' : (hasScript ? script.scene : '演讲')}</i>
-              {hasScript ? (
-                <>
-                  <span>{totalCues} 句</span>
-                  <span>约 {fmtDuration(script.estimated_seconds || 0)}</span>
-                </>
-              ) : (
-                <span>各场景稿件独立</span>
-              )}
-            </span>
-          </div>
-          <button
-            type="button"
-            className={cx('top-pick-btn', !hasScript && 'is-empty')}
-            onClick={openScriptPicker}
-            title="为当前场景选择我的稿子或系统示例稿"
-          >
-            <FileText size={13} />
-            <span>{hasScript ? '换稿' : '选择稿件'}</span>
-          </button>
-          {hasScript ? (
-            <button type="button" className="icon-btn top-edit" onClick={() => setEditorOpen(true)} title="编辑当前稿件" aria-label="编辑稿件">
-              <Pencil size={15} />
-            </button>
+          {activeTool && activeTool !== 'interview' && activeTool !== 'clinic' ? (
+            <>
+              <span className="top-divider" />
+              <div className="top-title">
+                <h1>
+                  {activeTool === 'library' ? '稿本库' : '个人数据看板'}
+                </h1>
+                <span className="top-sub">
+                  <span>{activeTool === 'interview' ? '模拟面试 · 模拟答辩 · Qwen 评委追问点评' : activeTool === 'clinic' ? '超时审判 · 口水词 · AI 压稿' : activeTool === 'library' ? '演讲台内嵌稿本管理 · 随用随切' : '按账号隔离的专属练习档案'}</span>
+                </span>
+              </div>
+            </>
           ) : null}
-          <div className="top-mode-switch top-mode-tabs" role="tablist" aria-label="场景模式切换">
-            <button type="button" role="tab" aria-selected={!defenseMode && !reciteMode}
-              className={cx('top-mode-tab', !defenseMode && !reciteMode && 'is-on')}
-              onClick={() => switchSceneMode('speech')} title="演讲提词模式（快捷键 B）">
-              <AudioLines size={13} /> 演讲 <kbd className="icon-kbd">B</kbd>
-            </button>
-            <button type="button" role="tab" aria-selected={defenseMode}
-              className={cx('top-mode-tab', defenseMode && 'is-on')}
-              onClick={() => switchSceneMode('defense')} title="答辩模式：全程录音、离线转写与智能纪要（快捷键 D）">
-              <Mic size={13} /> 答辩 <kbd className="icon-kbd">D</kbd>
-            </button>
-            <button type="button" role="tab" aria-selected={reciteMode}
-              className={cx('top-mode-tab', reciteMode && 'is-on')}
-              onClick={() => switchSceneMode('recite')} title="背诵助记模式（快捷键 B）">
-              <BookOpen size={13} /> 背诵 <kbd className="icon-kbd">B</kbd>
-            </button>
+          <div className="top-mode-groups">
+            <div className="top-mode-switch top-mode-tabs" role="tablist" aria-label="提词场景切换">
+              <button type="button" role="tab" aria-selected={!activeTool && !defenseMode && !reciteMode}
+                className={cx('top-mode-tab', !activeTool && !defenseMode && !reciteMode && 'is-on')}
+                onClick={() => { exitToolTab(); switchSceneMode('speech') }} title="演讲提词模式">
+                <AudioLines size={13} /> 演讲 <kbd className="icon-kbd">B</kbd>
+              </button>
+              <button type="button" role="tab" aria-selected={!activeTool && defenseMode}
+                className={cx('top-mode-tab', !activeTool && defenseMode && 'is-on')}
+                onClick={() => { exitToolTab(); switchSceneMode('defense') }} title="答辩模式：全程录音、离线转写与智能纪要（快捷键 D）">
+                <Mic size={13} /> 答辩 <kbd className="icon-kbd">D</kbd>
+              </button>
+              <button type="button" role="tab" aria-selected={!activeTool && reciteMode}
+                className={cx('top-mode-tab', !activeTool && reciteMode && 'is-on')}
+                onClick={() => { exitToolTab(); switchSceneMode('recite') }} title="背诵助记模式（快捷键 B）">
+                <BookOpen size={13} /> 背诵 <kbd className="icon-kbd">B</kbd>
+              </button>
+            </div>
+            <div className="top-mode-switch top-mode-tabs top-mode-tools-group" role="tablist" aria-label="模拟与急救切换">
+              <button type="button" role="tab" aria-selected={activeTool === 'interview'}
+                className={cx('top-mode-tab top-mode-tool', activeTool === 'interview' && 'is-on')}
+                onClick={() => openToolTab('interview')} title="模拟：支持模拟面试与模拟答辩，Qwen 点评与针对性追问">
+                <Sparkles size={13} /> 模拟
+              </button>
+              <button type="button" role="tab" aria-selected={activeTool === 'clinic'}
+                className={cx('top-mode-tab top-mode-tool', activeTool === 'clinic' && 'is-on')}
+                onClick={() => openToolTab('clinic')} title="5 分钟汇报急救：超时审判、口水词统计与 AI 压稿">
+                <FastForward size={13} /> 急救
+              </button>
+            </div>
           </div>
         </div>
 
         <div className="top-right">
+          {activeTool ? (
+            <span className="top-status tone-ok"><i /> {activeTool === 'interview' ? '模拟训练 · 已就绪' : activeTool === 'clinic' ? '汇报急救 · 已就绪' : activeTool === 'library' ? '稿本库 · 内嵌管理' : '个人数据看板'}</span>
+          ) : (
+            <>
           <span className={cx('top-status', `tone-${defenseMode && (defense.startAt > 0 || statusMeta.tone !== 'idle') ? 'ok' : statusMeta.tone}`)}>
             <i /> {defenseMode
               ? (defense.phase === 'presentation'
@@ -2099,33 +2296,74 @@ export default function Console({
               : statusMeta.text}
           </span>
           <span className={cx('top-model', !modelChip.ok && 'is-fallback')} title="当前提词大脑">
-            <Cpu size={13} /> {modelChip.text}
+            <Cpu size={13} /> <span className="top-model-text">{modelChip.text}</span>
           </span>
           <span className="top-offline"><i /> 本地离线</span>
-          <button type="button" className="icon-btn top-mobile-btn top-mobile-cues" onClick={() => setDrawer('cues')} aria-label="打开提词稿">
-            <ListMusic size={18} />
-          </button>
-          <button type="button" className="icon-btn top-mobile-btn top-mobile-ear" onClick={() => setDrawer('ear')} aria-label="打开耳返提示">
-            <Headphones size={18} />
-          </button>
+            </>
+          )}
           <button type="button" className="icon-btn top-shortcut-btn has-kbd" onClick={() => setShortcutsOpen(true)} title="快捷键（按 ? 查看）" aria-label="快捷键">
             <Keyboard size={18} />
             <kbd className="icon-kbd">?</kbd>
-          </button>
-          <button type="button" className="btn btn-sm btn-ghost top-review-btn" onClick={() => setReviewOpen(true)} title="脱稿自测纵向进步复盘（training.db）">
-            <BarChart3 size={15} /> 自测复盘
           </button>
           <button type="button" className="icon-btn has-kbd" onClick={() => setSettingsOpen(true)} title="设置（Ctrl/⌘ + ,）" aria-label="设置">
             <Settings size={18} />
             <kbd className="icon-kbd icon-kbd-wide">Ctrl,</kbd>
           </button>
-          <button type="button" className="btn btn-sm btn-ghost top-library" onClick={onBackToLibrary} title="返回稿本库">
-            <Library size={15} /> 稿本库
+          <button type="button" className={cx('btn btn-sm btn-ghost top-dashboard-btn', activeTool === 'dashboard' && 'is-on')} onClick={() => (activeTool === 'dashboard' ? exitToolTab() : openToolTab('dashboard'))} title="个人历史数据看板（按登录账号隔离）">
+            <LayoutDashboard size={15} /> <span className="top-btn-text">数据看板</span>
           </button>
+          <button type="button" className={cx('btn btn-sm btn-ghost top-library', activeTool === 'library' && 'is-on')} onClick={() => (activeTool === 'library' ? exitToolTab() : openToolTab('library'))} title="在演讲台内切换稿本库">
+            <Library size={15} /> <span className="top-btn-text">稿本库</span>
+          </button>
+
+          {user ? (
+            <div className="top-user-wrap">
+              <button type="button" className="top-user-chip" onClick={() => setUserMenuOpen((v) => !v)} title={`当前账号：${user.username}`} aria-expanded={userMenuOpen}>
+                <span className="top-user-avatar">{String(user.username || 'U').slice(0, 1).toUpperCase()}</span>
+                <span className="top-user-name">{user.username}</span>
+                <ChevronDown size={13} className={userMenuOpen ? 'rot' : ''} />
+              </button>
+              {userMenuOpen && (
+                <div className="top-user-menu" role="menu">
+                  <div className="top-user-menu-head">已登录：{user.username}</div>
+                  <button type="button" onClick={() => { setUserMenuOpen(false); openToolTab('dashboard') }}><LayoutDashboard size={15} /> 我的数据看板</button>
+                  <button type="button" onClick={() => { setUserMenuOpen(false); try { sessionStorage.setItem('ear_library_tab_hint', 'account') } catch (e) {} openToolTab('library'); window.dispatchEvent(new CustomEvent('ear-open-library-tab', { detail: 'account' })) }}><Library size={15} /> 我的个人稿本库</button>
+                  <button type="button" className="is-danger" onClick={() => { setUserMenuOpen(false); void logout() }}><LogOut size={15} /> 退出登录</button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button type="button" className="top-user-login" onClick={() => openAuth('login')} title="登录或注册，开启个人稿本库与数据看板">
+              <User size={14} /> <span className="top-btn-text">登录 / 注册</span>
+            </button>
+          )}
         </div>
       </header>
 
-      {defensePanelOpen ? (
+      {activeTool ? (
+        <main className="console-main tool-embedded-main">
+          <div className="tool-embedded-wrap">
+            {activeTool === 'interview' ? (
+              <InterviewArena
+                key={`iv-${interviewArenaKey}`}
+                initialRetryIds={interviewRetryIds}
+                onOpenDashboard={() => openToolTab('dashboard')}
+              />
+            ) : activeTool === 'clinic' ? <ClinicArena onPracticeCompressed={handlePracticeCompressed} />
+              : activeTool === 'library' ? (renderLibraryView ? renderLibraryView({ close: exitToolTab, openTool: openToolTab }) : null)
+              : <UserDashboard
+                  onGoLibrary={() => { try { sessionStorage.setItem('ear_library_tab_hint', 'account') } catch (e) {} openToolTab('library'); window.dispatchEvent(new CustomEvent('ear-open-library-tab', { detail: 'account' })) }}
+                  onGoStudio={exitToolTab}
+                  onStartRetry={(ids) => {
+                    setInterviewRetryIds(ids || [])
+                    setInterviewArenaKey((k) => k + 1)
+                    openToolTab('interview')
+                  }}
+                  onStartFocus={handleStartFocus}
+                />}
+          </div>
+        </main>
+      ) : defensePanelOpen ? (
         <main className="console-main defense-main">
           <DefenseMode
             script={script}
@@ -2169,6 +2407,14 @@ export default function Console({
         <div className="col-left">{leftPanel}</div>
 
         <section className="col-center">
+          {clinicCompareCtx && !session.finished ? (
+            <div className="v210-clinic-practice-banner">
+              <Wand2 size={15} />
+              <span>急救精修实战：用精炼关键词提词讲一遍精修稿，讲完自动生成前后对比单</span>
+              <button type="button" onClick={openClinicCompareNow}>查看当前对比单</button>
+              <button type="button" className="is-close" onClick={() => setClinicCompareCtx(null)} aria-label="关闭提示"><X size={14} /></button>
+            </div>
+          ) : null}
           {selfTestActive ? (
             <SelfTestStage script={script} session={session} selfTest={session.self_test} />
           ) : (
@@ -2195,6 +2441,7 @@ export default function Console({
             onToggleVeil={() => updateUiPrefs({ reciteVeil: !reciteVeil })}
             onOpenDefenseWorkbench={() => setDefenseWorkbenchOpen(true)}
             onOpenScriptPicker={openScriptPicker}
+            onEditScript={() => setEditorOpen(true)}
             onBackToLibrary={onBackToLibrary}
           />
           )}
@@ -2323,7 +2570,6 @@ export default function Console({
         />
       ) : null}
 
-      {reviewOpen ? <TrainingReviewModal onClose={() => setReviewOpen(false)} scriptId={script?.id || ''} notify={notify} /> : null}
       {shortcutsOpen ? <ShortcutHelp onClose={() => setShortcutsOpen(false)} /> : null}
 
       {scriptPickerOpen ? (
@@ -2347,6 +2593,14 @@ export default function Console({
           onClose={() => setDefenseWorkbenchOpen(false)}
         />
       ) : null}
+
+      <ClinicCompareModal
+        open={clinicCompareOpen}
+        baseline={clinicCompareCtx?.baseline || {}}
+        after={clinicCompareAfter}
+        keywords={clinicCompareCtx?.keywords || []}
+        onClose={() => { setClinicCompareOpen(false); setClinicCompareCtx(null) }}
+      />
     </div>
   )
 }
@@ -2546,7 +2800,7 @@ function StageCard({
   script, session, cue, prevCue, nextCue, cueIndex, consumedNorm, totalCues,
   status, demoMode, micError, onRetryMic, onUseDemo, onStart, requesting,
   reciteMode, reciteReminderActive, defenseMode, veil, onToggleVeil, onOpenDefenseWorkbench,
-  onOpenScriptPicker, onBackToLibrary,
+  onOpenScriptPicker, onBackToLibrary, onEditScript,
 }) {
   const pct = Math.round((session.align.overall_progress || 0) * 100)
 
@@ -2560,6 +2814,9 @@ function StageCard({
             <h2 className="stage-script-title">尚未选择稿件</h2>
           </div>
           <div className="stage-head-right">
+            <button type="button" className="stage-pick-btn is-primary" onClick={onOpenScriptPicker} title="选择我的稿子或系统示例稿">
+              <FileText size={14} /> 选择稿件
+            </button>
             {defenseMode ? (
               <button
                 type="button"
@@ -2663,6 +2920,14 @@ function StageCard({
           <h2 className="stage-script-title" title={script.title}>{script.title}</h2>
         </div>
         <div className="stage-head-right">
+          <button type="button" className="stage-pick-btn" onClick={onOpenScriptPicker} title="为当前场景切换我的稿子或系统示例稿">
+            <FileText size={14} /> 选择稿件
+          </button>
+          {onEditScript ? (
+            <button type="button" className="stage-edit-btn" onClick={onEditScript} title="编辑当前稿件" aria-label="编辑当前稿件">
+              <Pencil size={13} />
+            </button>
+          ) : null}
           {reciteMode ? (
             <button
               type="button"

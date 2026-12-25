@@ -1,21 +1,19 @@
-"""v2.0 四大极简场景 API 与实时自由听写网关。
+"""演讲实训场景 API 与实时自由听写网关。
 
 通过 ``register_coach_routes(app)`` 在 ``app.py`` 的 SPA 兜底路由之前挂载：
 - 实时自由听写 WebSocket ``/ws/coach-dictate``（独立于 CoachSession，不受提词稿对齐影响）：
   - 流式 partial 实时回显；
   - 点「答完了」``end`` 或连续模式下自动静音切句时，用 Paraformer 离线模型复核高质量终稿；
   - ASR 解码与离线复核全部放到 ``asyncio.to_thread``，不阻塞主事件循环。
-- 合书考官：题库生成/模板一键导入、防剧透判分、艾宾浩斯错题本与记忆债组卷。
-- 汇报急救室：确定性成绩单分析与 Qwen 一键压稿（带规则兜底）。
-- 60 秒挑战：口才体检卡指标、锐评标签与分享文案。
-- 模拟考官面试：开场题 → 针对性 Qwen 追问与点评 → 体检报告与问答资产沉淀。
+- 模拟考官面试：开场题 → 针对性 Qwen 追问与点评 → 体检报告与问答资产沉淀（内嵌演讲台「面试」标签）。
+- 汇报急救室：确定性成绩单分析与 Qwen 一键压稿（带规则兜底，内嵌演讲台「急救」标签）。
+- 60 秒挑战：口才体检卡指标、锐评标签与分享文案（首页免传稿挑战弹窗）。
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import time
-import uuid
 from typing import Any, Optional
 
 import numpy as np
@@ -24,26 +22,10 @@ from pydantic import BaseModel, Field
 
 from . import coach_templates, exam_coach, speech_clinic
 from .coach_store import CoachStore
+from .user_store import get_user_store, user_from_request
 
 
 # ------------------------------------------------------------------ 请求模型
-class DeckRequest(BaseModel):
-    text: str = ""
-    title: str = ""
-    template_id: str = ""
-    use_llm: bool = True
-
-
-class QuizEvaluateRequest(BaseModel):
-    deck_id: str = ""
-    item_index: int = -1
-    item_id: str = ""
-    answer_text: str = ""
-    attempt: int = 1
-    hint_used: bool = False
-    give_up: bool = False
-
-
 class ClinicAnalyzeRequest(BaseModel):
     script_text: str = ""
     segments: list[dict[str, Any]] = Field(default_factory=list)
@@ -72,6 +54,8 @@ class InterviewStartRequest(BaseModel):
     material: str = ""
     persona: str = "gentle"
     total_turns: int = 5
+    mode: str = "interview"
+    qa_item_ids: list[int] = Field(default_factory=list)
 
 
 class InterviewTurnRequest(BaseModel):
@@ -83,6 +67,11 @@ class InterviewTurnRequest(BaseModel):
 
 class InterviewFinishRequest(BaseModel):
     session_id: str = ""
+
+
+class ChallengeSaveBody(BaseModel):
+    topic: str = ""
+    result: dict[str, Any] = Field(default_factory=dict)
 
 
 # ------------------------------------------------------------------ 辅助函数
@@ -113,39 +102,6 @@ def _llm_for(app: FastAPI, use_llm: bool = True) -> Any:
 
 def _count_fillers_in_text(text: str) -> int:
     return int(speech_clinic.find_fillers(text)["total"])
-
-
-def _row_to_item(d: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "index": d.get("row_index", 0),
-        "item_id": d["item_id"],
-        "deck_id": d["deck_id"],
-        "question": d["question"],
-        "points": d["points"],
-        "skeleton": d["skeleton"],
-        "ref_answer": d["ref_answer"],
-        "lang": d["lang"],
-        "mastery": d.get("mastery", 0),
-        "status": d.get("status", "new"),
-    }
-
-
-def _list_deck_rows(store: CoachStore, deck_id: str) -> list[dict[str, Any]]:
-    with store._lock:
-        rows = store._conn.execute(
-            "SELECT rowid AS _rid, * FROM coach_quiz_items WHERE deck_id = ? ORDER BY rowid ASC",
-            (deck_id,),
-        ).fetchall()
-    out = []
-    for i, r in enumerate(rows):
-        d = dict(r)
-        try:
-            d["points"] = json.loads(d.get("points_json") or "[]")
-        except Exception:
-            d["points"] = []
-        d["row_index"] = i
-        out.append(d)
-    return out
 
 
 # ------------------------------------------------------------------ 实时自由听写 WS 会话状态
@@ -418,182 +374,42 @@ def register_coach_routes(app: FastAPI) -> None:
             closed["v"] = True
             await st.close()
 
-    # ------------------------------------------------------------ 模板与题库
-    @app.get("/api/coach/templates")
-    async def coach_templates_api() -> dict[str, Any]:
-        items = coach_templates.get_templates()
-        # 列表页默认不一次返回超长 items 全文浪费带宽；详情用 template_id 在 deck 接口取
-        summary = [
-            {
-                "id": t["id"], "scene": t["scene"], "title": t["title"], "subtitle": t["subtitle"],
-                "badge": t["badge"], "accent": t["accent"], "count": t["count"],
-                "text": t.get("text", "") if t["scene"] == "clinic" else "",
-            }
-            for t in items
-        ]
-        return {"templates": summary}
-
-    @app.get("/api/coach/templates/{template_id}")
-    async def coach_template_detail(template_id: str) -> dict[str, Any]:
-        for t in coach_templates.get_templates():
-            if t["id"] == template_id:
-                return {"template": t}
-        raise HTTPException(status_code=404, detail="模板不存在")
-
-    @app.post("/api/coach/quiz/deck")
-    async def create_quiz_deck(req: DeckRequest, request: Request) -> dict[str, Any]:
-        store = _get_coach_store(request.app)
-        semantic = getattr(request.app.state, "semantic", None) if req.use_llm else None
-        if req.template_id:
-            tpl = next((t for t in coach_templates.get_templates() if t["id"] == req.template_id), None)
-            if tpl is None:
-                raise HTTPException(status_code=404, detail="内置题库模板不存在")
-            raw_items = tpl.get("items") or []
-            items = [
-                {
-                    "index": i,
-                    "question": x["question"],
-                    "ref_answer": x["ref_answer"],
-                    "points": x["points"],
-                    "skeleton": x["skeleton"],
-                    "lang": "en" if exam_coach._is_english(x["question"] + " " + x["ref_answer"]) else "zh",
-                }
-                for i, x in enumerate(raw_items)
-            ]
-            title = req.title or tpl["title"]
-            provider = "preset"
-            deck_id = f"tpl_{tpl['id']}"
-        else:
-            if len((req.text or "").strip()) < 15:
-                raise HTTPException(status_code=400, detail="请至少粘贴 15 个字以上的复习重点或题目清单")
-            deck = await exam_coach.build_quiz_deck(
-                _llm_for(request.app, req.use_llm), req.text, req.title, use_llm=req.use_llm, semantic=semantic,
+    def _save_user_sim_history(request: Request, rep: dict[str, Any]) -> None:
+        """登录用户完成模拟（面试或答辩）后，把终局报告写入其个人历史数据看板；匿名不写个人表。"""
+        u = user_from_request(request)
+        if not u:
+            return
+        try:
+            mode = str(rep.get("mode") or "interview")
+            kind = "defense_sim" if mode == "defense" else "interview"
+            turns_n = int(rep.get("total_turns") or 0)
+            dur = float(rep.get("avg_turn_s") or 0) * max(1, turns_n)
+            title = f"{rep.get('persona_label') or ''} · {turns_n}题问答"
+            get_user_store(request.app).add_history(
+                u["id"], kind, title, score=rep.get("score"), grade=str(rep.get("grade") or ""),
+                duration_s=dur, summary=str(rep.get("summary") or ""), detail=rep,
             )
-            items = deck["items"]
-            title = deck["title"]
-            provider = deck["provider"]
-            # 自定义题库以首题+题数为哈希做稳定 deck_id（同一套资料重复粘贴不重复建库）
-            deck_id = "deck_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{title}|{len(items)}|{items[0]['question'] if items else ''}").hex[:12]
-
-        if not items:
-            raise HTTPException(status_code=400, detail="没能从这段文字里识别出可练习的题目，建议按「1. 题目 + 换行答案」格式粘贴")
-
-        ids = store.register_deck_items(deck_id, title, items)
-        rows = _list_deck_rows(store, deck_id)
-        return {
-            "deck_id": deck_id,
-            "title": title,
-            "provider": provider,
-            "items": [_row_to_item(r) for r in rows],
-            "progress": store.deck_progress(deck_id, len(ids)),
-        }
-
-    @app.get("/api/coach/quiz/items")
-    async def quiz_items_by_ids(request: Request, ids: str = "", deck_id: str = "") -> dict[str, Any]:
-        store = _get_coach_store(request.app)
-        id_list = [x for x in str(ids or "").split(",") if x.strip()][:40]
-        found: list[dict[str, Any]] = []
-        if id_list:
-            with store._lock:
-                for iid in id_list:
-                    row = store._conn.execute("SELECT * FROM coach_quiz_items WHERE item_id=?", (iid.strip(),)).fetchone()
-                    if row:
-                        d = dict(row)
-                        try:
-                            d["points"] = json.loads(d.get("points_json") or "[]")
-                        except Exception:
-                            d["points"] = []
-                        d["row_index"] = len(found)
-                        found.append(d)
-            return {"items": [_row_to_item(r) for r in found], "count": len(found)}
-        if deck_id:
-            rows = _list_deck_rows(store, deck_id)
-            return {"items": [_row_to_item(r) for r in rows], "count": len(rows)}
-        return {"items": [], "count": 0}
-
-    @app.post("/api/coach/quiz/preview")
-    async def quiz_preview(req: QuizEvaluateRequest, request: Request) -> dict[str, Any]:
-        """作答过程中的轻量实时反馈：只告诉已命中的点，不泄露未命中点和钩子。"""
-        store = _get_coach_store(request.app)
-        row = store.get_item(req.item_id) if req.item_id else None
-        if row is None:
-            return {"hit_points": [], "hit_count": 0}
-        judged = exam_coach.judge_points(row["points"], req.answer_text, semantic=None)
-        hits = [r["text"] for r in judged if r["hit"]]
-        return {"hit_points": hits, "hit_count": len(hits), "total_points": len(row["points"])}
-
-    @app.post("/api/coach/quiz/evaluate")
-    async def evaluate_quiz(req: QuizEvaluateRequest, request: Request) -> dict[str, Any]:
-        store = _get_coach_store(request.app)
-        row: Optional[dict[str, Any]] = None
-        if req.item_id:
-            row = store.get_item(req.item_id)
-        if row is None and req.deck_id and req.item_index >= 0:
-            rows = _list_deck_rows(store, req.deck_id)
-            if 0 <= req.item_index < len(rows):
-                row = rows[req.item_index]
-        if row is None:
-            raise HTTPException(status_code=404, detail="题目不存在，请重新导入题库")
-
-        semantic = getattr(request.app.state, "semantic", None) if not exam_coach._is_english(row["question"]) else None
-
-        def _do_eval(sem):
-            return exam_coach.evaluate_quiz_attempt(
-                row, req.answer_text,
-                attempt=max(1, int(req.attempt or 1)),
-                hint_used=bool(req.hint_used),
-                give_up=bool(req.give_up),
-                semantic=sem,
-            )
-
-        # 语义向量编码放到线程池执行并设 6 秒熔断：编码模型冷启动或繁忙时立即回退纯文本判分，
-        # 绝不阻塞 FastAPI 主事件循环（判分为纯函数，落库只在下方主流程执行一次，绝不重复写库）。
-        res = None
-        if semantic is not None:
-            try:
-                res = await asyncio.wait_for(asyncio.to_thread(_do_eval, semantic), timeout=6.0)
-            except Exception:
-                res = None
-        if res is None:
-            res = await asyncio.to_thread(_do_eval, None)
-        # 关键防剧透防线：retry 状态下强制清空 skeleton（双保险，哪怕上游逻辑改动也不漏骨架）
-        if res["status"] == "retry":
-            res["skeleton"] = ""
-
-        memory = None
-        if res["status"] in ("passed", "wrong"):
-            outcome = "passed" if res["status"] == "passed" else "wrong"
-            memory = store.record_attempt(row["item_id"], outcome, res["score"], hint_used=bool(req.hint_used))
-            # 反复错的硬骨头自动写进 training.db 的问答资产表，供答辩复盘问答库一起复盘
-            if outcome == "wrong":
-                store.record_qa_asset(row["question"], row["points"], source="quiz_wrong")
-
-        deck_prog = store.deck_progress(row["deck_id"]) if row.get("deck_id") else {}
-        return {
-            **res,
-            "item_id": row["item_id"],
-            "memory": memory,
-            "progress": deck_prog,
-        }
-
-    # ------------------------------------------------------------ 记忆债与错题本
-    @app.get("/api/coach/memory/debt")
-    async def memory_debt(request: Request) -> dict[str, Any]:
-        store = _get_coach_store(request.app)
-        return store.memory_debt_summary()
-
-    @app.get("/api/coach/wrong-book")
-    async def wrong_book(request: Request, deck_id: str = "") -> dict[str, Any]:
-        store = _get_coach_store(request.app)
-        items = store.wrong_items_for_deck(deck_id)
-        return {"items": items, "count": len(items)}
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 汇报急救室
     @app.post("/api/coach/clinic/analyze")
     async def clinic_analyze(req: ClinicAnalyzeRequest, request: Request) -> dict[str, Any]:
-        return speech_clinic.analyze_clinic(
+        res = speech_clinic.analyze_clinic(
             req.script_text, req.segments, req.duration_s, req.target_s, req.full_transcript,
         )
+        u = user_from_request(request)
+        if u:
+            try:
+                fillers = res.get("fillers") or {}
+                summ = f"{res.get('time_verdict') or ''} 口水词共 {fillers.get('total', 0)} 次，语速约 {res.get('cpm', 0)} 字/分。"
+                get_user_store(request.app).add_history(
+                    u["id"], "clinic", "5 分钟汇报急救试讲", score=res.get("score"), grade=str(res.get("grade") or ""),
+                    duration_s=req.duration_s, summary=summ, detail=res,
+                )
+            except Exception:
+                pass
+        return res
 
     @app.post("/api/coach/clinic/compress")
     async def clinic_compress(req: ClinicCompressRequest, request: Request) -> dict[str, Any]:
@@ -609,16 +425,104 @@ def register_coach_routes(app: FastAPI) -> None:
         return {"topics": speech_clinic.TOPICS_POOL, "ref_text": coach_templates.REPORT_TEMPLATE_TEXT}
 
     @app.post("/api/coach/challenge/evaluate")
-    async def challenge_evaluate(req: ChallengeRequest) -> dict[str, Any]:
-        return speech_clinic.evaluate_challenge(
+    async def challenge_evaluate(req: ChallengeRequest, request: Request) -> dict[str, Any]:
+        res = speech_clinic.evaluate_challenge(
             req.topic, req.transcript, req.duration_s, req.max_pause_s, req.pause_count, req.ref_text,
         )
+        u = user_from_request(request)
+        if u:
+            try:
+                get_user_store(request.app).add_history(
+                    u["id"], "challenge", str(req.topic or "60 秒口才挑战")[:60], score=res.get("score"),
+                    grade=str(res.get("grade") or "") or ("A" if (res.get("score") or 0) >= 85 else ("B" if (res.get("score") or 0) >= 70 else "C")),
+                    duration_s=req.duration_s,
+                    summary=f"{res.get('tag') or ''} · {res.get('roast') or ''}", detail=res,
+                )
+            except Exception:
+                pass
+        return res
 
-    # ------------------------------------------------------------ 模拟考官面试
+    @app.post("/api/coach/challenge/save")
+    async def challenge_save(req: ChallengeSaveBody, request: Request) -> dict[str, Any]:
+        """未登录测完后再登录的用户，把本次体检结果显式补存到本人看板（需本人已登录）。"""
+        u = user_from_request(request)
+        if not u:
+            raise HTTPException(status_code=401, detail="请先登录后再保存挑战成绩")
+        res = req.result or {}
+        if not res or res.get("score") is None:
+            raise HTTPException(status_code=400, detail="缺少有效的体检结果数据")
+        sc = res.get("score")
+        grade = str(res.get("grade") or "") or ("A" if (sc or 0) >= 85 else ("B" if (sc or 0) >= 70 else "C"))
+        get_user_store(request.app).add_history(
+            u["id"], "challenge", str(req.topic or "60 秒口才挑战")[:60], score=sc,
+            grade=grade, duration_s=float(res.get("duration_s") or 60),
+            summary=f"{res.get('tag') or ''} · {res.get('roast') or ''}", detail=res,
+        )
+        return {"ok": True}
+
+    # ------------------------------------------------------------ 模拟（面试 + 答辩）
     @app.post("/api/coach/interview/start")
     async def interview_start(req: InterviewStartRequest, request: Request) -> dict[str, Any]:
         engine = _get_interview_engine(request.app)
-        return engine.start(req.material, req.persona, req.total_turns)
+        preset_qa: Optional[list[dict[str, Any]]] = None
+        if req.qa_item_ids:
+            tdb = getattr(request.app.state, "training_db", None)
+            if tdb is None:
+                raise HTTPException(status_code=503, detail="本地训练数据库尚未就绪")
+            u = user_from_request(request)
+            uid = str(u["id"]) if u else ""
+            owned = {int(it["id"]): it for it in tdb.list_qa_items(limit=500, user_id=uid)}
+            preset_qa = []
+            from .self_test import build_cue_outline
+            for qid in req.qa_item_ids[:10]:
+                row = owned.get(int(qid))
+                if row is None:
+                    continue
+                ref = str(row.get("reference_answer") or "").strip()
+                kps: list[str] = []
+                if ref:
+                    try:
+                        kps = build_cue_outline(ref, max_slots=4).get("slots", [])[:4]
+                    except Exception:
+                        kps = []
+                if not kps:
+                    kps = list(row.get("linked_keywords") or [])[:4]
+                preset_qa.append({
+                    "qa_id": int(row["id"]),
+                    "question": row["question_text"],
+                    "key_points": kps,
+                    "reference_answer": ref,
+                })
+            if not preset_qa:
+                raise HTTPException(status_code=404, detail="所选错题不存在或不属于当前账号")
+        return engine.start(req.material, req.persona, req.total_turns, mode=req.mode, preset_qa=preset_qa)
+
+    def _sync_qa_book_on_turn(tdb: Any, store: CoachStore, uid: str, res: dict[str, Any],
+                              sess: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """补考/普通模拟作答后同步错题本：补考题自动销号或保留累加次数；答崩普通题入库并保留完整参考答法。"""
+        last_turn = sess["turns"][-1] if sess and sess.get("turns") else None
+        if last_turn is None or tdb is None:
+            return None
+        risks = [str(s)[:30] for s in (last_turn.get("risks") or [])]
+        ref = str(last_turn.get("reference_answer") or "").strip()[:800]
+        qa_id = res.get("qa_item_id")
+        if qa_id:
+            upd = tdb.mark_qa_result(int(qa_id), uid, passed=not bool(res.get("is_weak")))
+            # 无论补考是否通过，都把本轮最新参考骨架与风险点刷新到该错题（reset_to_pending=False 不改状态与计数）
+            store.record_qa_asset(
+                last_turn["question"], risks, source=("qa_retry_weak" if res.get("is_weak") else "qa_retry_pass"),
+                user_id=uid, reference_answer=ref, reset_to_pending=False,
+            )
+            if upd:
+                return {"qa_id": upd["id"], "status": upd["status"], "passed": upd["status"] == "passed",
+                        "review_count": upd.get("review_count", 0)}
+            return None
+        if res.get("is_weak"):
+            store.record_qa_asset(
+                last_turn["question"], risks, source="interview_weak",
+                user_id=uid, reference_answer=ref, reset_to_pending=True,
+            )
+        return None
 
     @app.post("/api/coach/interview/turn")
     async def interview_turn(req: InterviewTurnRequest, request: Request) -> dict[str, Any]:
@@ -631,20 +535,35 @@ def register_coach_routes(app: FastAPI) -> None:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        # 表现不稳的题目与被问倒的题自动写入问答资产库（training.db qa_items），方便答辩复盘统一查看
-        if res.get("is_weak"):
-            sess = engine.get(req.session_id)
-            last_turn = sess["turns"][-1] if sess and sess["turns"] else None
-            if last_turn:
-                store.record_qa_asset(last_turn["question"], [s[:20] for s in last_turn.get("risks", [])], source="interview_weak")
+        u = user_from_request(request)
+        uid = str(u["id"]) if u else ""
+        tdb = getattr(request.app.state, "training_db", None)
+        sess = engine.get(req.session_id)
+        qr = _sync_qa_book_on_turn(tdb, store, uid, res, sess)
+        if qr:
+            res["qa_result"] = qr
 
-        # 结束时报告也落库并沉淀最危险 3 题进问答资产
+        # 结束时报告落库；仅把真实未稳过（<58 分）的危险题沉淀进错题本，参考答法不截断
         if res.get("done") and isinstance(res.get("report"), dict):
             rep = res["report"]
             iid = store.save_interview(rep, res.get("provider", "qwen"))
             for dq in rep.get("dangerous_questions", []):
-                store.record_qa_asset(dq.get("question", ""), [dq.get("reference_answer", "")[:30]], source="interview_dangerous")
+                if int(dq.get("score") or 0) < 58:
+                    store.record_qa_asset(
+                        dq.get("question", ""), [dq.get("reason", "")[:30]],
+                        source="interview_dangerous", user_id=uid,
+                        reference_answer=str(dq.get("reference_answer") or "")[:800],
+                        reset_to_pending=True,
+                    )
             rep["saved_id"] = iid
+            if not sess.get("preset_qa"):
+                _save_user_sim_history(request, rep)
+            else:
+                _save_user_sim_history(request, {
+                    **rep,
+                    "mode_label": f"错题补考（{len(rep.get('turns', []))} 题）",
+                    "summary": "错题补考完成：" + str(rep.get("summary") or ""),
+                })
         return res
 
     @app.post("/api/coach/interview/finish")
@@ -656,9 +575,32 @@ def register_coach_routes(app: FastAPI) -> None:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if not rep:
-            raise HTTPException(status_code=400, detail="本轮面试还没有任何作答记录，无法生成体检报告")
+            raise HTTPException(status_code=400, detail="本轮还没有任何作答记录，无法生成体检报告")
         iid = store.save_interview(rep, str(rep.get("provider", "rule")))
+        u = user_from_request(request)
+        uid = str(u["id"]) if u else ""
+        tdb = getattr(request.app.state, "training_db", None)
+        sess = engine.get(req.session_id)
+        sess_turns = (sess or {}).get("turns", []) or []
+        for tr in sess_turns:
+            if tdb is None:
+                break
+            if tr.get("qa_item_id"):
+                tdb.mark_qa_result(int(tr["qa_item_id"]), uid, passed=not bool(tr.get("is_weak")))
+            elif tr.get("is_weak"):
+                store.record_qa_asset(
+                    tr.get("question", ""), tr.get("risks") or [], source="interview_finish",
+                    user_id=uid, reference_answer=str(tr.get("reference_answer") or "")[:800],
+                    reset_to_pending=True,
+                )
         for dq in rep.get("dangerous_questions", []):
-            store.record_qa_asset(dq.get("question", ""), [dq.get("reference_answer", "")[:30]], source="interview_dangerous")
+            if int(dq.get("score") or 0) < 58:
+                store.record_qa_asset(
+                    dq.get("question", ""), [dq.get("reason", "")[:30]],
+                    source="interview_dangerous", user_id=uid,
+                    reference_answer=str(dq.get("reference_answer") or "")[:800],
+                    reset_to_pending=True,
+                )
         rep["saved_id"] = iid
+        _save_user_sim_history(request, rep)
         return rep

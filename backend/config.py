@@ -281,7 +281,7 @@ class Settings:
     lora_tasks_enabled: bool = field(default_factory=lambda: os.getenv("EAR_LORA_TASKS_ENABLED", "1") not in ("0", "false", "False"))
 
     # 离线识别不可用时是否允许纯文本演示（仍会加载模型）
-    version: str = "2.0.0"
+    version: str = "2.1.0"
 
 
 settings = Settings()

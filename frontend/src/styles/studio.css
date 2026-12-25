@@ -3866,16 +3866,18 @@
 
 @media (max-width: 1100px) {
   .top-offline { display: none; }
-  .console-main { grid-template-columns: 212px minmax(0, 1fr) 276px; }
+  .console-main { grid-template-columns: 196px minmax(0, 1fr) 266px; }
+  .console-top .top-mode-tab { padding: 0 8px; font-size: 12px; height: 26px; }
+  .console-top .top-mode-tab .icon-kbd, .console-top .top-mode-tab svg { display: none; }
   .dock-tool { min-width: 54px; font-size: 10px; padding: 7px 6px; }
   .dock-main { min-width: 122px; padding: 11px 14px; }
   .stage-foot-tip { display: none; }
 }
 
 @media (max-width: 1020px) {
-  .console-main { grid-template-columns: 210px minmax(0, 1fr); }
-  .col-right { display: none; }
-  .top-mobile-ear { display: inline-flex; }
+  .console-main { grid-template-columns: 176px minmax(0, 1fr) 240px; gap: 10px; padding: 10px; }
+  .top-title { display: none; }
+  .top-pick-btn span { display: none; }
 }
 
 @media (max-width: 860px) {
@@ -3890,8 +3892,7 @@
   .top-right { gap: 4px; }
   .top-status { max-width: 104px; padding: 5px 8px; font-size: 10.8px; overflow: hidden; text-overflow: ellipsis; display: inline-block; line-height: 1.5; }
   .top-status i { display: inline-block; margin-right: 4px; vertical-align: 1px; }
-  .top-mobile-cues,
-  .top-mobile-ear { display: inline-flex; width: 32px; height: 32px; }
+  .top-mobile-cues { display: inline-flex; width: 32px; height: 32px; }
   .top-library { display: none; }
   .top-right .icon-btn { width: 32px; height: 32px; border-radius: 10px; }
   .console-main {

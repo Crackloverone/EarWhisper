@@ -613,3 +613,21 @@
   .v2-hook-word-wrap strong { font-size: 44px; }
   .v2-auto-read { margin-left: 0; }
 }
+
+/* 实训模块内嵌进演讲台主工作区 */
+.tool-embedded-main {
+  display: block !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  padding: 18px 26px 36px !important;
+  max-width: 1400px !important;
+}
+.tool-embedded-wrap {
+  max-width: 1160px;
+  margin: 0 auto;
+}
+@media (max-width: 860px) {
+  .tool-embedded-main {
+    padding: 10px 10px 28px !important;
+  }
+}

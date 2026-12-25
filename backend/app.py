@@ -30,6 +30,7 @@ from .offline import OfflineError, OfflineManager
 from .recorder import SessionRecorder
 from .recite_scoring import ReciteScoreService, ReciteScoreStore
 from .training_store import TrainingStore
+from .user_store import UserStore, get_user_store, register_auth_routes, user_from_request
 from .script_model import SAMPLE_SCRIPTS, build_script
 from .semantic import get_semantic
 from .speaker import get_speaker
@@ -79,6 +80,7 @@ async def lifespan(app: FastAPI):
     app.state.defense_mgr = get_defense_manager()
     app.state.recorders = {}
     app.state.training_db = TrainingStore(Path(settings.data_dir) / "training.db")
+    app.state.user_store = UserStore(Path(settings.data_dir) / "users.db")
     app.state.recite_scorer.training_db = app.state.training_db
 
     def _offline_realtime_active() -> bool:
@@ -216,10 +218,18 @@ app.add_middleware(
 
 # ------------------------------------------------------------------ 工具
 def resolve_script(script_id: str):
+    from .training_store import FOCUS_SCRIPTS
+    if script_id in FOCUS_SCRIPTS:
+        return FOCUS_SCRIPTS[script_id]
     store: ScriptStore = app.state.store
     script = store.get(script_id)
     if script is not None:
         return script
+    if str(script_id or "").startswith("usr_"):
+        try:
+            return get_user_store(app).get_user_script_model(script_id)
+        except Exception:
+            return None
     for s in SAMPLE_SCRIPTS:
         if s["id"] == script_id:
             return build_script(s["text"], title=s["title"], scene=s["scene"], source="sample", script_id=s["id"])
@@ -390,17 +400,35 @@ async def llm_refresh():
 
 # ------------------------------------------------------------------ 稿本 API
 @app.get("/api/scripts")
-async def list_scripts():
-    return {"scripts": app.state.store.list_meta()}
+async def list_scripts(request: Request = None):
+    metas = app.state.store.list_meta()
+    for m in metas:
+        m.setdefault("scope", "local")
+    u = user_from_request(request)
+    if u:
+        try:
+            mine = get_user_store(request.app).list_user_scripts(u["id"])
+            return {"scripts": mine + metas}
+        except Exception:
+            pass
+    return {"scripts": metas}
 
 
 @app.post("/api/scripts")
-async def create_script(body: ScriptCreateBody):
+async def create_script(body: ScriptCreateBody, request: Request = None):
     raw = (body.text or "").strip()
     title = (body.title or "").strip()
     scene = (body.scene or "自定义").strip() or "自定义"
     if not raw:
         raise HTTPException(status_code=400, detail="稿子内容不能为空")
+    # 已登录用户通过通用新建接口创建的稿子归入其个人稿本库；未登录维持本机稿本行为（老测试与行为不变）
+    u = user_from_request(request)
+    if u:
+        try:
+            s = get_user_store(request.app).create_user_script(u["id"], title, raw, scene, body.cue_segments)
+            return {"script": s}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         script = build_script(raw, title=title, scene=scene, source="custom",
                               cue_segments=body.cue_segments)
@@ -417,11 +445,28 @@ async def get_script(script_id: str):
     script = resolve_script(script_id)
     if script is None:
         raise HTTPException(status_code=404, detail="稿子不存在")
-    return {"script": script.to_dict()}
+    d = script.to_dict()
+    if str(script_id).startswith("usr_"):
+        row = get_user_store(app).get_user_script_row(script_id)
+        if row:
+            d["owner_id"] = row["user_id"]
+            d["scope"] = "user"
+    return {"script": d}
 
 
 @app.put("/api/scripts/{script_id}")
-async def update_script(script_id: str, body: ScriptUpdateBody):
+async def update_script(script_id: str, body: ScriptUpdateBody, request: Request = None):
+    if str(script_id).startswith("usr_"):
+        u = user_from_request(request)
+        if not u:
+            raise HTTPException(status_code=401, detail="请先登录账号再修改个人稿本")
+        try:
+            s = get_user_store(request.app).update_user_script(script_id, u["id"], body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if s is None:
+            raise HTTPException(status_code=404, detail="稿本不存在或不属于当前账号")
+        return {"script": s}
     existing = app.state.store.get(script_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="稿子不存在或为内置示例，请另存为新稿")
@@ -444,7 +489,15 @@ async def update_script(script_id: str, body: ScriptUpdateBody):
 
 
 @app.delete("/api/scripts/{script_id}")
-async def delete_script(script_id: str):
+async def delete_script(script_id: str, request: Request = None):
+    if str(script_id).startswith("usr_"):
+        u = user_from_request(request)
+        if not u:
+            raise HTTPException(status_code=401, detail="请先登录账号")
+        ok = get_user_store(request.app).delete_user_script(script_id, u["id"])
+        if not ok:
+            raise HTTPException(status_code=404, detail="稿本不存在或不属于当前账号")
+        return {"ok": True}
     ok = app.state.store.delete(script_id)
     if not ok:
         raise HTTPException(status_code=404, detail="稿子不存在或为内置示例")
@@ -1498,6 +1551,12 @@ async def _dispatch_ws_message(session: CoachSession, data: dict, send_json) -> 
         await send_json({"type": "pong", "t": int(time.time() * 1000)})
         return
     if mtype == "start":
+        try:
+            tok = str(data.get("token") or "").strip()
+            u = get_user_store(app).get_user_by_token(tok) if tok else None
+            session.user_id = str(u["id"]) if u else ""
+        except Exception:
+            session.user_id = ""
         if data.get("config"):
             session._merge_config(data["config"])
         await session.start()
@@ -1602,27 +1661,41 @@ def _training_db() -> TrainingStore:
 
 
 @app.get("/api/training/progress")
-async def training_progress(script_id: str = "", limit: int = 20):
+async def training_progress(request: Request = None, script_id: str = "", limit: int = 20):
     try:
-        return _training_db().progress_overview(script_id=script_id or None, limit=max(1, min(100, limit)))
+        u = user_from_request(request) if request is not None else None
+        uid = str(u["id"]) if u else ""
+        return _training_db().progress_overview(script_id=script_id or None, limit=max(1, min(100, limit)), user_id=uid)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"读取进步复盘失败：{exc}")
 
 
 @app.get("/api/training/sessions")
-async def training_sessions(script_id: str = "", mode: str = "", limit: int = 30):
+async def training_sessions(request: Request = None, script_id: str = "", mode: str = "", limit: int = 30):
     try:
-        return {"sessions": _training_db().list_sessions(limit=limit, script_id=script_id or None, mode=mode or None)}
+        u = user_from_request(request) if request is not None else None
+        # 未登录只看匿名场次（user_id=''），登录用户只看本人场次，杜绝匿名请求读到个人账号数据
+        uid = str(u["id"]) if u else ""
+        return {"sessions": _training_db().list_sessions(limit=limit, script_id=script_id or None, mode=mode or None, user_id=uid)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"读取训练场次失败：{exc}")
 
 
 @app.get("/api/training/sessions/{session_id}")
-async def training_session_detail(session_id: str):
+async def training_session_detail(session_id: str, request: Request = None):
     try:
         detail = _training_db().get_session_detail(session_id)
         if not detail.get("session"):
             raise HTTPException(status_code=404, detail="训练场次不存在")
+        # 归属保护：归入某登录账号名下的场次，仅本人登录后可查看（HTTP 请求强制校验；Python 直调无 request 时兼容测试）
+        if request is not None:
+            owner_id = str(detail["session"].get("user_id") or "")
+            if owner_id:
+                u = user_from_request(request)
+                if u is None:
+                    raise HTTPException(status_code=401, detail="该自测复盘已归属个人账号，请先登录后查看")
+                if str(u.get("id") or "") != owner_id:
+                    raise HTTPException(status_code=404, detail="训练场次不存在")
         return detail
     except HTTPException:
         raise
@@ -1631,17 +1704,126 @@ async def training_session_detail(session_id: str):
 
 
 @app.get("/api/training/mastery/{script_id}")
-async def training_mastery(script_id: str):
+async def training_mastery(script_id: str, request: Request = None):
     try:
-        return {"items": _training_db().mastery_for_script(script_id)}
+        u = user_from_request(request) if request is not None else None
+        uid = str(u["id"]) if u else ""
+        tdb = _training_db()
+        return {"items": tdb.mastery_for_script(script_id, user_id=uid), "debt": tdb.mastery_debt_overview(uid)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"读取熟练度失败：{exc}")
 
 
-@app.get("/api/training/qa")
-async def training_qa(script_id: str = "", limit: int = 50):
+@app.get("/api/training/mastery-debt")
+async def training_mastery_debt(request: Request = None):
     try:
-        return {"items": _training_db().list_qa_items(script_id=script_id or None, limit=limit)}
+        u = user_from_request(request) if request is not None else None
+        uid = str(u["id"]) if u else ""
+        tdb = _training_db()
+        debt = tdb.mastery_debt_overview(uid)
+        for g in debt.get("scripts", []):
+            sid = str(g.get("script_id") or "")
+            m = resolve_script(sid)
+            g["script_title"] = (str(getattr(m, "title", "") or "") if m else "") or f"已移除稿本（{sid[:8]}）"
+            g["script_exists"] = bool(m is not None)
+        return debt
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取今日记忆债失败：{exc}")
+
+
+class FocusPracticeBody(BaseModel):
+    script_id: str
+    item_keys: list[str] = Field(default_factory=list)
+    limit: int = 8
+
+
+@app.post("/api/training/mastery/focus")
+async def training_mastery_focus(body: FocusPracticeBody, request: Request):
+    import uuid as _uuid
+    from .training_store import register_focus_script
+    u = user_from_request(request)
+    uid = str(u["id"]) if u else ""
+    sid = str(body.script_id or "").strip()
+    if sid.startswith("usr_"):
+        if u is None:
+            raise HTTPException(status_code=401, detail="请先登录后再专练个人稿本")
+        full = get_user_store(request.app).get_user_script_full(sid, u["id"])
+        if not full:
+            raise HTTPException(status_code=404, detail="该个人稿本不存在或不属于当前账号")
+        origin = get_user_store(request.app).get_user_script_model(sid)
+    else:
+        origin = resolve_script(sid)
+    if origin is None or not getattr(origin, "cues", None):
+        raise HTTPException(status_code=404, detail="原稿不存在或没有可用句子")
+    tdb = _training_db()
+    rows = tdb.due_or_weak_items_for_script(
+        origin.id, uid, limit=max(1, min(12, int(body.limit or 8))),
+        item_keys=body.item_keys or None,
+    )
+    pairs: list[tuple[int, str]] = []
+    for r in rows:
+        ci = int(r.get("cue_index") or 0)
+        if 0 <= ci < len(origin.cues):
+            txt = str(origin.cues[ci].text or "").strip()
+            if txt:
+                pairs.append((ci, txt))
+    if not pairs:
+        return {"ok": False, "reason": "这篇稿子目前没有薄弱句或到期复习句，先完整练一遍再来检测吧"}
+    texts = [t for _, t in pairs]
+    raw_joined = "".join(texts)
+    fid = "focus_" + _uuid.uuid4().hex[:10]
+    try:
+        fscript = build_script(
+            raw_joined, title=f"薄弱句专练 · {origin.title}"[:80],
+            scene=str(getattr(origin, "scene", "") or "自定义"), source="focus",
+            script_id=fid, cue_segments=texts,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"生成薄弱句专练稿失败：{exc}")
+    idx_map = {i: pairs[i][0] for i in range(min(len(fscript.cues), len(pairs)))}
+    register_focus_script(fscript, str(origin.id), str(origin.title), uid, idx_map)
+    return {
+        "ok": True, "script_id": fid, "title": fscript.title, "count": len(fscript.cues),
+        "origin_script_id": str(origin.id), "origin_title": str(origin.title),
+        "origin_cue_indices": [ci for ci, _ in pairs], "script": fscript.to_dict(),
+    }
+
+
+@app.post("/api/training/qa/{qa_id}/status")
+async def training_qa_status(qa_id: int, request: Request = None, passed: bool = True):
+    u = user_from_request(request) if request is not None else None
+    uid = str(u["id"]) if u else ""
+    upd = _training_db().mark_qa_result(qa_id, uid, passed=bool(passed))
+    if upd is None:
+        raise HTTPException(status_code=404, detail="错题不存在或不属于当前账号")
+    return {"item": upd, "counts": _training_db().qa_counts_for_user(uid)}
+
+
+@app.get("/api/training/qa")
+async def training_qa(request: Request = None, script_id: str = "", limit: int = 100, status: str = ""):
+    try:
+        u = user_from_request(request) if request is not None else None
+        uid = str(u["id"]) if u else ""
+        tdb = _training_db()
+        items = tdb.list_qa_items(script_id=script_id or None, limit=limit, user_id=uid, status=status)
+        # 从近期模拟报告提取风险原因映射，方便错题卡展示“当时为什么被扣”
+        reasons: dict[str, str] = {}
+        try:
+            import sqlite3 as _sq
+            with tdb._lock:
+                crows = tdb._conn.execute("SELECT report_json FROM coach_interviews ORDER BY created_at DESC LIMIT 25").fetchall()
+            for cr in crows:
+                rj = json.loads(cr["report_json"] or "{}")
+                for t in rj.get("turns", []) or []:
+                    qn = str(t.get("question") or "")[:200]
+                    if qn and qn not in reasons:
+                        risks = t.get("risks") or []
+                        reasons[qn] = "；".join(str(x) for x in risks[:2]) if risks else str(t.get("comment") or "")[:90]
+        except Exception:
+            pass
+        for it in items:
+            it["risk_reason"] = reasons.get(str(it.get("question_text") or "")[:200], "")
+        return {"items": items, "counts": tdb.qa_counts_for_user(uid)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"读取问答资产失败：{exc}")
 
@@ -1691,6 +1873,7 @@ async def training_term_feedback(body: TermFeedbackBody):
 from .coach_api import register_coach_routes  # noqa: E402
 
 register_coach_routes(app)
+register_auth_routes(app)
 
 
 # ------------------------------------------------------------------ 静态资源

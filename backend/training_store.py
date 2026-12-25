@@ -80,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_stall_cue ON stall_events(script_id_placeholder, 
 SCHEMA_SQL = SCHEMA_SQL.replace("idx_stall_cue ON stall_events(script_id_placeholder, cue_index)",
                                 "idx_stall_cue ON stall_events(session_id, cue_index)") + """
 CREATE TABLE IF NOT EXISTS mastery_items (
+    user_id TEXT NOT NULL DEFAULT '',
     script_id TEXT NOT NULL,
     item_type TEXT NOT NULL DEFAULT 'cue',
     item_key TEXT NOT NULL,
@@ -92,11 +93,11 @@ CREATE TABLE IF NOT EXISTS mastery_items (
     slot_total INTEGER NOT NULL DEFAULT 0,
     mastery_score REAL NOT NULL DEFAULT 50,
     ease_level INTEGER NOT NULL DEFAULT 2,
+    streak_ok INTEGER NOT NULL DEFAULT 0,
     next_review_at REAL NOT NULL DEFAULT 0,
     last_seen_at REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (script_id, item_type, item_key)
+    PRIMARY KEY (user_id, script_id, item_type, item_key)
 );
-CREATE INDEX IF NOT EXISTS idx_mastery_script ON mastery_items(script_id, mastery_score);
 
 CREATE TABLE IF NOT EXISTS qa_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,7 +109,11 @@ CREATE TABLE IF NOT EXISTS qa_items (
     duration_s REAL NOT NULL DEFAULT 0,
     transcript_source TEXT NOT NULL DEFAULT 'offline_refine',
     linked_keywords TEXT NOT NULL DEFAULT '[]',
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    review_count INTEGER NOT NULL DEFAULT 0,
+    reference_answer TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_qa_script ON qa_items(script_id, created_at);
 
@@ -165,7 +170,78 @@ class TrainingStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(SCHEMA_SQL)
+            self._ensure_user_id_column()
             self._conn.commit()
+
+    def _ensure_user_id_column(self) -> None:
+        """幂等 schema 迁移：training_sessions / qa_items 增加归属与错题状态列，mastery_items 升级为按账号隔离主键。"""
+        try:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(training_sessions)").fetchall()}
+            if "user_id" not in cols:
+                self._conn.execute("ALTER TABLE training_sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+                self._conn.commit()
+        except Exception:
+            pass
+        # qa_items 补错题本列
+        try:
+            qcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(qa_items)").fetchall()}
+            for name, ddl in (
+                ("user_id", "ALTER TABLE qa_items ADD COLUMN user_id TEXT NOT NULL DEFAULT ''"),
+                ("status", "ALTER TABLE qa_items ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"),
+                ("review_count", "ALTER TABLE qa_items ADD COLUMN review_count INTEGER NOT NULL DEFAULT 0"),
+                ("reference_answer", "ALTER TABLE qa_items ADD COLUMN reference_answer TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in qcols:
+                    self._conn.execute(ddl)
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_qa_user_status ON qa_items(user_id, status)")
+            self._conn.commit()
+        except Exception:
+            pass
+        # mastery_items 升级为含 user_id 的四元组主键（旧表不含 user_id 时表内重建迁移，保留旧行）
+        try:
+            mcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(mastery_items)").fetchall()}
+            if mcols and "user_id" not in mcols:
+                self._conn.execute("ALTER TABLE mastery_items RENAME TO mastery_items_legacy")
+                self._conn.execute("DROP INDEX IF EXISTS idx_mastery_script")
+                self._conn.executescript(
+                    """
+CREATE TABLE IF NOT EXISTS mastery_items (
+    user_id TEXT NOT NULL DEFAULT '',
+    script_id TEXT NOT NULL,
+    item_type TEXT NOT NULL DEFAULT 'cue',
+    item_key TEXT NOT NULL,
+    cue_index INTEGER NOT NULL DEFAULT 0,
+    text_preview TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    stalls INTEGER NOT NULL DEFAULT 0,
+    hints INTEGER NOT NULL DEFAULT 0,
+    slot_hits INTEGER NOT NULL DEFAULT 0,
+    slot_total INTEGER NOT NULL DEFAULT 0,
+    mastery_score REAL NOT NULL DEFAULT 50,
+    ease_level INTEGER NOT NULL DEFAULT 2,
+    streak_ok INTEGER NOT NULL DEFAULT 0,
+    next_review_at REAL NOT NULL DEFAULT 0,
+    last_seen_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, script_id, item_type, item_key)
+);
+"""
+                )
+                self._conn.execute(
+                    "INSERT INTO mastery_items "
+                    "(user_id, script_id, item_type, item_key, cue_index, text_preview, attempts, stalls, hints, "
+                    "slot_hits, slot_total, mastery_score, ease_level, streak_ok, next_review_at, last_seen_at) "
+                    "SELECT '', script_id, item_type, item_key, cue_index, text_preview, attempts, stalls, hints, "
+                    "slot_hits, slot_total, mastery_score, ease_level, 0, next_review_at, last_seen_at FROM mastery_items_legacy"
+                )
+                self._conn.execute("DROP TABLE mastery_items_legacy")
+                self._conn.commit()
+            mcols2 = {r["name"] for r in self._conn.execute("PRAGMA table_info(mastery_items)").fetchall()}
+            if mcols2 and "streak_ok" not in mcols2:
+                self._conn.execute("ALTER TABLE mastery_items ADD COLUMN streak_ok INTEGER NOT NULL DEFAULT 0")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_mastery_script ON mastery_items(user_id, script_id, mastery_score)")
+            self._conn.commit()
+        except Exception:
+            pass
 
     def close(self) -> None:
         with self._lock:
@@ -177,14 +253,14 @@ class TrainingStore:
     # ------------------------------------------------------------------ 写入接口
     def start_session(self, session_id: str, script_id: str, script_title: str,
                       mode: str, llm_mode: str, started_at: float,
-                      cue_count: int = 0, slot_total: int = 0) -> None:
+                      cue_count: int = 0, slot_total: int = 0, user_id: str = "") -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO training_sessions "
-                "(id, script_id, script_title, mode, llm_mode, started_at, cue_count, slot_total) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(id, script_id, script_title, mode, llm_mode, started_at, cue_count, slot_total, user_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (str(session_id), str(script_id or ""), str(script_title or ""), str(mode or "self_test"),
-                 str(llm_mode or "script"), float(started_at), int(cue_count), int(slot_total)),
+                 str(llm_mode or "script"), float(started_at), int(cue_count), int(slot_total), str(user_id or "")),
             )
             self._conn.commit()
 
@@ -289,10 +365,11 @@ class TrainingStore:
     def update_mastery_for_session(self, script_id: str, cue_previews: dict[int, str],
                                    cue_slot_hits: dict[int, int], cue_slot_totals: dict[int, int],
                                    cue_stalls: dict[int, int], cue_hints: dict[int, int],
-                                   cue_resumed_no_hint: dict[int, int]) -> None:
-        """按场次表现更新句级熟练度与遗忘复习时间（记忆熟练度资产）。"""
+                                   cue_resumed_no_hint: dict[int, int], user_id: str = "") -> None:
+        """按场次表现更新句级熟练度与动态遗忘复习间隔（按账号隔离；无提示流畅通过逐级拉长间隔 1/3/7/14 天，薄弱句立即进入记忆债）。"""
         now = time.time()
         script_id = str(script_id or "")
+        uid = str(user_id or "")
         if not script_id:
             return
         with self._lock:
@@ -301,18 +378,18 @@ class TrainingStore:
                 key = str(int(idx))
                 st = int(cue_stalls.get(idx, 0))
                 hh = int(cue_hints.get(idx, 0))
-                rec = int(cue_resumed_no_hint.get(idx, 0))
                 sh = int(cue_slot_hits.get(idx, 0))
                 stt = max(0, int(cue_slot_totals.get(idx, 0)))
                 row = self._conn.execute(
-                    "SELECT * FROM mastery_items WHERE script_id=? AND item_type='cue' AND item_key=?",
-                    (script_id, key),
+                    "SELECT * FROM mastery_items WHERE user_id=? AND script_id=? AND item_type='cue' AND item_key=?",
+                    (uid, script_id, key),
                 ).fetchone()
                 if row is None:
                     attempts = 1
                     prev_stalls = prev_hints = 0
                     prev_sh = prev_st = 0
                     prev_score = 50.0
+                    prev_streak = 0
                 else:
                     attempts = int(row["attempts"]) + 1
                     prev_stalls = int(row["stalls"])
@@ -320,21 +397,27 @@ class TrainingStore:
                     prev_sh = int(row["slot_hits"])
                     prev_st = int(row["slot_total"])
                     prev_score = float(row["mastery_score"])
-                # 本场得分：槽位覆盖占 45 分，零卡壳/低提示加分，卡壳扣分
+                    prev_streak = int(row["streak_ok"] or 0) if "streak_ok" in row.keys() else 0
                 cover = (sh / stt) if stt > 0 else (0.85 if st == 0 else 0.4)
                 session_perf = 100.0 * (0.45 * cover + 0.35 * max(0.0, 1.0 - st * 0.28) + 0.20 * max(0.0, 1.0 - hh * 0.22))
                 mastery = max(0.0, min(100.0, 0.35 * session_perf + 0.65 * prev_score if attempts > 1 else session_perf))
                 ease = 5 if mastery >= 88 else 4 if mastery >= 75 else 3 if mastery >= 60 else 2 if mastery >= 40 else 1
-                # 掌握越差复习间隔越短（1 天 → 8 天）
-                interval_days = {1: 1, 2: 2, 3: 4, 4: 6, 5: 8}.get(ease, 3)
+                passed_clean = (st == 0 and hh == 0)
+                if passed_clean:
+                    prev_streak += 1
+                    interval_days = 14 if prev_streak >= 4 else (7 if prev_streak == 3 else (3 if prev_streak == 2 else 1))
+                    next_review = now + interval_days * 86400
+                else:
+                    prev_streak = 0
+                    next_review = now
                 self._conn.execute(
                     "INSERT OR REPLACE INTO mastery_items "
-                    "(script_id, item_type, item_key, cue_index, text_preview, attempts, stalls, hints, "
-                    "slot_hits, slot_total, mastery_score, ease_level, next_review_at, last_seen_at) "
-                    "VALUES (?, 'cue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (script_id, key, int(idx), str(cue_previews.get(idx, ""))[:80], attempts,
+                    "(user_id, script_id, item_type, item_key, cue_index, text_preview, attempts, stalls, hints, "
+                    "slot_hits, slot_total, mastery_score, ease_level, streak_ok, next_review_at, last_seen_at) "
+                    "VALUES (?, ?, 'cue', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (uid, script_id, key, int(idx), str(cue_previews.get(idx, ""))[:80], attempts,
                      prev_stalls + st, prev_hints + hh, prev_sh + sh, prev_st + stt,
-                     round(mastery, 1), ease, now + interval_days * 86400, now),
+                     round(mastery, 1), ease, prev_streak, next_review, now),
                 )
             self._conn.commit()
 
@@ -406,7 +489,7 @@ class TrainingStore:
                 )
             self._conn.commit()
 
-    def attach_recite_score(self, session_id: str, report: dict[str, Any]) -> None:
+    def attach_recite_score(self, session_id: str, report: dict[str, Any], user_id: str = "") -> None:
         """把背诵整篇综合评分写回对应场次（场次行不存在时按评分报告补建）。"""
         sid = str(session_id or (report or {}).get("session_id") or "")
         if not sid or not isinstance(report, dict):
@@ -437,18 +520,20 @@ class TrainingStore:
                 self._conn.execute(
                     "INSERT OR REPLACE INTO training_sessions "
                     "(id, script_id, script_title, mode, llm_mode, started_at, ended_at, duration_s, "
-                    "reached_cue, progress_ratio, whisper_count, stall_count, slot_total, slot_hit, score, summary_json) "
-                    "VALUES (?, ?, ?, 'recite', 'auto', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+                    "reached_cue, progress_ratio, whisper_count, stall_count, slot_total, slot_hit, score, summary_json, user_id) "
+                    "VALUES (?, ?, ?, 'recite', 'auto', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
                     (sid, str(report.get("script_id") or ""), str(report.get("script_title") or "背诵稿"),
                      st_wall, ended_wall, dur, max(0, int(obj.get("attempted_count") or 1) - 1),
                      round(float(obj.get("completion_ratio") or 0.0), 4),
                      int(obj.get("total_whispers") or 0), int(obj.get("total_whispers") or 0), score_val,
-                     json.dumps(summary, ensure_ascii=False)),
+                     json.dumps(summary, ensure_ascii=False), str(user_id or report.get("user_id") or "")),
                 )
             else:
                 self._conn.execute(
-                    "UPDATE training_sessions SET score=?, summary_json=? WHERE id=?",
-                    (score_val, json.dumps(summary, ensure_ascii=False), sid),
+                    "UPDATE training_sessions SET score=?, summary_json=?, "
+                    "user_id=CASE WHEN COALESCE(user_id,'')='' AND ?<>'' THEN ? ELSE user_id END WHERE id=?",
+                    (score_val, json.dumps(summary, ensure_ascii=False),
+                     str(user_id or report.get("user_id") or ""), str(user_id or report.get("user_id") or ""), sid),
                 )
             self._conn.commit()
 
@@ -575,7 +660,7 @@ class TrainingStore:
         return [(str(r["wrong"]), str(r["right"])) for r in rows]
 
     def list_sessions(self, limit: int = 30, script_id: Optional[str] = None,
-                      mode: Optional[str] = None) -> list[dict[str, Any]]:
+                      mode: Optional[str] = None, user_id: Optional[str] = None) -> list[dict[str, Any]]:
         sql = "SELECT * FROM training_sessions WHERE 1=1"
         params: list[Any] = []
         if script_id:
@@ -584,6 +669,9 @@ class TrainingStore:
         if mode:
             sql += " AND mode=?"
             params.append(str(mode))
+        if user_id is not None:
+            sql += " AND COALESCE(user_id, '')=?"
+            params.append(str(user_id))
         sql += " ORDER BY started_at DESC LIMIT ?"
         params.append(max(1, min(200, int(limit))))
         with self._lock:
@@ -605,7 +693,8 @@ class TrainingStore:
             "qa_items": [dict(r) for r in qas],
         }
 
-    def progress_overview(self, script_id: Optional[str] = None, limit: int = 20) -> dict[str, Any]:
+    def progress_overview(self, script_id: Optional[str] = None, limit: int = 20,
+                          user_id: Optional[str] = None) -> dict[str, Any]:
         """纵向进步复盘聚合：三场景场次趋势（演讲/答辩/背诵）、薄弱句、策略效果、问答与 benchmark。"""
         limit_eff = max(20, min(200, int(limit or 60)))
         # 先把本地已有的整篇背诵评分自动补录到复盘场次表（补齐历史漏记）
@@ -613,9 +702,10 @@ class TrainingStore:
             self.sync_recite_scores_from_file()
         except Exception:
             pass
-        sessions = self.list_sessions(limit=limit_eff, script_id=script_id)
-        # 合并老答辩库中的整场答辩记录（按 script_id 过滤时同样过滤）
-        defense_extra = self.list_defense_records(limit=min(60, limit_eff))
+        sessions = self.list_sessions(limit=limit_eff, script_id=script_id, user_id=user_id)
+        # 合并老答辩库中的整场答辩记录（未指定用户时合并公共记录；登录态按账号隔离不混入匿名答辩库）
+        # 匿名（user_id 为 None 或 ""）兼容查看本机老公共答辩库记录；登录账号严格按自身场次隔离
+        defense_extra = self.list_defense_records(limit=min(60, limit_eff)) if user_id in (None, "") else []
         if script_id:
             defense_extra = [d for d in defense_extra if d.get("script_id") == str(script_id)]
         seen_ids = {str(s["id"]) for s in sessions}
@@ -630,13 +720,22 @@ class TrainingStore:
             if script_id:
                 msql += " AND script_id=?"
                 mparams.append(str(script_id))
+            if user_id is not None:
+                msql += " AND COALESCE(user_id,'')=?"
+                mparams.append(str(user_id))
             msql += " ORDER BY mastery_score ASC, stalls DESC LIMIT 12"
             mrows = self._conn.execute(msql, mparams).fetchall()
             qsql = "SELECT * FROM qa_items"
             qparams: list[Any] = []
+            qconds: list[str] = []
             if script_id:
-                qsql += " WHERE script_id=?"
+                qconds.append("script_id=?")
                 qparams.append(str(script_id))
+            if user_id is not None:
+                qconds.append("COALESCE(user_id,'')=?")
+                qparams.append(str(user_id))
+            if qconds:
+                qsql += " WHERE " + " AND ".join(qconds)
             qsql += " ORDER BY id DESC LIMIT 30"
             qrows = self._conn.execute(qsql, qparams).fetchall()
             brows = self._conn.execute(
@@ -668,16 +767,192 @@ class TrainingStore:
             ],
         }
 
-    def list_qa_items(self, script_id: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM qa_items"
+    def list_qa_items(self, script_id: Optional[str] = None, limit: int = 50,
+                      user_id: Optional[str] = None, status: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT * FROM qa_items WHERE 1=1"
         params: list[Any] = []
         if script_id:
-            sql += " WHERE script_id=?"
+            sql += " AND script_id=?"
             params.append(str(script_id))
-        sql += " ORDER BY id DESC LIMIT ?"
-        params.append(max(1, min(200, int(limit))))
+        if user_id is not None:
+            sql += " AND COALESCE(user_id,'')=?"
+            params.append(str(user_id))
+        if status:
+            sql += " AND COALESCE(status,'pending')=?"
+            params.append(str(status))
+        sql += " ORDER BY CASE WHEN COALESCE(status,'pending')='pending' THEN 0 ELSE 1 END, id DESC LIMIT ?"
+        params.append(max(1, min(500, int(limit))))
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
+        return [self._qa_row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _qa_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
+        d = dict(r)
+        d.setdefault("user_id", "")
+        d.setdefault("status", "pending")
+        d.setdefault("review_count", 0)
+        d.setdefault("reference_answer", "")
+        raw_kw = d.get("linked_keywords")
+        if isinstance(raw_kw, list):
+            d["linked_keywords"] = [str(x) for x in raw_kw]
+        else:
+            try:
+                parsed = json.loads(raw_kw) if raw_kw else []
+                d["linked_keywords"] = [str(x) for x in parsed] if isinstance(parsed, list) else []
+            except Exception:
+                d["linked_keywords"] = []
+        return d
+
+    def upsert_qa_item(self, question_text: str, reference_answer: str = "",
+                       linked_keywords: Optional[Iterable[str]] = None, user_id: str = "",
+                       source: str = "interview_weak", session_id: str = "",
+                       reset_to_pending: bool = False) -> Optional[int]:
+        """把答崩/危险问题沉淀进错题本：同一账号同一题干去重更新，不覆盖 review_count；仅在 reset_to_pending 时重置为待补考。"""
+        q = str(question_text or "").strip()[:200]
+        if not q:
+            return None
+        uid = str(user_id or "")
+        kw_list = [str(x)[:40] for x in (linked_keywords or []) if str(x).strip()][:6]
+        kw = json.dumps(kw_list, ensure_ascii=False)
+        ref = str(reference_answer or "").strip()[:600]
+        with self._lock:
+            exist = self._conn.execute(
+                "SELECT id, status, reference_answer FROM qa_items WHERE COALESCE(user_id,'')=? AND substr(question_text,1,200)=? LIMIT 1",
+                (uid, q),
+            ).fetchone()
+            if exist:
+                new_status = "pending" if reset_to_pending else str(exist["status"] or "pending")
+                self._conn.execute(
+                    "UPDATE qa_items SET linked_keywords=?, transcript_source=?, status=?, "
+                    "reference_answer=CASE WHEN ?<>'' THEN ? ELSE reference_answer END WHERE id=?",
+                    (kw, source, new_status, ref, ref, exist["id"]),
+                )
+                self._conn.commit()
+                return int(exist["id"])
+            cur = self._conn.execute(
+                "INSERT INTO qa_items (session_id, script_id, cue_index, question_text, speaker, duration_s, "
+                "transcript_source, linked_keywords, created_at, user_id, status, review_count, reference_answer) "
+                "VALUES (?, ?, 0, ?, 'teacher', 0, ?, ?, ?, ?, 'pending', 0, ?)",
+                (str(session_id or ""), "coach_v2", q, str(source or "interview_weak"), kw, time.time(), uid, ref),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def mark_qa_result(self, qa_id: int, user_id: str, passed: bool) -> Optional[dict[str, Any]]:
+        """补考结果回写：严格校验账号归属；答对标记已稳过，未过保持待补考，复习次数 +1。"""
+        uid = str(user_id or "")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM qa_items WHERE id=?", (int(qa_id),)).fetchone()
+            if row is None or str(row["user_id"] or "") != uid:
+                return None
+            new_status = "passed" if passed else "pending"
+            self._conn.execute(
+                "UPDATE qa_items SET status=?, review_count=COALESCE(review_count,0)+1 WHERE id=?",
+                (new_status, int(qa_id)),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM qa_items WHERE id=?", (int(qa_id),)).fetchone()
+            return self._qa_row_to_dict(updated) if updated else None
+
+    def qa_counts_for_user(self, user_id: str) -> dict[str, int]:
+        uid = str(user_id or "")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT COALESCE(status,'pending') AS st, COUNT(*) AS n FROM qa_items WHERE COALESCE(user_id,'')=? GROUP BY st",
+                (uid,),
+            ).fetchall()
+        out = {"pending": 0, "passed": 0, "total": 0}
+        for r in rows:
+            st = str(r["st"] or "pending")
+            n = int(r["n"] or 0)
+            out[st] = out.get(st, 0) + n
+            out["total"] += n
+        return out
+
+    def mastery_debt_overview(self, user_id: str, limit_items: int = 16, limit_scripts: int = 6) -> dict[str, Any]:
+        """今日记忆债总览：汇总该用户所有掌握度偏低（<75）或已到复习时间的句子，按稿件聚合。"""
+        now = time.time()
+        uid = str(user_id or "")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM mastery_items WHERE user_id=? AND item_type='cue' ORDER BY mastery_score ASC, last_seen_at DESC LIMIT 1500",
+                (uid,),
+            ).fetchall()
+        debt_rows = []
+        total_practiced = 0
+        for r in rows:
+            d = dict(r)
+            total_practiced += 1
+            due = float(d.get("next_review_at") or 0) <= now
+            weak = float(d.get("mastery_score") or 0) < 75.0
+            d["is_due"] = due
+            d["is_weak"] = weak
+            d["debt_score"] = round(min(float(d.get("mastery_score") or 0), (40.0 if not due and weak else float(d.get("mastery_score") or 0))), 1)
+            if due or weak:
+                debt_rows.append(d)
+        debt_rows.sort(key=lambda x: (float(x.get("mastery_score") or 0), 0 if x.get("is_due") else 1, int(x.get("cue_index") or 0)))
+        by_script: dict[str, dict[str, Any]] = {}
+        for d in debt_rows:
+            sid = str(d["script_id"])
+            g = by_script.setdefault(sid, {"script_id": sid, "items": [], "min_cue_index": d["cue_index"]})
+            g["items"].append(d)
+            g["min_cue_index"] = min(int(g["min_cue_index"]), int(d["cue_index"]))
+        scripts = []
+        for g in by_script.values():
+            its = g["items"]
+            # 用第一条样本标题不足以命名稿，统一在接口层补充标题（此处先用第一条 text_preview 或 script_id 占位）
+            scripts.append({
+                "script_id": g["script_id"],
+                "weak_count": len(its),
+                "due_count": sum(1 for x in its if x["is_due"]),
+                "avg_mastery": round(sum(float(x["mastery_score"]) for x in its) / max(1, len(its)), 1),
+                "sample_text": str(its[0].get("text_preview") or "")[:30],
+                "previews": [str(x.get("text_preview") or "")[:26] for x in its[:3] if str(x.get("text_preview") or "")],
+                "min_cue_index": g["min_cue_index"],
+                "item_keys": [str(x["item_key"]) for x in its[:8]],
+            })
+        scripts.sort(key=lambda x: (-x["weak_count"], x["min_cue_index"]))
+        scripts = scripts[:max(1, int(limit_scripts))]
+        top_items = debt_rows[:max(1, int(limit_items))]
+        return {
+            "total_practiced_cues": total_practiced,
+            "total_debt_count": len(debt_rows),
+            "due_count": sum(1 for x in debt_rows if x["is_due"]),
+            "weak_count": sum(1 for x in debt_rows if x["is_weak"]),
+            "scripts": scripts,
+            "top_items": top_items,
+        }
+
+    def due_or_weak_items_for_script(self, script_id: str, user_id: str, limit: int = 8,
+                                     item_keys: Optional[list[str]] = None) -> list[dict[str, Any]]:
+        sid = str(script_id or "")
+        uid = str(user_id or "")
+        with self._lock:
+            if item_keys:
+                rows = []
+                for k in item_keys[:20]:
+                    r = self._conn.execute(
+                        "SELECT * FROM mastery_items WHERE user_id=? AND script_id=? AND item_type='cue' AND item_key=?",
+                        (uid, sid, str(k)),
+                    ).fetchone()
+                    if r is not None:
+                        rows.append(dict(r))
+            else:
+                rows = [dict(r) for r in self._conn.execute(
+                    "SELECT * FROM mastery_items WHERE user_id=? AND script_id=? AND item_type='cue' "
+                    "AND (mastery_score < 75 OR next_review_at <= ?) ORDER BY mastery_score ASC, cue_index ASC LIMIT ?",
+                    (uid, sid, time.time(), max(1, min(20, int(limit)))),
+                ).fetchall()]
+        rows.sort(key=lambda x: int(x.get("cue_index") or 0))
+        return rows
+
+    def mastery_for_script(self, script_id: str, user_id: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM mastery_items WHERE user_id=? AND script_id=? ORDER BY ease_level ASC, mastery_score ASC, next_review_at ASC",
+                (str(user_id or ""), str(script_id)),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def list_benchmarks(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -695,14 +970,6 @@ class TrainingStore:
                 pass
             out.append(d)
         return out
-
-    def mastery_for_script(self, script_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM mastery_items WHERE script_id=? ORDER BY ease_level ASC, next_review_at ASC",
-                (str(script_id),),
-            ).fetchall()
-        return [dict(r) for r in rows]
 
     @staticmethod
     def _session_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
@@ -748,3 +1015,31 @@ def read_accepted_defense_corrections(defense_db_path: Optional[os.PathLike | st
             conn.close()
     except Exception:
         return []
+
+
+# ---------------------------------------------------------------------------
+# 薄弱句专练稿运行时映射（内存，不写入持久稿本库，不污染用户个人稿本库）
+# FOCUS_SCRIPTS: focus_script_id -> ScriptModel（句序为 0..N-1）
+# FOCUS_META:    focus_script_id -> {"origin_script_id": str, "origin_title": str,
+#                                    "user_id": str, "idx_map": {临时句序: 原稿 cue_index}}
+# ---------------------------------------------------------------------------
+FOCUS_SCRIPTS: dict[str, Any] = {}
+FOCUS_META: dict[str, dict[str, Any]] = {}
+
+
+def register_focus_script(script_model: Any, origin_script_id: str, origin_title: str,
+                          user_id: str, idx_map: dict[int, int]) -> str:
+    fid = str(script_model.id)
+    FOCUS_SCRIPTS[fid] = script_model
+    FOCUS_META[fid] = {
+        "origin_script_id": str(origin_script_id or ""),
+        "origin_title": str(origin_title or ""),
+        "user_id": str(user_id or ""),
+        "idx_map": {int(k): int(v) for k, v in (idx_map or {}).items()},
+    }
+    # 防止内存无限增长，只保留最近 200 份专练稿
+    if len(FOCUS_SCRIPTS) > 200:
+        for k in list(FOCUS_SCRIPTS.keys())[:-150]:
+            FOCUS_SCRIPTS.pop(k, None)
+            FOCUS_META.pop(k, None)
+    return fid

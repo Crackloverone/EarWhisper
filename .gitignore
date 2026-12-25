@@ -28,3 +28,13 @@ _scratch/
 
 # 本地模型体积较大，按 README 第 3 节自行准备
 models/
+
+# 本地个人课程材料、报告终稿、演示视频与隐私表格（不随代码仓库分发）
+EarWhisper-项目汇报.html
+Sheet_20261222.csv
+Sheet_20261222_按重要程度排序.xlsx
+X EarWhisper 项目报告.docx
+X_EarWhisper_GUI端全功能演示_带配音.mp4
+X_EarWhisper_Web端全功能演示_带配音.mp4
+X_EarWhisper_项目演示视频_实机版_带配音.mp4
+期末大作业材料/

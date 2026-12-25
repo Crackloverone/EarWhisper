@@ -1186,15 +1186,17 @@ class ReciteScoreService:
                 **score_part,
             }
             round_ts = float(snapshot.get("started_at") or 0.0)
+            # 先同步落盘 store，再发布到 _by_session 内存缓存：
+            # 保证任何查询方看到 status == "done" 时，历史列表/持久化存储中必定能读到该报告（消除并发读竞态）
+            try:
+                self.store.save(report)
+            except Exception:
+                pass
             with self._lock:
                 # 若用户极快开启了下一轮并触发评分，旧轮完成时不覆盖最新轮缓存指针
                 if self._pending_round.get(session_id, round_ts) == round_ts:
                     self._by_session[session_id] = report
                     self._pending.pop(session_id, None)
-            try:
-                await asyncio.to_thread(self.store.save, report)
-            except Exception:
-                pass
             if self.training_db is not None:
                 try:
                     await asyncio.to_thread(self.training_db.attach_recite_score, session_id, report)

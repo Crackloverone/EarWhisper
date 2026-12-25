@@ -1,0 +1,85 @@
+{
+  "experiment_type": "offline_controlled_replay_simulation",
+  "disclaimer": "离线策略控制变量回放仿真（固定学生记忆潜力表 + 真实提示生成函数），非真人随机对照实验、非实时 ASR 实测",
+  "sample_count": 120,
+  "seed": 20261225,
+  "max_ladder_turns": 4,
+  "strategy_A_full_script": {
+    "recovery_rate": 100.0,
+    "mean_turns": 1.0,
+    "mean_hint_chars_per_stall": 19.72,
+    "hint_exposure_ratio": 100.0,
+    "student_autonomous_ratio": 0.0,
+    "mean_slot_coverage": 100.0
+  },
+  "strategy_B_ladder_minimal": {
+    "recovery_rate": 97.5,
+    "mean_turns": 1.117,
+    "mean_hint_chars_per_stall": 4.28,
+    "hint_exposure_ratio": 23.91,
+    "student_autonomous_ratio": 85.94,
+    "mean_slot_coverage": 98.75
+  },
+  "comparison": {
+    "hint_exposure_reduction_pct": 76.09,
+    "autonomous_ratio_gain_pp": 85.94,
+    "recovery_rate_delta_pp": -2.5,
+    "slot_coverage_delta_pp": -1.25
+  },
+  "scenarios_preview": [
+    {
+      "cue": "今天我答辩的题目是《基于深度学习的智能耳返提词系统》",
+      "remaining": "答辩的题目是《基于深度学习的智能耳返提词系统》",
+      "A_hint": "答辩的题目是《基于深度学习的智能耳返提词系统》",
+      "A_hint_chars": 21,
+      "B_first_level_recovery_turns": 1,
+      "B_hint_chars": 4,
+      "B_recovered": true
+    },
+    {
+      "cue": "首先，我想请大家想象一个场景：汇报讲到一半，突然大脑一片空白，台下安静得能听见自己的心跳",
+      "remaining": "大家想象一个场景：汇报讲到一半，突然大脑一片空白，台下安静得能听见自己的心跳",
+      "A_hint": "大家想象一个场景：汇报讲到一半，突然大脑一片空白，台下安静得能听见自己的心跳",
+      "A_hint_chars": 35,
+      "B_first_level_recovery_turns": 1,
+      "B_hint_chars": 4,
+      "B_recovered": true
+    },
+    {
+      "cue": "它会实时判断你讲到了哪里，平时保持安静，只有你停顿超过两秒，才会在耳机里轻轻提醒下一句",
+      "remaining": "你讲到了哪里，平时保持安静，只有你停顿超过两秒，才会在耳机里轻轻提醒下一句",
+      "A_hint": "你讲到了哪里，平时保持安静，只有你停顿超过两秒，才会在耳机里轻轻提醒下一句",
+      "A_hint_chars": 34,
+      "B_first_level_recovery_turns": 1,
+      "B_hint_chars": 4,
+      "B_recovered": true
+    },
+    {
+      "cue": "下面我将从研究背景、系统设计和实验结果三个方面进行汇报",
+      "remaining": "从研究背景、系统设计和实验结果三个方面进行汇报",
+      "A_hint": "从研究背景、系统设计和实验结果三个方面进行汇报",
+      "A_hint_chars": 22,
+      "B_first_level_recovery_turns": 1,
+      "B_hint_chars": 4,
+      "B_recovered": true
+    },
+    {
+      "cue": "我和新郎认识十二年，从同桌到室友，再到彼此婚礼上的伴郎",
+      "remaining": "认识十二年，从同桌到室友，再到彼此婚礼上的伴郎",
+      "A_hint": "认识十二年，从同桌到室友，再到彼此婚礼上的伴郎",
+      "A_hint_chars": 21,
+      "B_first_level_recovery_turns": 1,
+      "B_hint_chars": 4,
+      "B_recovered": true
+    },
+    {
+      "cue": "我见过他熬夜赶方案的样子，也见过他提起新娘时，眼睛里的光",
+      "remaining": "熬夜赶方案的样子，也见过他提起新娘时，眼睛里的光",
+      "A_hint": "熬夜赶方案的样子，也见过他提起新娘时，眼睛里的光",
+      "A_hint_chars": 22,
+      "B_first_level_recovery_turns": 1,
+      "B_hint_chars": 4,
+      "B_recovered": true
+    }
+  ]
+}

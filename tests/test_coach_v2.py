@@ -1,8 +1,8 @@
-"""v2.0 四大极简场景后端测试（合书考官 / 模拟考官 / 汇报急救 / 60 秒挑战 + 记忆债 + 听写 WS）。
+"""演讲实训场景后端测试（模拟考官面试 / 汇报急救 / 60 秒挑战 + 实时自由听写 WS）。
 
 测试纪律：
 - 全部使用 tmp_path 临时目录与内存 Dummy 引擎/LLM，绝不加载真实模型、绝不读写正式 data/ 目录；
-- 显式断言防剧透与防依赖规则：第一次没过只给钩子词，skeleton 绝不返回。
+- 已下线的「期末合书刷题 / 记忆债 / 错题本 / 题库模板」HTTP 接口一律断言 404。
 """
 from __future__ import annotations
 
@@ -39,66 +39,33 @@ class FakeLLM:
         return json.dumps({"ok": True}, ensure_ascii=False), "fake-qwen", "ollama"
 
 
-# ------------------------------------------------------------------ 模板与拆点
-def test_templates_complete_and_well_formed():
-    tpls = coach_templates.get_templates()
-    ids = {t["id"] for t in tpls}
-    assert {"cs_kaoyan_20", "maogai_must", "english_oral", "report_5min"} <= ids
-    cs = next(t for t in tpls if t["id"] == "cs_kaoyan_20")
-    assert cs["count"] == 20 and len(cs["items"]) == 20
-    for it in cs["items"]:
-        assert 4 <= len(it["points"]) <= 6, it["question"]
-        assert it["skeleton"] and "→" in it["skeleton"]
-    en = next(t for t in tpls if t["id"] == "english_oral")
-    assert len(en["items"]) == 8
-    assert exam_coach._is_english(en["items"][0]["ref_answer"])
+class DummyAsrEngine:
+    """模拟流式 ASR + Paraformer refine，用于验证 WS 听写协议（音频流→partial→final 精修）。"""
+
+    def new_stream(self, lang: str = "zh"):
+        return {"chunks": 0}
+
+    def accept_and_decode(self, stream, samples, lang="zh"):
+        stream["chunks"] += 1
+        return f"流式片段{stream['chunks']}", False
+
+    def refine(self, audio, fallback="", lang="zh"):
+        # Paraformer 精修返回干净高质量文本
+        return "精修后的高质量作答文本"
 
 
-def test_rule_points_4_to_6_and_hook_words():
-    text = (
-        "死锁产生必须同时满足四个条件：一是互斥条件，资源同一时间只能被一个进程独占使用；"
-        "二是占有并等待，进程已持有部分资源的同时还在申请新资源且不释放已有资源；"
-        "三是不可剥夺条件，进程占有的资源在使用完之前不能被外力强行抢占；"
-        "四是循环等待条件，多个进程之间形成首尾相接的资源请求等待环。"
-    )
-    pts = exam_coach.rule_points_from_text(text, 4, 6)
-    assert 4 <= len(pts) <= 6
-    hook = exam_coach.extract_hook_word("互斥条件（资源独占）")
-    assert hook == "互斥"
-    hook2 = exam_coach.extract_hook_word("循环等待条件")
-    assert 2 <= len(hook2) <= 4
-    assert len(exam_coach.extract_hook_word("Mutual Exclusion condition")) > 0
-
-
-def test_quiz_anti_spoiler_and_progressive_skeleton():
-    item = next(t["items"][0] for t in coach_templates.get_templates() if t["id"] == "cs_kaoyan_20")
-    full_ans = item["ref_answer"]
-    # 1) 全答对：passed，不展示骨架
-    r1 = exam_coach.evaluate_quiz_attempt(item, full_ans, attempt=1)
-    assert r1["status"] == "passed"
-    assert r1["skeleton"] == ""
-    assert r1["hit_count"] >= 3
-
-    # 2) 第一次只说对一点点：retry，只给 1 个钩子词，skeleton 必须为空且所有响应文本不含骨架
-    partial_ans = "死锁就是资源被独占，只能一个进程使用。"
-    r2 = exam_coach.evaluate_quiz_attempt(item, partial_ans, attempt=1)
-    assert r2["status"] == "retry"
-    assert r2["hook"]
-    assert len(r2["hook"]) <= 4
-    assert r2["skeleton"] == ""
-    assert item["skeleton"] not in json.dumps(r2, ensure_ascii=False)
-    # 未命中的得分点原文绝不直接返回（hit_points 只包含命中的）
-    for hp in r2["hit_points"]:
-        assert hp in item["points"]
-
-    # 3) 第二次补充仍失败：wrong，给骨架
-    r3 = exam_coach.evaluate_quiz_attempt(item, partial_ans, attempt=2)
-    assert r3["status"] == "wrong"
-    assert r3["skeleton"] == item["skeleton"]
-
-    # 4) give_up 直接给骨架
-    r4 = exam_coach.evaluate_quiz_attempt(item, "", attempt=1, give_up=True)
-    assert r4["status"] == "wrong" and r4["skeleton"]
+@pytest.fixture()
+def v2_client(tmp_path: Path):
+    app = FastAPI()
+    tdb = TrainingStore(tmp_path / "training.db")
+    app.state.training_db = tdb
+    app.state.llm = None
+    app.state.engine = DummyAsrEngine()
+    app.state.semantic = None
+    register_coach_routes(app)
+    with TestClient(app) as client:
+        yield client
+    tdb.close()
 
 
 def test_meaning_cover_allows_paraphrase_order():
@@ -109,39 +76,6 @@ def test_meaning_cover_allows_paraphrase_order():
     assert sum(1 for r in judged if r["hit"]) >= 4
 
 
-def test_parse_source_variants_and_build_deck_rule():
-    text_a = "1. 什么是死锁？\n答：资源被独占且互相等待。\n2. 什么是进程？\n答：资源分配的基本单位，有独立地址空间。"
-    items_a = exam_coach.parse_source_items(text_a)
-    assert len(items_a) == 2
-    assert items_a[0]["question"].startswith("什么是死锁")
-    assert "资源被独占" in items_a[0]["ref_answer"]
-
-    text_b = "实践是认识的来源。实践是认识发展的动力。实践是检验真理的唯一标准。认识对实践有反作用。正确的理论指导实践取得成功。错误的认识导致实践失败。"
-    items_b = exam_coach.parse_source_items(text_b)
-    assert len(items_b) >= 1
-
-    import asyncio
-    deck = asyncio.run(exam_coach.build_quiz_deck(None, text_a, use_llm=False))
-    assert len(deck["items"]) == 2
-    assert deck["provider"] == "rule"
-    assert len(deck["items"][0]["points"]) >= 2
-
-
-def test_llm_refine_deck_json_schema_path():
-    fake = FakeLLM({
-        "命题阅卷专家": {
-            "items": [
-                {"index": 0, "question": "简述 TCP 三次握手过程？", "points": ["SYN 请求", "SYN+ACK 确认", "ACK 建立"], "skeleton": "SYN → SYN+ACK → ACK"},
-            ]
-        }
-    })
-    import asyncio
-    deck = asyncio.run(exam_coach.build_quiz_deck(fake, "1. TCP握手？\n答：客户端发SYN，服务端回SYN加ACK，客户端再回ACK完成连接建立。" * 2, use_llm=True))
-    assert fake.calls, "应该调用了 LLM"
-    assert deck["provider"] in ("qwen", "qwen+rule")
-
-
-# ------------------------------------------------------------------ 汇报急救与 60 秒挑战
 def test_fillers_non_overlap_and_clinic_report():
     f = speech_clinic.find_fillers("然后我们去，就是说然后这个然后，嗯。", 60)
     # “然后”出现 3 次（含“然后然后”中记录但互不重叠），“就是说”1 次，“就是”不重复计算“就是说”里的
@@ -200,81 +134,6 @@ def test_challenge_scoring_and_roast_tags():
     assert bad["max_pause_s"] == 8.5
 
 
-# ------------------------------------------------------------------ 存储与艾宾浩斯队列
-def test_coach_store_ebbinghaus_and_memory_debt(tmp_path: Path):
-    tdb = TrainingStore(tmp_path / "training.db")
-    store = CoachStore(tdb)
-    items = [
-        {"question": "简述死锁四个条件", "points": ["互斥", "占有并等待", "不可剥夺", "循环等待"], "skeleton": "互斥→等待→不夺→循环"},
-        {"question": "什么是进程", "points": ["资源分配单位", "独立地址空间"], "skeleton": "资源分配→独立空间"},
-        {"question": "什么是线程", "points": ["调度单位"], "skeleton": "调度单位"},
-    ]
-    ids = store.register_deck_items("d1", "测试题库", items)
-    assert len(ids) == 3
-
-    # 全部未测时：记忆债为 0（未测新题不算欠债）
-    debt0 = store.memory_debt_summary()
-    assert debt0["due_count"] == 0 and debt0["has_history"] is False
-
-    # 第 1 题独立通过 → mastered，1 天后复习，不算到期
-    m1 = store.record_attempt(ids[0], "passed", 95, hint_used=False)
-    assert m1["status"] == "mastered" and m1["mastery"] >= 75
-    assert 86000 < m1["next_review_at"] - time.time() <= 86450
-
-    # 第 2 题第一次答错 → wrong，10 分钟后到期（错题本 +1）
-    m2 = store.record_attempt(ids[1], "wrong", 30, hint_used=False)
-    assert m2["status"] == "wrong"
-    assert 540 <= m2["next_review_at"] - time.time() <= 605
-
-    # 第 3 题靠钩子才过 → learning（不算稳过），约 12 小时后抽查
-    m3 = store.record_attempt(ids[2], "passed", 82, hint_used=True)
-    assert m3["status"] == "learning"
-    assert 40000 < m3["next_review_at"] - time.time() <= 43260
-
-    debt = store.memory_debt_summary()
-    assert debt["wrong_count"] == 1
-    assert debt["tracked_questions"] == 3
-    # 把第 1 题也手动改成已到期验证 due_count
-    with store._lock:
-        store._conn.execute("UPDATE coach_quiz_items SET next_review_at=? WHERE item_id=?", (time.time() - 10, ids[0]))
-        store._conn.commit()
-    debt2 = store.memory_debt_summary()
-    assert debt2["due_count"] == 1  # ids[1] 10 分钟后才到期，此时只有手动过期的 ids[0] 计入到期债
-    with store._lock:
-        store._conn.execute("UPDATE coach_quiz_items SET next_review_at=? WHERE item_id=?", (time.time() - 5, ids[1]))
-        store._conn.commit()
-    debt3 = store.memory_debt_summary()
-    assert debt3["due_count"] == 2 and debt3["estimated_minutes"] >= 1
-    assert "快忘光的题" in debt3["headline"]
-    assert len(debt3["rings"]) == 3
-    assert {r["color"] for r in debt3["rings"]} >= {"red"}
-
-    # 问答资产写入与去重
-    store.record_qa_asset("为什么 TCP 要三次握手？", ["SYN", "ACK"], source="interview_weak")
-    store.record_qa_asset("为什么 TCP 要三次握手？", ["SYN", "ACK"], source="interview_weak")
-    with tdb._lock:
-        cnt = tdb._conn.execute("SELECT COUNT(*) AS c FROM qa_items WHERE question_text=?", ("为什么 TCP 要三次握手？",)).fetchone()["c"]
-    assert cnt == 1
-    tdb.close()
-
-
-def test_store_progress_categories_add_up(tmp_path: Path):
-    tdb = TrainingStore(tmp_path / "training.db")
-    store = CoachStore(tdb)
-    items = [
-        {"question": f"题目{i}", "points": ["a", "b"], "skeleton": "a→b"}
-        for i in range(5)
-    ]
-    ids = store.register_deck_items("dprog", "进度题库", items)
-    store.record_attempt(ids[0], "passed", 90, False)
-    store.record_attempt(ids[1], "wrong", 30, False)
-    store.record_attempt(ids[2], "passed", 75, True)
-    p = store.deck_progress("dprog")
-    assert p == {"total": 5, "mastered": 1, "unstable": 2, "untouched": 2}
-    tdb.close()
-
-
-# ------------------------------------------------------------------ 模拟考官面试
 def test_interview_rule_fallback_full_flow(tmp_path: Path):
     tdb = TrainingStore(tmp_path / "training.db")
     store = CoachStore(tdb)
@@ -324,115 +183,6 @@ def test_interview_with_fake_llm():
     assert "具体用了什么算法" in r1["next_question"]
 
 
-# ------------------------------------------------------------------ HTTP API + WebSocket 集成测试（干净独立 app）
-class DummyAsrEngine:
-    """模拟流式 ASR + Paraformer refine，用于验证 WS 听写协议（音频流→partial→final 精修）。"""
-
-    def new_stream(self, lang: str = "zh"):
-        return {"chunks": 0}
-
-    def accept_and_decode(self, stream, samples, lang="zh"):
-        stream["chunks"] += 1
-        return f"流式片段{stream['chunks']}", False
-
-    def refine(self, audio, fallback="", lang="zh"):
-        # Paraformer 精修返回干净高质量文本
-        return "精修后的高质量作答文本"
-
-
-@pytest.fixture()
-def v2_client(tmp_path: Path):
-    app = FastAPI()
-    tdb = TrainingStore(tmp_path / "training.db")
-    app.state.training_db = tdb
-    app.state.llm = None
-    app.state.engine = DummyAsrEngine()
-    app.state.semantic = None
-    register_coach_routes(app)
-    with TestClient(app) as client:
-        yield client
-    tdb.close()
-
-
-def test_v2_http_apis_end_to_end(v2_client: TestClient):
-    # 1) 模板列表 & 一键建题库
-    tpls = v2_client.get("/api/coach/templates").json()["templates"]
-    assert len(tpls) >= 4
-    r_deck = v2_client.post("/api/coach/quiz/deck", json={"template_id": "cs_kaoyan_20", "use_llm": False})
-    assert r_deck.status_code == 200
-    deck = r_deck.json()
-    assert deck["deck_id"] == "tpl_cs_kaoyan_20"
-    assert len(deck["items"]) == 20
-    item0 = deck["items"][0]
-
-    # 2) 第一次作答只给一个钩子不露骨架
-    r_ev1 = v2_client.post("/api/coach/quiz/evaluate", json={
-        "deck_id": deck["deck_id"], "item_index": 0, "item_id": item0["item_id"],
-        "answer_text": "只能一个进程用的互斥资源", "attempt": 1,
-    })
-    d1 = r_ev1.json()
-    assert d1["status"] == "retry" and d1["skeleton"] == "" and d1["hook"]
-
-    # 3) 补充作答带 hint_used=True：通过后 status 为 learning（记忆防依赖），而非 mastered
-    r_ev2 = v2_client.post("/api/coach/quiz/evaluate", json={
-        "deck_id": deck["deck_id"], "item_index": 0, "item_id": item0["item_id"],
-        "answer_text": item0["ref_answer"], "attempt": 2, "hint_used": True,
-    })
-    d2 = r_ev2.json()
-    assert d2["status"] == "passed"
-    assert d2["memory"]["status"] == "learning"
-
-    # 4) 第二题答错进错题本 + 写入押题问答资产
-    item1 = deck["items"][1]
-    r_ev3 = v2_client.post("/api/coach/quiz/evaluate", json={
-        "item_id": item1["item_id"], "answer_text": "不知道", "attempt": 2,
-    })
-    assert r_ev3.json()["status"] == "wrong"
-
-    # 5) 记忆债与错题本查询 & 按 ID 组卷
-    debt = v2_client.get("/api/coach/memory/debt").json()
-    assert debt["wrong_count"] == 1 and debt["tracked_questions"] == 2
-    wrong = v2_client.get("/api/coach/wrong-book", params={"deck_id": deck["deck_id"]}).json()
-    assert wrong["count"] == 1
-    by_ids = v2_client.get("/api/coach/quiz/items", params={"ids": debt["wrong_item_ids"][0]}).json()
-    assert by_ids["count"] == 1 and by_ids["items"][0]["item_id"] == item1["item_id"]
-
-    # 6) 汇报急救与压稿
-    rc = v2_client.post("/api/coach/clinic/analyze", json={
-        "script_text": coach_templates.REPORT_TEMPLATE_TEXT,
-        "segments": [{"text": "然后今天我们来讲这个项目，然后效果不错。", "start_s": 0, "end_s": 5}],
-        "duration_s": 330.0, "target_s": 300.0,
-    })
-    assert rc.status_code == 200 and rc.json()["duration_label"] == "5:30"
-    rc2 = v2_client.post("/api/coach/clinic/compress", json={"script_text": coach_templates.REPORT_TEMPLATE_TEXT, "target_s": 300.0})
-    assert rc2.status_code == 200 and rc2.json()["target_label"] == "4:40"
-
-    # 7) 60 秒挑战
-    topics = v2_client.get("/api/coach/challenge/topics").json()["topics"]
-    assert len(topics) >= 5
-    ch = v2_client.post("/api/coach/challenge/evaluate", json={
-        "topic": topics[0], "transcript": "首先我觉得有好处，因为它能提高效率，比如查资料。但是也要小心依赖，所以要用好工具。", "duration_s": 58.0, "max_pause_s": 2.0,
-    }).json()
-    assert 0 < ch["score"] <= 98 and ch["share_text"]
-
-    # 8) 模拟考官面试全流程（3 轮，第 3 轮直接出报告并写入问答资产）
-    s0 = v2_client.post("/api/coach/interview/start", json={"material": "离线耳返教练项目", "persona": "strict", "total_turns": 3}).json()
-    sid = s0["session_id"]
-    ans_list = [
-        "嗯，我叫李明，做过一个项目。",
-        "我负责语音识别后端的并发管道与回声消除模块，通过把推理放到独立线程池让实时帧率提高了三倍。",
-        "难点是多人说话时声纹混淆导致误触发，我加了说话人嵌入向量相似度门控和重叠语音检测，把误报压低了百分之六十。",
-    ]
-    for i, a in enumerate(ans_list):
-        resp = v2_client.post("/api/coach/interview/turn", json={"session_id": sid, "answer_text": a, "duration_s": 35.0, "filler_count": 1 if i == 0 else 0})
-        assert resp.status_code == 200
-        body = resp.json()
-        if i < 2:
-            assert body["done"] is False
-        else:
-            assert body["done"] is True and body["report"]["saved_id"]
-
-
 def test_v2_dictate_websocket(v2_client: TestClient):
     with v2_client.websocket_connect("/ws/coach-dictate") as ws:
         hello = ws.receive_json()
@@ -477,31 +227,6 @@ def test_v2_dictate_websocket(v2_client: TestClient):
                 final2 = msg
                 break
         assert final2.get("type") == "final"
-
-
-# ------------------------------------------------------------------ v2.0.0 打磨回归测试
-def test_hook_words_never_cut_half_words_across_builtin_decks():
-    from backend import coach_templates
-
-    assert exam_coach.extract_hook_word("占有并等待") == "占有"
-    assert exam_coach.extract_hook_word("循环等待条件") == "循环等待"
-    assert exam_coach.extract_hook_word("不可剥夺（不可抢占）") == "不可剥夺"
-
-    for tpl in coach_templates.get_templates():
-        for it in (tpl.get("items") or []):
-            for p in it.get("points", []):
-                h = exam_coach.extract_hook_word(p)
-                assert h and h.strip() == h, (p, h)
-                is_pure_zh = all("\u4e00" <= ch <= "\u9fff" for ch in h)
-                if is_pure_zh:
-                    assert len(h) <= 4, (p, h)
-                    assert h[0] not in ("有", "的", "了", "和", "与", "及", "或"), (p, h)
-                    assert h[-1] not in ("的", "了", "并", "和", "与", "及", "或"), (p, h)
-                    assert not any(ch in h for ch in "的了并和与及或"), (p, h)
-                    assert h not in ("优点", "定义", "成因"), (p, h)
-                else:
-                    # 英文或混合钩子不能从英文单词中间腰斩（如 cket / able）
-                    assert "cket" not in h or "Socket" in h, (p, h)
 
 
 def test_clinic_timeout_threshold_and_zero_rate_wording():
@@ -557,3 +282,51 @@ def test_compress_prefers_qwen_in_golden_band(monkeypatch):
     res2 = asyncio.run(speech_clinic.compress_script(object(), script_src, target_s=300.0, use_llm=True))
     assert res2["fallback"] is True
     assert "（" not in res2["cut_summary"] or res2["cut_summary"].count("（") == 1
+
+
+def test_removed_quiz_and_memory_routes_return_404(v2_client: TestClient):
+    assert v2_client.get('/api/coach/templates').status_code == 404
+    assert v2_client.get('/api/coach/templates/cs_kaoyan_20').status_code == 404
+    assert v2_client.post('/api/coach/quiz/deck', json={'template_id': 'cs_kaoyan_20'}).status_code == 404
+    assert v2_client.get('/api/coach/quiz/items').status_code == 404
+    assert v2_client.post('/api/coach/quiz/preview', json={}).status_code == 404
+    assert v2_client.post('/api/coach/quiz/evaluate', json={}).status_code == 404
+    assert v2_client.get('/api/coach/memory/debt').status_code == 404
+    assert v2_client.get('/api/coach/wrong-book').status_code == 404
+
+
+def test_interview_clinic_challenge_http_end_to_end(v2_client: TestClient):
+    # 汇报急救与压稿
+    rc = v2_client.post("/api/coach/clinic/analyze", json={
+        "script_text": coach_templates.REPORT_TEMPLATE_TEXT,
+        "segments": [{"text": "然后今天我们来讲这个项目，然后效果不错。", "start_s": 0, "end_s": 5}],
+        "duration_s": 330.0, "target_s": 300.0,
+    })
+    assert rc.status_code == 200 and rc.json()["duration_label"] == "5:30"
+    rc2 = v2_client.post("/api/coach/clinic/compress", json={"script_text": coach_templates.REPORT_TEMPLATE_TEXT, "target_s": 300.0})
+    assert rc2.status_code == 200 and rc2.json()["target_label"] == "4:40"
+
+    # 60 秒挑战
+    topics = v2_client.get("/api/coach/challenge/topics").json()["topics"]
+    assert len(topics) >= 5
+    ch = v2_client.post("/api/coach/challenge/evaluate", json={
+        "topic": topics[0], "transcript": "首先我觉得有好处，因为它能提高效率，比如查资料。但是也要小心依赖，所以要用好工具。", "duration_s": 58.0, "max_pause_s": 2.0,
+    }).json()
+    assert 0 < ch["score"] <= 98 and ch["share_text"]
+
+    # 模拟考官面试全流程（3 轮，第 3 轮直接出报告并写入问答资产）
+    s0 = v2_client.post("/api/coach/interview/start", json={"material": "离线耳返教练项目", "persona": "strict", "total_turns": 3}).json()
+    sid = s0["session_id"]
+    ans_list = [
+        "嗯，我叫李明，做过一个项目。",
+        "我负责语音识别后端的并发管道与回声消除模块，通过把推理放到独立线程池让实时帧率提高了三倍。",
+        "难点是多人说话时声纹混淆导致误触发，我加了说话人嵌入向量相似度门控和重叠语音检测，把误报压低了百分之六十。",
+    ]
+    for i, a in enumerate(ans_list):
+        resp = v2_client.post("/api/coach/interview/turn", json={"session_id": sid, "answer_text": a, "duration_s": 35.0, "filler_count": 1 if i == 0 else 0})
+        assert resp.status_code == 200
+        body = resp.json()
+        if i < 2:
+            assert body["done"] is False
+        else:
+            assert body["done"] is True and body["report"]["saved_id"]

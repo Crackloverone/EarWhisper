@@ -38,7 +38,7 @@ function splitParagraphsClient(text) {
   return out
 }
 
-export default function ClinicArena({ initialTemplateId = '', onExit }) {
+export default function ClinicArena({ initialTemplateId = '', onExit, onPracticeCompressed }) {
   const [step, setStep] = useState('setup') // setup | live | report
   const [scriptText, setScriptText] = useState('')
   const [targetMin, setTargetMin] = useState(5)
@@ -57,6 +57,7 @@ export default function ClinicArena({ initialTemplateId = '', onExit }) {
   const [posterUrl, setPosterUrl] = useState('')
   const [compressing, setCompressing] = useState(false)
   const [compress, setCompress] = useState(null)
+  const [practicing, setPracticing] = useState(false)
   const [editedCompressed, setEditedCompressed] = useState('')
   const [copied, setCopied] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -548,6 +549,43 @@ export default function ClinicArena({ initialTemplateId = '', onExit }) {
                     onChange={(e) => setEditedCompressed(e.target.value)}
                   />
                   <div className="v2-action-row">
+                    <button
+                      type="button" className="v2-btn v2-btn-primary" disabled={practicing || !(editedCompressed || '').trim()}
+                      onClick={async () => {
+                        const text = (editedCompressed || '').trim()
+                        if (!text || practicing) return
+                        if (!onPracticeCompressed) {
+                          setErr('当前环境不支持一键带入提词台，请使用「复制精修讲稿」。')
+                          return
+                        }
+                        setPracticing(true)
+                        setErr('')
+                        try {
+                          await onPracticeCompressed({
+                            text,
+                            title: `急救精修 · ${scriptText.replace(/\s+/g, '').slice(0, 10) || '汇报稿'}`,
+                            keywords: compress.keywords || [],
+                            baseline: {
+                              duration_s: Number(report.duration_s || 0) || 0,
+                              target_label: report.target_label || `${targetMin}:00`,
+                              duration_label: report.duration_label || '',
+                              time_verdict: report.time_verdict || '',
+                              score: report.score,
+                              grade: report.grade || '',
+                              cpm: report.cpm || 0,
+                              fillers: { total: report.fillers?.total || 0 },
+                            },
+                          })
+                        } catch (e) {
+                          setErr(e.message || '带入提词台失败，请重试')
+                        } finally {
+                          setPracticing(false)
+                        }
+                      }}
+                    >
+                      {practicing ? <Loader2 size={16} className="spin" /> : <Play size={16} />}
+                      {practicing ? '正在载入提词台…' : '用精修稿去提词台实战'}
+                    </button>
                     <button type="button" className="v2-btn v2-btn-sm v2-btn-outline" onClick={handleCopyCompress}>
                       {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? '已复制精修稿' : '复制精修讲稿'}
                     </button>

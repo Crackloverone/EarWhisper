@@ -23,9 +23,15 @@ async function parseResponse(res) {
 }
 
 async function request(url, options = {}) {
+  let token = ''
+  try { token = localStorage.getItem('ear_auth_token') || '' } catch (e) { token = '' }
   const res = await fetch(url, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers || {}),
+    },
   })
   return parseResponse(res)
 }
@@ -161,6 +167,18 @@ export const api = {
   },
   trainingSessionDetail: (id) => request(`/api/training/sessions/${encodeURIComponent(id)}`),
   trainingMastery: (scriptId) => request(`/api/training/mastery/${encodeURIComponent(scriptId)}`),
+  trainingMasteryDebt: () => request('/api/training/mastery-debt'),
+  trainingMasteryFocus: (payload) =>
+    request('/api/training/mastery/focus', { method: 'POST', body: JSON.stringify(payload) }),
+  trainingQa: (params = {}) => {
+    const qs = new URLSearchParams()
+    if (params.scriptId) qs.set('script_id', params.scriptId)
+    if (params.status) qs.set('status', params.status)
+    if (params.limit) qs.set('limit', String(params.limit))
+    return request(`/api/training/qa${qs.toString() ? `?${qs}` : ''}`)
+  },
+  trainingSetQaStatus: (id, passed) =>
+    request(`/api/training/qa/${encodeURIComponent(id)}/status?passed=${passed ? 'true' : 'false'}`, { method: 'POST' }),
   trainingBenchmarks: (limit = 20) => request(`/api/training/benchmarks?limit=${encodeURIComponent(limit)}`),
   submitTermFeedback: (wrong, right) =>
     request('/api/training/terms/feedback', { method: 'POST', body: JSON.stringify({ wrong, right }) }),
@@ -181,29 +199,34 @@ export const api = {
     return res.blob()
   },
 
-  // ---------------------------------------------------------------- v2.0 四大极简场景
-  coachTemplates: () => request('/api/coach/templates'),
-  coachTemplateDetail: (id) => request(`/api/coach/templates/${encodeURIComponent(id)}`),
-  coachQuizDeck: (payload) => request('/api/coach/quiz/deck', { method: 'POST', body: JSON.stringify(payload) }),
-  coachQuizItems: (params = {}) => {
-    const qs = new URLSearchParams()
-    if (params.ids) qs.set('ids', Array.isArray(params.ids) ? params.ids.join(',') : params.ids)
-    if (params.deckId) qs.set('deck_id', params.deckId)
-    return request(`/api/coach/quiz/items?${qs.toString()}`)
-  },
-  coachQuizPreview: (itemId, answerText) =>
-    request('/api/coach/quiz/preview', { method: 'POST', body: JSON.stringify({ item_id: itemId, answer_text: answerText }) }),
-  coachQuizEvaluate: (payload) => request('/api/coach/quiz/evaluate', { method: 'POST', body: JSON.stringify(payload) }),
-  coachMemoryDebt: () => request('/api/coach/memory/debt'),
-  coachWrongBook: (deckId = '') => request(`/api/coach/wrong-book?deck_id=${encodeURIComponent(deckId)}`),
+  // ---------------------------------------------------------------- 实训场景（面试 / 汇报急救 / 60 秒挑战）
   coachClinicAnalyze: (payload) => request('/api/coach/clinic/analyze', { method: 'POST', body: JSON.stringify(payload) }),
   coachClinicCompress: (payload) => request('/api/coach/clinic/compress', { method: 'POST', body: JSON.stringify(payload) }),
   coachChallengeTopics: () => request('/api/coach/challenge/topics'),
   coachChallengeEvaluate: (payload) => request('/api/coach/challenge/evaluate', { method: 'POST', body: JSON.stringify(payload) }),
+  coachChallengeSave: (payload) => request('/api/coach/challenge/save', { method: 'POST', body: JSON.stringify(payload) }),
   coachInterviewStart: (payload) => request('/api/coach/interview/start', { method: 'POST', body: JSON.stringify(payload) }),
   coachInterviewTurn: (payload) => request('/api/coach/interview/turn', { method: 'POST', body: JSON.stringify(payload) }),
   coachInterviewFinish: (sessionId) =>
     request('/api/coach/interview/finish', { method: 'POST', body: JSON.stringify({ session_id: sessionId }) }),
+
+  // 用户账号、专属稿本库与个人数据看板
+  authRegister: (username, password) =>
+    request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  authLogin: (username, password) =>
+    request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  authLogout: () => request('/api/auth/logout', { method: 'POST', body: '{}' }),
+  authMe: () => request('/api/auth/me'),
+  myScripts: () => request('/api/user/scripts'),
+  createMyScript: (payload) =>
+    request('/api/user/scripts', { method: 'POST', body: JSON.stringify(payload) }),
+  updateMyScript: (id, payload) =>
+    request(`/api/user/scripts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteMyScript: (id) =>
+    request(`/api/user/scripts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importLocalToMine: (scriptId) =>
+    request('/api/user/scripts/import', { method: 'POST', body: JSON.stringify({ script_id: scriptId }) }),
+  myDashboard: () => request('/api/user/dashboard'),
 }
 
 export function coachDictateWsUrl() {

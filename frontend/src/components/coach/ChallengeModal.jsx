@@ -4,6 +4,7 @@ import {
   Share2, Sparkles, Square, Trophy, Volume2, X,
 } from 'lucide-react'
 import { api } from '../../lib/api'
+import { useAuth } from '../../lib/auth'
 import { useCoachDictation } from '../../lib/coachDictation'
 import { countUnits } from '../../lib/speech'
 import { downloadDataUrl, copyTextToClipboard } from '../../lib/speech'
@@ -21,7 +22,11 @@ const FALLBACK_TOPICS = [
 const SAMPLE_PASSAGE =
   '很多人觉得，厉害的人上台从来不紧张。其实恰恰相反，真正会演讲的人只是比你多准备了一步。他们不是把稿子背得一字不差，而是记住了故事的骨架。当你知道下一段要抛出一个例子、再给出自己的结论时，中间用什么词去连接，完全可以交给当下的自己。脱稿不是背得越死越好，而是手里有地图，心里有方向。'
 
-export default function ChallengeModal({ onClose }) {
+export default function ChallengeModal({ onClose, onShortcut }) {
+  const { user, openAuth } = useAuth()
+  const [wantSaveAfterLogin, setWantSaveAfterLogin] = useState(false)
+  const [savedLocal, setSavedLocal] = useState(false)
+  const [saveErr, setSaveErr] = useState('')
   const [topics, setTopics] = useState(FALLBACK_TOPICS)
   const [topicIdx, setTopicIdx] = useState(() => Math.floor(Math.random() * 6))
   const [mode, setMode] = useState('free') // free 即兴话题 | script 跟稿流利度
@@ -81,6 +86,30 @@ export default function ChallengeModal({ onClose }) {
   }, [dict, mode, topic, refText])
 
   useEffect(() => {
+    if (!user || !wantSaveAfterLogin || !result) return
+    let cancelled = false
+    api.coachChallengeSave({ topic, result })
+      .then(() => { if (!cancelled) { setWantSaveAfterLogin(false); setSavedLocal(true); setSaveErr('') } })
+      .catch((e) => { if (!cancelled) { setWantSaveAfterLogin(false); setSaveErr(e.message || '保存失败') } })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, wantSaveAfterLogin])
+
+  const savedToBoard = !!user || savedLocal
+  const pauseNum = Number(result?.max_pause_s || 0)
+  const fillerNum = Number(result?.filler_count || 0)
+  const cpmNum = Number(result?.cpm || 0)
+  const recommendClinic = fillerNum >= 4 || cpmNum > 255 || (cpmNum > 0 && cpmNum < 150)
+
+  const goShortcut = (target) => {
+    if (onShortcut) {
+      onShortcut(target)
+    } else {
+      window.location.hash = target ? `#/studio?tool=${encodeURIComponent(target)}` : '#/studio'
+    }
+  }
+
+  useEffect(() => {
     if (phase !== 'live') return undefined
     const t = window.setInterval(() => {
       const sec = (Date.now() - startRef.current) / 1000
@@ -98,6 +127,9 @@ export default function ChallengeModal({ onClose }) {
   const startChallenge = async () => {
     setErr('')
     setResult(null)
+    setSavedLocal(false)
+    setWantSaveAfterLogin(false)
+    setSaveErr('')
     setPosterUrl('')
     finishingRef.current = false
     try {
@@ -289,6 +321,52 @@ export default function ChallengeModal({ onClose }) {
                 <div className="v2-share-box">
                   <Share2 size={18} />
                   <p>{result.share_text}</p>
+                </div>
+
+                {/* P0-4 挑战 → 个人看板 → 针对性训练闭环 */}
+                <div className={`v210-ch-loop ${savedToBoard ? 'is-saved' : 'is-guest'}`}>
+                  {savedToBoard ? (
+                    <p className="v210-ch-save-ok"><Check size={16} /> 已自动存入你的个人数据看板（类别：60秒挑战），可随时回看进步曲线。</p>
+                  ) : (
+                    <div className="v210-ch-guest-row">
+                      <p>当前为游客体验，本次成绩暂未保存。登录后可把这次成绩补存到个人看板，持续追踪口才进步。</p>
+                      <button
+                        type="button" className="v2-btn v2-btn-outline v2-btn-sm"
+                        disabled={wantSaveAfterLogin}
+                        onClick={() => { setSaveErr(''); setWantSaveAfterLogin(true); openAuth('login') }}
+                      >
+                        {wantSaveAfterLogin ? <Loader2 size={14} className="spin" /> : null}
+                        {wantSaveAfterLogin ? '登录后自动保存…' : '登录并保存本次成绩'}
+                      </button>
+                    </div>
+                  )}
+                  {saveErr && <p className="v210-err-small">{saveErr}</p>}
+                </div>
+
+                <div className="v210-shortcut-box">
+                  <b><Sparkles size={15} /> 测出问题不算完，针对我的短板去开练：</b>
+                  <div className="v210-shortcut-grid">
+                    <button type="button" className={`v210-shortcut-btn ${!recommendClinic || pauseNum >= 2.5 ? 'is-rec' : ''}`} onClick={() => goShortcut('')}>
+                      <strong>去演讲台练脱稿抗卡壳 <ArrowRight size={15} /></strong>
+                      <span>
+                        {pauseNum >= 2.0
+                          ? `你最长一次卡了 ${pauseNum.toFixed(1)} 秒，用耳语阶梯提示练“卡壳后能自己接回”`
+                          : '选一篇稿子开练，体验卡壳瞬间只给关键词、不剧透整句的耳返提词'}
+                      </span>
+                      {(pauseNum >= 2.5 || !recommendClinic) && <em>针对你的短板推荐</em>}
+                    </button>
+                    <button type="button" className={`v210-shortcut-btn ${recommendClinic ? 'is-rec' : ''}`} onClick={() => goShortcut('clinic')}>
+                      <strong>去急救室压稿练汇报 <ArrowRight size={15} /></strong>
+                      <span>
+                        {fillerNum >= 4
+                          ? `刚才说了 ${fillerNum} 次口头禅，急救室帮你统计口水词并用 Qwen 压掉废话`
+                          : cpmNum > 255
+                            ? `语速 ${cpmNum} 字/分偏快，急救室帮你找到飙车区间并压稿留缓冲`
+                            : '有 5 分钟汇报任务？测超时与口水词，一键生成精修稿带回提词台'}
+                      </span>
+                      {recommendClinic && <em>针对你的短板推荐</em>}
+                    </button>
+                  </div>
                 </div>
               </div>
 

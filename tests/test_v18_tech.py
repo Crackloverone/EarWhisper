@@ -280,7 +280,7 @@ def test_lora_model_routing_and_default_off():
     finally:
         settings.lora_model_name = orig
 
-    assert settings.version == "2.0.0"
+    assert settings.version == "2.1.0"
     assert settings.lora_tasks_enabled is True
 
 
